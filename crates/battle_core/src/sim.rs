@@ -78,8 +78,24 @@ pub enum Flight {
     Plane = 0,
     /// Turns the same in every direction and goes where it points.
     Flat = 1,
-    /// Turns freely while it slides wherever it is pushed.
+    /// Turns freely and keeps sliding until it is pushed another way.
     Weightless = 2,
+    /// Turns tightly in every direction and goes where it points. Can brake
+    /// hard, turn on the spot, then be thrown forwards.
+    Agile = 3,
+    /// Like `Agile`, but slides more and can also be pushed sideways.
+    Mixed = 4,
+}
+
+impl Flight {
+    pub const ALL: [Flight; 5] = [Flight::Plane, Flight::Flat, Flight::Weightless, Flight::Agile, Flight::Mixed];
+
+    pub fn slides(self) -> bool {
+        matches!(self, Flight::Weightless | Flight::Mixed)
+    }
+    pub fn brakes(self) -> bool {
+        matches!(self, Flight::Agile | Flight::Mixed)
+    }
 }
 
 /// The guns of a fighter turn this far from its nose, in radians.
@@ -98,14 +114,17 @@ pub struct Input {
     pub flight: Flight,
     /// Where the guns point: right and up, as shares of `AIM_CONE`.
     pub aim: [i8; 2],
-    /// Push to the right, up and forwards. Weightless flight only.
+    /// Stops almost at once and turns faster; letting go throws the ship
+    /// forwards. Only for the ways of flying that brake.
+    pub brake: bool,
+    /// Push to the right, up and forwards, where `Flight::slides`.
     pub slide: [i8; 3],
     pub target: u16,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flight: Flight::Plane, aim: [0; 2], slide: [0; 3], target: NO_TARGET }
+        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flight: Flight::Plane, aim: [0; 2], brake: false, slide: [0; 3], target: NO_TARGET }
     }
 }
 
@@ -117,11 +136,13 @@ pub struct Body {
     pub rot: Quat,
     /// Turn rate around the ship's own axes, in radians per second.
     pub spin: Vec3,
+    /// Thrust gathered while braking, 0 to 1, spent once the brake is let go.
+    pub charge: f32,
 }
 
 impl Default for Body {
     fn default() -> Self {
-        Body { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, spin: Vec3::ZERO }
+        Body { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, spin: Vec3::ZERO, charge: 0.0 }
     }
 }
 
@@ -137,6 +158,11 @@ fn health(engine_share: f32) -> f32 {
     0.35 + 0.65 * engine_share.clamp(0.0, 1.0)
 }
 
+/// Turn rate of an agile fighter, in radians per second.
+pub fn agile_turn(brake: bool) -> f32 {
+    if brake { 3.5 } else { 2.2 }
+}
+
 impl Body {
     pub fn forward(&self) -> Vec3 {
         self.rot.rotate(Vec3::FORWARD)
@@ -145,9 +171,13 @@ impl Body {
     /// One tick of flight. The host runs this for every ship, and a player's
     /// machine for their own, so that the controls answer at once.
     pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
+        if !input.flight.brakes() {
+            self.charge = 0.0;
+        }
         match (class, input.flight) {
             (Class::Fighter, Flight::Plane) => self.fly_plane(engine_share, input),
             (Class::Fighter, Flight::Weightless) => self.fly_weightless(engine_share, input),
+            (Class::Fighter, Flight::Agile | Flight::Mixed) => self.fly_agile(engine_share, input),
             _ => self.fly_flat(class, engine_share, input),
         }
         self.rot = (self.rot * Quat::from_scaled_axis(self.spin * DT)).normalized();
@@ -168,15 +198,50 @@ impl Body {
         self.spin += (wanted - self.spin) * 0.12;
     }
 
+    fn slide_push(&self, input: &Input) -> Vec3 {
+        let push = vec3(stick(input.slide[0]), stick(input.slide[1]), stick(input.slide[2]));
+        self.rot.rotate(push * (1.0 / push.length().max(1.0)))
+    }
+
     fn fly_weightless(&mut self, engine_share: f32, input: &Input) {
         self.turn_flat(Class::Fighter, input);
-        // Seconds to reach most of its speed, or to lose it.
-        const EASE: f32 = 1.4;
-        let push = vec3(stick(input.slide[0]), stick(input.slide[1]), stick(input.slide[2]));
-        let push = push * (1.0 / push.length().max(1.0));
+        // Left alone, it takes many seconds to stop: to turn back, one has to
+        // push the other way.
+        const DRAG: f32 = 0.08;
         let boost = if input.boost { BOOST } else { 1.0 };
-        let wanted = self.rot.rotate(push) * (FIGHTER.speed * health(engine_share) * boost);
-        self.vel += (wanted - self.vel) * (DT / EASE);
+        let power = health(engine_share) * boost;
+        self.vel += self.slide_push(input) * (110.0 * power * DT);
+        self.vel += self.vel * (-DRAG * DT);
+        let (speed, most) = (self.vel.length(), FIGHTER.speed * 1.15 * power);
+        if speed > most {
+            self.vel = self.vel * (1.0 - (1.0 - most / speed) * 0.05);
+        }
+    }
+
+    fn fly_agile(&mut self, engine_share: f32, input: &Input) {
+        let turn = agile_turn(input.brake);
+        let wanted = vec3(stick(input.pitch) * turn, stick(input.yaw) * turn, stick(input.roll) * 3.6);
+        self.spin += (wanted - self.spin) * 0.17;
+
+        let full = FIGHTER.speed * health(engine_share);
+        if input.brake {
+            self.charge = (self.charge + DT / 0.6).min(1.0);
+            self.vel += (self.forward() * (full * 0.08) - self.vel) * 0.09;
+            return;
+        }
+        if self.charge > 0.0 {
+            // Thrown towards wherever the nose points by now.
+            self.charge = (self.charge - DT / 0.45).max(0.0);
+            self.vel += (self.forward() * (full * 2.3) - self.vel) * 0.11;
+            return;
+        }
+        let boost = if input.boost { BOOST } else { 1.0 };
+        // Hard turns cost speed, which also makes them shorter.
+        let effort = 1.0 - 0.13 * self.spin.x.hypot(self.spin.y);
+        let speed = full * boost * effort * input.throttle as f32 / 255.0;
+        let hold = if input.flight == Flight::Mixed { 0.022 } else { 0.05 };
+        self.vel += (self.forward() * speed - self.vel) * hold;
+        self.vel += self.slide_push(input) * (170.0 * health(engine_share) * DT);
     }
 
     fn fly_flat(&mut self, class: Class, engine_share: f32, input: &Input) {
@@ -455,6 +520,7 @@ fn spawn(ship: &mut Ship, rng: &mut Rng) {
         vel: rot.rotate(Vec3::FORWARD) * sp.speed,
         rot,
         spin: Vec3::ZERO,
+        charge: 0.0,
     };
     (ship.hull, ship.engines, ship.weapons) = (sp.hull, sp.engines, sp.weapons);
 }

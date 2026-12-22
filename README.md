@@ -33,12 +33,17 @@ Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot
 
 ## Pilotage
 
-Quatre pilotages au choix, avec les touches 1 à 4 en vol (`crates/game/src/pilot.rs`) :
+Cinq pilotages au choix, avec les touches 1 à 5 en vol (`crates/game/src/pilot.rs`) :
 
 1. **Viseur libre** : la souris montre où aller, le vaisseau suit et s'incline.
-2. **Virage assisté** : la souris est un manche, le vaisseau s'incline seul.
+2. **Virage assisté** : la souris est un manche. Rien ne ramène à l'horizontale.
 3. **Avion** : il faut s'incliner puis tirer sur le manche (`Body::fly_plane`).
-4. **Apesanteur** : la souris vise, les touches poussent dans toutes les directions.
+4. **Apesanteur** : la souris vise, les touches poussent dans toutes les directions,
+   et le vaisseau garde son élan.
+5. **Mixte** : la souris vise comme en 4, le vaisseau avance et s'incline comme en 2.
+
+En 2 et 5, le clic droit freine d'un coup et fait pivoter plus vite ; le relâcher
+propulse le vaisseau vers l'avant (`Body::fly_agile`).
 
 Dans tous, les canons pivotent jusqu'à 8° autour du nez (`AIM_CONE`). L'aide à
 la visée, que l'on peut couper, dirige les tirs vers une cible proche du viseur ;

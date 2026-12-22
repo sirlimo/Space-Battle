@@ -37,6 +37,9 @@ impl Shown {
 
     /// How hard the ship turns, 0 to 1, seen from how much it slides.
     pub fn strain(&self) -> f32 {
+        if self.vel.length() < 40.0 {
+            return 0.0;
+        }
         let along = self.vel.normalized_or(Vec3::FORWARD).dot(self.rot.rotate(Vec3::FORWARD));
         ((1.0 - along - 0.012) * 18.0).clamp(0.0, 1.0)
     }
@@ -83,6 +86,7 @@ pub enum Noise {
     IHit,
     ImHit,
     Kill,
+    Launch(f32),
 }
 
 pub struct Battle {
@@ -102,6 +106,9 @@ pub struct Battle {
     rot_offset: Quat,
     next_shot: u32,
     pub died_at: Option<u32>,
+    /// Thrust gathered by braking, see `Body::charge`.
+    pub charge: f32,
+    launching: bool,
     pub since_i_hit: f32,
     pub since_im_hit: f32,
     pub since_kill: f32,
@@ -127,6 +134,8 @@ impl Battle {
             rot_offset: Quat::IDENTITY,
             next_shot: 0,
             died_at: None,
+            charge: 0.0,
+            launching: false,
             since_i_hit: NOT_YET,
             since_im_hit: NOT_YET,
             since_kill: NOT_YET,
@@ -191,6 +200,12 @@ impl Battle {
             }
             self.my_shots(input);
         }
+        let charge = self.view.predict().map_or(0.0, |p| p.body.charge);
+        let launching = charge > 0.0 && !input.brake;
+        if launching && !self.launching {
+            self.noises.push(Noise::Launch(charge));
+        }
+        (self.charge, self.launching) = (charge, launching);
         self.show_ships(dt);
         self.move_tracers(dt);
         self.blasts.retain_mut(|b| {
@@ -215,7 +230,7 @@ impl Battle {
         if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.hp[2] == 0 {
             return;
         }
-        let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO };
+        let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
         let (team, class) = (me.state.team, me.state.class);
         self.next_shot = self.ticks + class.specs().fire_ticks;
         self.noises.push(Noise::MyShot);

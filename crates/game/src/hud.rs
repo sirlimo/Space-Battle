@@ -123,11 +123,12 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add_space(4.0);
     for (key, what) in [
         ("Clic gauche", "tirer"),
-        ("Clic droit", "choisir la cible ; garder enfoncé pour zoomer"),
-        ("Z / S", "accélérer, ralentir"),
+        ("F ou molette", "choisir la cible ; garder enfoncé pour zoomer"),
+        ("Clic droit", if s.style.brakes() { "freiner et pivoter, puis propulsion" } else { "comme F" }),
+        ("Z / S", if s.style == Style::Weightless { "avancer, reculer" } else { "accélérer, ralentir" }),
         ("Maj", "pleine puissance"),
         ("V", "vue extérieure ou cockpit"),
-        ("1 2 3 4", "changer de pilotage en vol"),
+        ("1 à 5", "changer de pilotage en vol"),
         ("Échap", "pause et code de la partie"),
     ] {
         ui.horizontal(|ui| {
@@ -253,6 +254,15 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         }
     }
 
+    // Thrust gathered by braking.
+    if f.battle.charge > 0.0
+        && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * 900.0)
+    {
+        let n = (f.battle.charge * 40.0).ceil() as usize;
+        let points = (0..=n).map(|i| p + 27.0 * Vec2::angled(i as f32 / 40.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2)).collect();
+        let c = if f.battle.charge >= 1.0 { AMBER } else { BLUE };
+        paint.add(egui::Shape::line(points, Stroke::new(3.0, c)));
+    }
     // Where the player points, which the ship follows.
     if f.pilot.style.points()
         && let Some(p) = at(me.pos + f.pilot.look.rotate(Vec3::FORWARD) * 900.0)
@@ -284,7 +294,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = "1 2 3 4 : pilotage    Clic gauche : tirer    Clic droit : zoom    Maj : pleine puissance    V : cockpit    Échap : commandes";
+        let line = "1 à 5 : pilotage    Clic gauche : tirer    F : cible et zoom    Maj : pleine puissance    V : cockpit    Échap : commandes";
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
 }

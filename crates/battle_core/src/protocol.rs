@@ -9,7 +9,7 @@ use crate::state::ID_BITS;
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/3";
+pub const VERSION: &[u8] = b"space-battle/4";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -49,11 +49,12 @@ impl ClientPacket {
             w.write(i.throttle as u32, 8);
             w.flag(i.fire);
             w.flag(i.boost);
-            w.write(i.flight as u32, 2);
+            w.write(i.flight as u32, 3);
+            w.flag(i.brake);
             for v in i.aim {
                 w.write(v as u8 as u32, 8);
             }
-            if i.flight == Flight::Weightless {
+            if i.flight.slides() {
                 for v in i.slide {
                     w.write(v as u8 as u32, 8);
                 }
@@ -74,17 +75,13 @@ impl ClientPacket {
                 throttle: r.read(8)? as u8,
                 fire: r.flag()?,
                 boost: r.flag()?,
-                flight: match r.read(2)? {
-                    0 => Flight::Plane,
-                    1 => Flight::Flat,
-                    2 => Flight::Weightless,
-                    _ => return None,
-                },
+                flight: *Flight::ALL.get(r.read(3)? as usize)?,
+                brake: r.flag()?,
                 aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
                 slide: [0; 3],
                 target: NO_TARGET,
             };
-            if input.flight == Flight::Weightless {
+            if input.flight.slides() {
                 for v in &mut input.slide {
                     *v = r.read(8)? as u8 as i8;
                 }
@@ -144,7 +141,7 @@ impl Own {
         w.write(self.ship as u32, ID_BITS);
         w.write(self.input_done, 32);
         let b = &self.body;
-        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.engine_share, 0.0)] {
+        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.engine_share, b.charge)] {
             for c in [v.x, v.y, v.z] {
                 w.write(c.to_bits(), 32);
             }
@@ -169,7 +166,7 @@ impl Own {
         Some(Own {
             ship,
             input_done,
-            body: Body { pos: v[0], vel: v[1], rot, spin: v[2] },
+            body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z },
             engine_share: v[4].y,
             kills: r.read(16)?,
             score: [r.read(16)?, r.read(16)?],

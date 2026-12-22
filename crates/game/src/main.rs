@@ -208,6 +208,8 @@ impl App {
         if !self.arguments.autopilot && c.pilot.style != self.settings.style {
             c.pilot.style = self.settings.style;
             c.pilot.restart();
+            // The right button may now do something else.
+            (c.keys.brake, c.keys.precise) = (false, false);
             c.since_style = 0.0;
         }
         if game.battle.alive_target(c.target).is_none() {
@@ -228,10 +230,23 @@ impl App {
         let c = &mut self.controls;
         let reversed = if c.pilot.style == Style::Plane { self.settings.pull } else { self.settings.invert };
         let k = self.settings.sensitivity;
-        c.pilot.mouse(dx * k, if reversed { -dy * k } else { dy * k }, c.keys.precise);
+        c.pilot.mouse(dx * k, if reversed { -dy * k } else { dy * k }, &c.keys);
+    }
+
+    /// Zooms while held, and picks the enemy closest to the sight.
+    fn focus(&mut self, down: bool) {
+        let c = &mut self.controls;
+        c.keys.precise = down;
+        if let Some(me) = self.game.as_ref().filter(|_| down).and_then(|g| g.battle.me()) {
+            let sight = c.pilot.sight(me.rot);
+            c.target = self.game.as_ref().map_or(NO_TARGET, |g| g.battle.enemy_ahead(sight));
+        }
     }
 
     fn key(&mut self, code: KeyCode, down: bool, event_loop: &ActiveEventLoop) {
+        if code == KeyCode::KeyF {
+            self.focus(down);
+        }
         let k = &mut self.controls.keys;
         // Places on the keyboard, not letters: Z Q S D on a French one.
         match code {
@@ -252,6 +267,7 @@ impl App {
             KeyCode::Digit2 if down => self.settings.style = Style::ALL[1],
             KeyCode::Digit3 if down => self.settings.style = Style::ALL[2],
             KeyCode::Digit4 if down => self.settings.style = Style::ALL[3],
+            KeyCode::Digit5 if down => self.settings.style = Style::ALL[4],
             KeyCode::F11 if down => {
                 if let Some(s) = &self.screen {
                     let full = s.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
@@ -380,7 +396,7 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
     let (Some(me), Some(t)) = (battle.me(), battle.alive_target(c.target)) else {
         return Input { throttle: 200, ..Input::default() };
     };
-    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO };
+    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
     let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
     c.pilot.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];
     input
@@ -434,15 +450,8 @@ impl ApplicationHandler for App {
                 let down = state == ElementState::Pressed;
                 match button {
                     MouseButton::Left => self.controls.keys.fire = down && captured,
-                    MouseButton::Right => {
-                        let c = &mut self.controls;
-                        c.keys.precise = down && captured;
-                        if let Some(g) = self.game.as_ref().filter(|_| c.keys.precise)
-                            && let Some(me) = g.battle.me()
-                        {
-                            c.target = g.battle.enemy_ahead(c.pilot.sight(me.rot));
-                        }
-                    }
+                    MouseButton::Right if self.settings.style.brakes() => self.controls.keys.brake = down && captured,
+                    MouseButton::Right | MouseButton::Middle => self.focus(down && captured),
                     _ => {}
                 }
             }

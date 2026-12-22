@@ -139,7 +139,7 @@ impl Scene {
         let (offset, k, k_roll) = if self.cockpit {
             (vec3(0.0, 1.7, 2.0), 1.0, 1.0)
         } else {
-            (vec3(0.0, 6.0, -24.0 - 5.0 * (speed - 1.0).max(0.0)), 1.0 - (-ease * dt).exp(), 1.0 - (-ease_roll * dt).exp())
+            (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-ease * dt).exp(), 1.0 - (-ease_roll * dt).exp())
         };
         // After a respawn, jump there at once.
         let far = (self.camera.pos - me.pos).length() > 200.0;
@@ -161,7 +161,7 @@ impl Scene {
         let from = if self.cockpit { me.rot } else { steady };
         self.camera.pos = me.pos + from.rotate(offset);
         let hit = (1.0 - battle.since_im_hit * 3.0).max(0.0);
-        let wanted = (speed - 1.05).max(0.0) * 0.9 + me.strain() * 0.35 + hit * 2.5;
+        let wanted = (speed - 1.05).max(0.0) * 0.9 + if self.style == Style::Plane { me.strain() * 0.35 } else { 0.0 } + hit * 2.5;
         self.shake += (wanted - self.shake) * (1.0 - (-10.0 * dt).exp());
         let wave = |a: f32, b: f32| ((self.seconds * a).sin() + (self.seconds * b).sin()) * 0.0016 * self.shake;
         self.camera.rot = steady * Quat::from_scaled_axis(vec3(wave(61.0, 97.0), wave(53.0, 83.0), wave(41.0, 71.0)));

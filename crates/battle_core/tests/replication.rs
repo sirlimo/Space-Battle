@@ -3,7 +3,7 @@ use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
-use battle_core::sim::{Body, Class, Input, Team, World};
+use battle_core::sim::{Body, Class, Flight, Input, Team, World};
 use battle_core::state::NetState;
 
 const TICKS_PER_SEND: u32 = 3;
@@ -12,7 +12,7 @@ fn random_state(r: &mut Rng) -> NetState {
     let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
     let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
     NetState::new(
-        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO }, hp,
+        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
         Class::Fighter, Team::Red, false,
     )
@@ -171,7 +171,7 @@ fn own_ship_is_predicted_exactly() {
             let (_, p): (u32, Vec<u8>) = to_client.remove(0);
             client.receive(&p).unwrap();
         }
-        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, ..Input::default() };
+        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, flight: Flight::ALL[(n / 200) as usize % 5], brake: n % 150 < 50, slide: [90, 0, -40], ..Input::default() };
         client.input(input);
         if client.own().is_some_and(|o| o.input_done > 0) {
             let p = client.predict().unwrap();
