@@ -1,0 +1,7 @@
+[package]
+name = "loadtest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+battle_core = { path = "../battle_core" }

@@ -1,0 +1,267 @@
+//! What a client needs to know about a ship, in the reduced precision sent on
+//! the wire, and its encoding as a difference from a state the client has.
+
+use crate::bits::{BitReader, BitWriter};
+use crate::math::{Quat, Vec3, vec3};
+use crate::sim::{Class, TICK_RATE, Team};
+
+pub const MAX_SHIPS: usize = 1 << ID_BITS;
+pub const ID_BITS: u32 = 10;
+/// The battle fits in a cube of this half-size, in metres.
+pub const WORLD_HALF: f32 = 16_000.0;
+
+const POS_PER_M: f32 = 32.0;
+const VEL_PER_MS: f32 = 16.0;
+const POS_BITS: u32 = 20;
+const VEL_BITS: u32 = 14;
+const ROT_BITS: u32 = 10;
+const POS_LIMIT: i32 = (1 << (POS_BITS - 1)) - 1;
+const VEL_LIMIT: i32 = (1 << (VEL_BITS - 1)) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetState {
+    pub pos: [i32; 3],
+    pub vel: [i32; 3],
+    /// Index of the largest quaternion component, then the three others.
+    pub rot: [u32; 4],
+    /// Hull, engines, weapons: 0 (destroyed) to 15 (intact).
+    pub hp: [u8; 3],
+    /// Changes at each respawn, so a client never glides a ship to its new spot.
+    pub life: u8,
+    /// Counts shots, modulo 16. Clients draw the shots from this and the target.
+    pub shots: u8,
+    pub target: u16,
+    pub class: Class,
+    pub team: Team,
+}
+
+fn quantize(v: Vec3, scale: f32, limit: i32) -> [i32; 3] {
+    [v.x, v.y, v.z].map(|c| ((c * scale).round() as i32).clamp(-limit, limit))
+}
+
+fn dequantize(v: [i32; 3], scale: f32) -> Vec3 {
+    let k = 1.0 / scale;
+    vec3(v[0] as f32 * k, v[1] as f32 * k, v[2] as f32 * k)
+}
+
+fn pack_rot(q: Quat) -> [u32; 4] {
+    let c = [q.x, q.y, q.z, q.w];
+    let big = (0..4).max_by(|&a, &b| c[a].abs().total_cmp(&c[b].abs())).unwrap_or(3);
+    let sign = if c[big] < 0.0 { -1.0 } else { 1.0 };
+    let max = ((1 << ROT_BITS) - 1) as f32;
+    let mut out = [big as u32, 0, 0, 0];
+    let mut i = 1;
+    for (j, v) in c.iter().enumerate() {
+        if j != big {
+            let unit = (v * sign * std::f32::consts::FRAC_1_SQRT_2 + 0.5).clamp(0.0, 1.0);
+            out[i] = (unit * max).round() as u32;
+            i += 1;
+        }
+    }
+    out
+}
+
+fn unpack_rot(r: [u32; 4]) -> Quat {
+    let max = ((1 << ROT_BITS) - 1) as f32;
+    let mut c = [0.0f32; 4];
+    let mut sum = 0.0;
+    let mut i = 1;
+    for (j, v) in c.iter_mut().enumerate() {
+        if j != r[0] as usize {
+            *v = (r[i] as f32 / max - 0.5) * std::f32::consts::SQRT_2;
+            sum += *v * *v;
+            i += 1;
+        }
+    }
+    c[r[0] as usize & 3] = (1.0f32 - sum).max(0.0).sqrt();
+    Quat { x: c[0], y: c[1], z: c[2], w: c[3] }.normalized()
+}
+
+impl NetState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pos: Vec3, vel: Vec3, rot: Quat, hp: [u8; 3], life: u8, shots: u8, target: u16,
+        class: Class, team: Team,
+    ) -> NetState {
+        NetState {
+            pos: quantize(pos, POS_PER_M, POS_LIMIT),
+            vel: quantize(vel, VEL_PER_MS, VEL_LIMIT),
+            rot: pack_rot(rot),
+            hp,
+            life: life & 3,
+            shots: shots & 15,
+            target,
+            class,
+            team,
+        }
+    }
+    pub fn alive(&self) -> bool {
+        self.hp[0] > 0
+    }
+    pub fn position(&self) -> Vec3 {
+        dequantize(self.pos, POS_PER_M)
+    }
+    pub fn velocity(&self) -> Vec3 {
+        dequantize(self.vel, VEL_PER_MS)
+    }
+    pub fn rotation(&self) -> Quat {
+        unpack_rot(self.rot)
+    }
+
+    /// Where the ship would be `ticks` later in a straight line. Whole-number
+    /// arithmetic, so both ends of the connection get exactly the same answer.
+    pub fn extrapolated(&self, ticks: u32) -> NetState {
+        const DIV: i64 = TICK_RATE as i64 * (VEL_PER_MS / POS_PER_M * 1024.0) as i64;
+        let mut s = *self;
+        for i in 0..3 {
+            let moved = self.vel[i] as i64 * ticks as i64 * 1024 / DIV;
+            s.pos[i] = (self.pos[i] as i64 + moved).clamp(-POS_LIMIT as i64, POS_LIMIT as i64) as i32;
+        }
+        s
+    }
+
+    /// `base` is a state the client has, already extrapolated to now.
+    pub fn write(&self, w: &mut BitWriter, base: Option<&NetState>) {
+        let Some(b) = base else {
+            for p in self.pos {
+                w.write((p + POS_LIMIT) as u32, POS_BITS);
+            }
+            for v in self.vel {
+                w.write((v + VEL_LIMIT) as u32, VEL_BITS);
+            }
+            self.write_rot(w);
+            self.write_hp(w);
+            self.write_misc(w);
+            w.write(self.class as u32, 1);
+            w.write(self.team as u32, 1);
+            return;
+        };
+        write_triple(w, sub(self.pos, b.pos), POS_WIDTHS);
+        write_triple(w, sub(self.vel, b.vel), VEL_WIDTHS);
+        w.flag(self.rot != b.rot);
+        if self.rot != b.rot {
+            let d = [1, 2, 3].map(|i| self.rot[i] as i32 - b.rot[i] as i32);
+            let small = self.rot[0] == b.rot[0];
+            w.flag(small);
+            if small {
+                write_triple(w, d, ROT_WIDTHS);
+            } else {
+                self.write_rot(w);
+            }
+        }
+        w.flag(self.hp != b.hp);
+        if self.hp != b.hp {
+            self.write_hp(w);
+        }
+        let misc = (self.life, self.shots, self.target) != (b.life, b.shots, b.target);
+        w.flag(misc);
+        if misc {
+            self.write_misc(w);
+        }
+    }
+
+    pub fn read(r: &mut BitReader, base: Option<&NetState>) -> Option<NetState> {
+        let Some(b) = base else {
+            let mut pos = [0; 3];
+            for p in &mut pos {
+                *p = r.read(POS_BITS)? as i32 - POS_LIMIT;
+            }
+            let mut vel = [0; 3];
+            for v in &mut vel {
+                *v = r.read(VEL_BITS)? as i32 - VEL_LIMIT;
+            }
+            let rot = read_rot(r)?;
+            let hp = read_hp(r)?;
+            let (life, shots, target) = read_misc(r)?;
+            let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
+            let team = if r.flag()? { Team::Red } else { Team::Blue };
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, class, team });
+        };
+        let mut s = *b;
+        s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
+        s.vel = add(b.vel, read_triple(r, VEL_WIDTHS)?, VEL_LIMIT);
+        if r.flag()? {
+            if r.flag()? {
+                let d = read_triple(r, ROT_WIDTHS)?;
+                for (c, d) in s.rot[1..].iter_mut().zip(d) {
+                    *c = (*c as i32 + d).clamp(0, (1 << ROT_BITS) - 1) as u32;
+                }
+            } else {
+                s.rot = read_rot(r)?;
+            }
+        }
+        if r.flag()? {
+            s.hp = read_hp(r)?;
+        }
+        if r.flag()? {
+            (s.life, s.shots, s.target) = read_misc(r)?;
+        }
+        Some(s)
+    }
+
+    fn write_rot(&self, w: &mut BitWriter) {
+        w.write(self.rot[0], 2);
+        for c in &self.rot[1..] {
+            w.write(*c, ROT_BITS);
+        }
+    }
+    fn write_hp(&self, w: &mut BitWriter) {
+        for h in self.hp {
+            w.write(h as u32, 4);
+        }
+    }
+    fn write_misc(&self, w: &mut BitWriter) {
+        w.write(self.life as u32, 2);
+        w.write(self.shots as u32, 4);
+        w.write(self.target as u32, ID_BITS);
+    }
+}
+
+fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
+    Some([r.read(2)?, r.read(ROT_BITS)?, r.read(ROT_BITS)?, r.read(ROT_BITS)?])
+}
+fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
+    Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
+}
+fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16)> {
+    Some((r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16))
+}
+
+fn sub(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [i32; 3], b: [i32; 3], limit: i32) -> [i32; 3] {
+    [0, 1, 2].map(|i| (a[i] + b[i]).clamp(-limit, limit))
+}
+
+// Bits per number for the three sizes of difference; the last holds any value.
+const POS_WIDTHS: [u32; 3] = [5, 9, POS_BITS + 1];
+const VEL_WIDTHS: [u32; 3] = [4, 8, VEL_BITS + 1];
+const ROT_WIDTHS: [u32; 3] = [4, 7, ROT_BITS + 1];
+
+/// Two bits choose a width (0 = no change), then three signed numbers follow.
+fn write_triple(w: &mut BitWriter, d: [i32; 3], widths: [u32; 3]) {
+    if d == [0; 3] {
+        w.write(0, 2);
+        return;
+    }
+    let fits = |bits: u32| d.iter().all(|v| (-(1 << (bits - 1))..1 << (bits - 1)).contains(v));
+    let i = widths.iter().position(|&b| fits(b)).unwrap_or(2);
+    w.write(i as u32 + 1, 2);
+    for v in d {
+        w.write((v + (1 << (widths[i] - 1))) as u32, widths[i]);
+    }
+}
+
+fn read_triple(r: &mut BitReader, widths: [u32; 3]) -> Option<[i32; 3]> {
+    let size = r.read(2)? as usize;
+    if size == 0 {
+        return Some([0; 3]);
+    }
+    let bits = widths[size - 1];
+    let mut d = [0; 3];
+    for v in &mut d {
+        *v = r.read(bits)? as i32 - (1 << (bits - 1));
+    }
+    Some(d)
+}
