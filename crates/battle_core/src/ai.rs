@@ -22,7 +22,7 @@ impl Plan {
     pub fn input(&self, me: &Body, target: u16) -> Input {
         let (pitch, yaw, roll, ahead) = bank(me.rot, self.dir);
         let fire = self.attack && ahead > 0.998;
-        Input { pitch, yaw, roll, throttle: self.throttle, fire, boost: self.boost && ahead > 0.9, flat: false, target }
+        Input { pitch, yaw, roll, throttle: self.throttle, fire, boost: self.boost && ahead > 0.9, target, ..Input::default() }
     }
 }
 

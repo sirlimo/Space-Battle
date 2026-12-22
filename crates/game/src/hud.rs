@@ -7,6 +7,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2,
 use session::link::Status;
 
 use crate::battle::{Battle, Shown};
+use crate::pilot::{Pilot, Style};
 use crate::render::Camera;
 use crate::settings::Settings;
 
@@ -108,25 +109,25 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
     ui.horizontal(|ui| {
         ui.label("Pilotage :");
-        ui.selectable_value(&mut s.plane, true, "avion");
-        ui.selectable_value(&mut s.plane, false, "simple");
+        for style in Style::ALL {
+            ui.selectable_value(&mut s.style, style, style.name());
+        }
     });
-    if s.plane {
+    ui.label(RichText::new(s.style.how()).size(13.0).color(SOFT));
+    ui.checkbox(&mut s.help, "Aide à la visée : les tirs vont vers la cible proche du viseur");
+    if s.style == Style::Plane {
         ui.checkbox(&mut s.pull, "Tirer la souris vers soi lève le nez");
     } else {
         ui.checkbox(&mut s.invert, "Inverser haut et bas");
     }
     ui.add_space(4.0);
     for (key, what) in [
-        ("Souris", if s.plane { "s'incliner, lever ou baisser le nez" } else { "diriger le vaisseau" }),
         ("Clic gauche", "tirer"),
-        ("Clic droit", "viser l'ennemi devant soi"),
+        ("Clic droit", "choisir la cible ; garder enfoncé pour zoomer"),
         ("Z / S", "accélérer, ralentir"),
         ("Maj", "pleine puissance"),
-        ("Q / D", "s'incliner à gauche, à droite"),
-        ("A / E", "pivoter à gauche, à droite"),
         ("V", "vue extérieure ou cockpit"),
-        ("C", "pilotage avion ou simple"),
+        ("1 2 3 4", "changer de pilotage en vol"),
         ("Échap", "pause et code de la partie"),
     ] {
         ui.horizontal(|ui| {
@@ -178,11 +179,9 @@ pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, p
 pub struct Flight<'a> {
     pub battle: &'a Battle,
     pub camera: &'a Camera,
-    pub stick: [f32; 2],
-    pub throttle: f32,
+    pub pilot: &'a Pilot,
     pub target: u16,
     pub hint: bool,
-    pub plane: bool,
     pub style_changed: bool,
 }
 
@@ -212,7 +211,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         return;
     }
 
-    if f.plane {
+    if f.pilot.style == Style::Plane {
         horizon(&paint, f.camera, me, &at);
     }
 
@@ -238,23 +237,41 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
 
     // Where the shots go, and where the mouse is pulling the nose.
     if let Some(p) = at(me.pos + me.rot.rotate(Vec3::FORWARD) * 900.0) {
-        let c = if f.battle.since_i_hit < 0.12 { AMBER } else { Color32::WHITE.gamma_multiply(0.85) };
+        let c = if f.battle.since_i_hit < 0.12 || f.pilot.locked { AMBER } else { Color32::WHITE.gamma_multiply(0.85) };
         for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
             paint.line_segment([p + d * 6.0, p + d * 15.0], Stroke::new(2.0, c));
         }
-        let pull = Vec2::from(f.stick) * 110.0;
-        if pull.length() > 14.0 {
-            paint.line_segment([p + pull.normalized() * 18.0, p + pull], Stroke::new(1.0, SOFT.gamma_multiply(0.35)));
+        if !f.pilot.style.points() {
+            let pull = Vec2::from(f.pilot.stick) * 110.0;
+            if pull.length() > 14.0 {
+                paint.line_segment([p + pull.normalized() * 18.0, p + pull], Stroke::new(1.0, SOFT.gamma_multiply(0.35)));
+            }
+            paint.circle_stroke(p + pull, 5.0, Stroke::new(1.5, SOFT));
         }
-        paint.circle_stroke(p + pull, 5.0, Stroke::new(1.5, SOFT));
         if f.battle.since_kill < 1.6 {
             text(&paint, p + vec2(0.0, 56.0), Align2::CENTER_CENTER, 20.0, AMBER, "Ennemi détruit !");
         }
     }
 
+    // Where the player points, which the ship follows.
+    if f.pilot.style.points()
+        && let Some(p) = at(me.pos + f.pilot.look.rotate(Vec3::FORWARD) * 900.0)
+    {
+        let c = if f.pilot.locked { AMBER } else { Color32::WHITE };
+        paint.circle_stroke(p, 17.0, Stroke::new(2.0, c));
+        paint.circle_filled(p, 2.0, c);
+    }
+    let mut x = 24.0;
+    for (i, s) in Style::ALL.into_iter().enumerate() {
+        let on = s == f.pilot.style;
+        let label = format!("{} {}", i + 1, s.name());
+        let c = if on { AMBER } else { SOFT.gamma_multiply(0.55) };
+        text(&paint, pos2(area.left() + x, 24.0), Align2::LEFT_CENTER, 13.0, c, &label);
+        x += 14.0 + label.chars().count() as f32 * 7.0;
+    }
     if f.style_changed {
-        let name = if f.plane { "Pilotage avion" } else { "Pilotage simple" };
-        text(&paint, centre - vec2(0.0, 150.0), Align2::CENTER_CENTER, 22.0, AMBER, name);
+        text(&paint, centre - vec2(0.0, 190.0), Align2::CENTER_CENTER, 24.0, AMBER, f.pilot.style.name());
+        text(&paint, centre - vec2(0.0, 160.0), Align2::CENTER_CENTER, 15.0, Color32::WHITE, f.pilot.style.how());
     }
 
     // Ship's state, bottom left.
@@ -264,14 +281,10 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     }
     let x = area.right() - 24.0;
     text(&paint, pos2(x, area.bottom() - 92.0), Align2::RIGHT_CENTER, 24.0, Color32::WHITE, &format!("{:.0} m/s", me.vel.length()));
-    text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.throttle * 100.0));
+    text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = if f.plane {
-            "Penche avec Q / D ou la souris, puis tire la souris vers toi pour virer    Maj : pleine puissance    V : cockpit    Échap : commandes"
-        } else {
-            "Souris : diriger    Clic gauche : tirer    Clic droit : viser    Z / S : vitesse    Q / D : rouler    Échap : commandes"
-        };
+        let line = "1 2 3 4 : pilotage    Clic gauche : tirer    Clic droit : zoom    Maj : pleine puissance    V : cockpit    Échap : commandes";
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
 }

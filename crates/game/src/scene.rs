@@ -4,6 +4,7 @@ use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Shown};
+use crate::pilot::Style;
 use crate::render::{Camera, Frame, Glow, ShipInstance};
 
 const DUST: usize = 260;
@@ -12,7 +13,11 @@ const DUST_BOX: f32 = 260.0;
 pub struct Scene {
     pub camera: Camera,
     pub cockpit: bool,
-    pub plane: bool,
+    pub style: Style,
+    /// Where the player looks, when it is not simply ahead of the ship.
+    pub look: Quat,
+    pub zoomed: bool,
+    zoom: f32,
     /// How strongly the view trembles.
     shake: f32,
     dust: Vec<Vec3>,
@@ -38,7 +43,10 @@ impl Scene {
         Scene {
             camera: Camera { pos: vec3(-300.0, 150.0, -2600.0), rot: Quat::IDENTITY, fov: 1.1 },
             cockpit: false,
-            plane: true,
+            style: Style::Cursor,
+            look: Quat::IDENTITY,
+            zoomed: false,
+            zoom: 1.0,
             shake: 0.0,
             dust: (0..DUST).map(|_| rng.in_box(DUST_BOX)).collect(),
             seconds: 0.0,
@@ -126,8 +134,8 @@ impl Scene {
         }
         let speed = me.vel.length() / me.state.class.specs().speed;
         // Like a plane, the ship tilts before the view follows it.
-        let ease = if self.plane { 6.0 } else { 9.0 };
-        let ease_roll = if self.plane { 2.6 } else { 9.0 };
+        let ease = if self.style == Style::Plane { 6.0 } else { 14.0 };
+        let ease_roll = if self.style == Style::Plane { 2.6 } else { 14.0 };
         let (offset, k, k_roll) = if self.cockpit {
             (vec3(0.0, 1.7, 2.0), 1.0, 1.0)
         } else {
@@ -135,23 +143,29 @@ impl Scene {
         };
         // After a respawn, jump there at once.
         let far = (self.camera.pos - me.pos).length() > 200.0;
-        let steady = if far {
-            me.rot
+        // In the cockpit of a ship flown with a stick, the head stays still.
+        let ahead = self.style == Style::Plane || self.cockpit && !self.style.points();
+        let view = if ahead { me.rot } else { self.look };
+        let steady = if far || self.style.points() {
+            view
         } else {
-            let mut gap = self.steady.conjugate() * me.rot;
+            let mut gap = self.steady.conjugate() * view;
             if gap.w < 0.0 {
                 gap = Quat { x: -gap.x, y: -gap.y, z: -gap.z, w: -gap.w };
             }
             (self.steady * Quat::from_scaled_axis(vec3(gap.x * k, gap.y * k, gap.z * k_roll) * 2.0)).normalized()
         };
         self.steady = steady;
-        self.camera.pos = me.pos + steady.rotate(offset);
+        self.zoom += (if self.zoomed { 0.55 } else { 1.0 } - self.zoom) * (1.0 - (-12.0 * dt).exp());
+        // The eye stays in the seat while the head turns.
+        let from = if self.cockpit { me.rot } else { steady };
+        self.camera.pos = me.pos + from.rotate(offset);
         let hit = (1.0 - battle.since_im_hit * 3.0).max(0.0);
         let wanted = (speed - 1.05).max(0.0) * 0.9 + me.strain() * 0.35 + hit * 2.5;
         self.shake += (wanted - self.shake) * (1.0 - (-10.0 * dt).exp());
         let wave = |a: f32, b: f32| ((self.seconds * a).sin() + (self.seconds * b).sin()) * 0.0016 * self.shake;
         self.camera.rot = steady * Quat::from_scaled_axis(vec3(wave(61.0, 97.0), wave(53.0, 83.0), wave(41.0, 71.0)));
-        self.camera.fov = 1.05 + 0.12 * speed;
+        self.camera.fov = (1.05 + 0.12 * speed) * self.zoom;
     }
 
     /// Specks around the camera that show how fast it moves.

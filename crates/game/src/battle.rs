@@ -7,7 +7,7 @@ use battle_core::ai::lead;
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
-use battle_core::sim::{Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, TICK_RATE, Team, segment_gap};
+use battle_core::sim::{AIM_CONE, Body, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, TICK_RATE, Team, segment_gap};
 use battle_core::state::NetState;
 use session::link::{GuestLink, Status};
 
@@ -215,18 +215,19 @@ impl Battle {
         if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.hp[2] == 0 {
             return;
         }
-        let (pos, rot, team, class) = (me.pos, me.rot, me.state.team, me.state.class);
+        let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO };
+        let (team, class) = (me.state.team, me.state.class);
         self.next_shot = self.ticks + class.specs().fire_ticks;
         self.noises.push(Noise::MyShot);
-        self.fire_fighter(pos, rot, team, true);
+        self.fire_fighter(body.pos, body.rot, body.shot_direction(&input), team, true);
     }
 
     /// The host counts one shot from the nose; it is drawn as two, one per wing.
-    fn fire_fighter(&mut self, pos: Vec3, rot: Quat, team: Team, mine: bool) {
+    fn fire_fighter(&mut self, pos: Vec3, rot: Quat, dir: Vec3, team: Team, mine: bool) {
         for side in [-4.2, 4.2] {
             self.tracers.push(Tracer {
                 pos: pos + rot.rotate(vec3(side, -0.6, 6.0)),
-                vel: rot.rotate(Vec3::FORWARD) * SHOT_SPEED,
+                vel: dir * SHOT_SPEED,
                 team,
                 big: false,
                 mine,
@@ -301,7 +302,11 @@ impl Battle {
         match state.class {
             Class::Fighter => {
                 self.noises.push(Noise::Shot(pos));
-                self.fire_fighter(pos, rot, state.team, false);
+                // The guns of players turn a little towards their target.
+                let nose = rot.rotate(Vec3::FORWARD);
+                let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.human);
+                let dir = target.map(|t| lead(pos, t.pos, t.vel, SHOT_SPEED)).filter(|d| d.dot(nose) > AIM_CONE.cos());
+                self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false);
             }
             Class::Frigate => {
                 let Some(Some(t)) = self.ships.get(state.target as usize) else { return };
@@ -369,10 +374,9 @@ impl Battle {
         }
     }
 
-    /// The living enemy closest to the middle of the view.
-    pub fn enemy_ahead(&self) -> u16 {
+    /// The living enemy closest to where the player aims.
+    pub fn enemy_ahead(&self, ahead: Vec3) -> u16 {
         let Some(me) = self.me() else { return NO_TARGET };
-        let ahead = me.rot.rotate(Vec3::FORWARD);
         self.living()
             .filter(|(_, s)| s.state.team != me.state.team)
             .map(|(i, s)| {

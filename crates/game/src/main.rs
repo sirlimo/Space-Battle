@@ -3,6 +3,7 @@
 mod battle;
 mod hud;
 mod mesh;
+mod pilot;
 mod render;
 mod scene;
 mod settings;
@@ -11,9 +12,9 @@ mod sound;
 use std::sync::Arc;
 use std::time::Instant;
 
-use battle_core::ai::Brain;
+use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
-use battle_core::sim::{Body, Input, NO_TARGET, TICK_RATE};
+use battle_core::sim::{Body, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
 use session::host::{self, Host};
 use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, HostLink, Status, memory};
@@ -24,6 +25,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use battle::Battle;
+use pilot::{Keys, Pilot, Style};
 use hud::{Choice, Flight, Menu, Pause};
 use render::{Renderer, Ui};
 use scene::Scene;
@@ -71,25 +73,28 @@ struct Game {
     age: f32,
 }
 
-#[derive(Default)]
 struct Controls {
-    stick: [f32; 2],
-    throttle: f32,
-    faster: bool,
-    slower: bool,
-    roll_left: bool,
-    roll_right: bool,
-    rudder_left: bool,
-    rudder_right: bool,
-    nose_up: bool,
-    nose_down: bool,
-    boost: bool,
-    fire: bool,
+    keys: Keys,
     target: u16,
     /// Seconds since the way of flying was changed in flight.
     since_style: f32,
+    pilot: Pilot,
+    lives: u8,
     /// Used by the autopilot only.
-    pilot: Brain,
+    brain: Brain,
+}
+
+impl Controls {
+    fn new(style: Style) -> Controls {
+        Controls {
+            keys: Keys::default(),
+            target: NO_TARGET,
+            since_style: 0.0,
+            pilot: Pilot::new(style),
+            lives: 0,
+            brain: Brain::default(),
+        }
+    }
 }
 
 struct App {
@@ -121,7 +126,7 @@ fn main() {
         saved: settings.clone(),
         settings,
         menu: Menu::default(),
-        controls: Controls::default(),
+        controls: Controls::new(Style::Cursor),
         game: None,
         scene: Scene::new(),
         sounds: Sounds::new(),
@@ -136,7 +141,7 @@ impl App {
         self.menu.message = None;
         match self.open(start) {
             Ok(game) => {
-                self.controls = Controls { throttle: 0.8, target: NO_TARGET, since_style: 1e9, ..Controls::default() };
+                self.controls = Controls::new(if self.arguments.autopilot { Style::Plane } else { self.settings.style });
                 self.scene = Scene::new();
                 self.game = Some(game);
             }
@@ -194,78 +199,59 @@ impl App {
     fn input(&mut self, dt: f32) -> Input {
         let Some(game) = &self.game else { return Input::default() };
         let c = &mut self.controls;
+        c.since_style += dt;
+        let Some(me) = game.battle.me() else { return Input::default() };
+        if me.state.life != c.lives {
+            c.lives = me.state.life;
+            c.pilot.restart();
+        }
+        if !self.arguments.autopilot && c.pilot.style != self.settings.style {
+            c.pilot.style = self.settings.style;
+            c.pilot.restart();
+            c.since_style = 0.0;
+        }
         if game.battle.alive_target(c.target).is_none() {
-            c.target = game.battle.enemy_ahead();
+            c.target = game.battle.enemy_ahead(c.pilot.sight(me.rot));
         }
         if self.arguments.autopilot {
             return autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
         }
-        c.since_style += dt;
-        let push = c.faster as i32 as f32 - c.slower as i32 as f32;
-        c.throttle = (c.throttle + push * dt * 0.8).clamp(0.0, 1.0);
-        if game.paused {
-            return Input { throttle: (c.throttle * 255.0) as u8, target: c.target, ..Input::default() };
-        }
-        // Small movements around the centre are ignored, then finely graded.
-        let grade = |v: f32| {
-            let past = (v.abs() - 0.04).max(0.0) / 0.96;
-            (v.signum() * past.powf(1.3) * 127.0) as i8
-        };
-        let keys = |more: bool, less: bool| (more as i32 - less as i32) * 127;
-        let add = |a: i8, b: i32| (a as i32 + b).clamp(-127, 127) as i8;
-        let [x, y] = c.stick.map(grade);
-        let (yaw, roll) = if self.settings.plane {
-            // The mouse is the stick of a plane: sideways, it rolls. It comes
-            // back to the middle by itself, quickly for the roll.
-            c.stick[0] *= (-3.5 * dt).exp();
-            c.stick[1] *= (-0.7 * dt).exp();
-            (0, -x)
-        } else {
-            (x, 0)
-        };
-        Input {
-            pitch: add(y, keys(c.nose_down, c.nose_up)),
-            yaw: add(yaw, keys(c.rudder_right, c.rudder_left)),
-            roll: add(roll, keys(c.roll_left, c.roll_right)),
-            throttle: (c.throttle * 255.0) as u8,
-            fire: c.fire,
-            boost: c.boost,
-            flat: !self.settings.plane,
-            target: c.target,
-        }
+        let target = game.battle.alive_target(c.target).filter(|t| {
+            self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
+        });
+        let lead = target.map(|t| lead(me.pos, t.pos, t.vel, SHOT_SPEED));
+        let keys = if game.paused { Keys::default() } else { c.keys };
+        Input { target: c.target, ..c.pilot.input(dt, me.rot, &keys, lead) }
     }
 
     fn mouse(&mut self, dx: f32, dy: f32) {
-        let k = 0.0022 * self.settings.sensitivity;
-        let reversed = if self.settings.plane { self.settings.pull } else { self.settings.invert };
-        let up = if reversed { -1.0 } else { 1.0 };
-        let s = &mut self.controls.stick;
-        *s = [s[0] + dx * k, s[1] + dy * k * up];
-        let length = s[0].hypot(s[1]);
-        if length > 1.0 {
-            *s = s.map(|v| v / length);
-        }
+        let c = &mut self.controls;
+        let reversed = if c.pilot.style == Style::Plane { self.settings.pull } else { self.settings.invert };
+        let k = self.settings.sensitivity;
+        c.pilot.mouse(dx * k, if reversed { -dy * k } else { dy * k }, c.keys.precise);
     }
 
     fn key(&mut self, code: KeyCode, down: bool, event_loop: &ActiveEventLoop) {
-        let c = &mut self.controls;
+        let k = &mut self.controls.keys;
         // Places on the keyboard, not letters: Z Q S D on a French one.
         match code {
-            KeyCode::KeyW => c.faster = down,
-            KeyCode::KeyS => c.slower = down,
-            KeyCode::KeyQ => c.rudder_left = down,
-            KeyCode::KeyE => c.rudder_right = down,
-            KeyCode::ArrowDown => c.nose_up = down,
-            KeyCode::ArrowUp => c.nose_down = down,
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => c.boost = down,
-            KeyCode::KeyA | KeyCode::ArrowLeft => c.roll_left = down,
-            KeyCode::KeyD | KeyCode::ArrowRight => c.roll_right = down,
+            KeyCode::KeyW => k.z = down,
+            KeyCode::KeyS => k.s = down,
+            KeyCode::KeyA | KeyCode::ArrowLeft => k.q = down,
+            KeyCode::KeyD | KeyCode::ArrowRight => k.d = down,
+            KeyCode::KeyQ => k.a = down,
+            KeyCode::KeyE => k.e = down,
+            KeyCode::ArrowDown => k.nose_up = down,
+            KeyCode::ArrowUp => k.nose_down = down,
+            KeyCode::Space => k.rise = down,
+            KeyCode::ControlLeft | KeyCode::ControlRight => k.sink = down,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => k.boost = down,
             KeyCode::KeyV if down => self.settings.cockpit = !self.settings.cockpit,
-            KeyCode::KeyC if down => {
-                self.settings.plane = !self.settings.plane;
-                c.stick = [0.0; 2];
-                c.since_style = 0.0;
-            }
+            KeyCode::KeyC if down => self.settings.style = self.settings.style.next(),
+            KeyCode::Digit1 if down => self.settings.style = Style::ALL[0],
+            KeyCode::Digit2 if down => self.settings.style = Style::ALL[1],
+            KeyCode::Digit3 if down => self.settings.style = Style::ALL[2],
+            KeyCode::Digit4 if down => self.settings.style = Style::ALL[3],
             KeyCode::F11 if down => {
                 if let Some(s) = &self.screen {
                     let full = s.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
@@ -307,7 +293,9 @@ impl App {
         let frame = match &self.game {
             Some(g) if g.battle.me().is_some() => {
                 self.scene.cockpit = self.settings.cockpit;
-                self.scene.plane = self.settings.plane;
+                self.scene.style = self.controls.pilot.style;
+                self.scene.look = self.controls.pilot.look;
+                self.scene.zoomed = self.controls.keys.precise && !g.paused;
                 self.scene.build(&g.battle, dt)
             },
             _ => self.scene.drift(dt),
@@ -339,12 +327,10 @@ impl App {
                     hud::flight(ctx, &Flight {
                         battle: &g.battle,
                         camera: &scene.camera,
-                        stick: controls.stick,
-                        throttle: controls.throttle,
+                        pilot: &controls.pilot,
                         target: controls.target,
                         hint: g.age < 30.0,
-                        plane: settings.plane,
-                        style_changed: controls.since_style < 3.0,
+                        style_changed: controls.since_style < 7.0 && !g.paused,
                     });
                     if g.paused {
                         match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players)) {
@@ -395,8 +381,8 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
         return Input { throttle: 200, ..Input::default() };
     };
     let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO };
-    let input = c.pilot.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
-    c.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];
+    let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
+    c.pilot.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];
     input
 }
 
@@ -442,16 +428,19 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => s.renderer.resize(size.width, size.height),
             WindowEvent::RedrawRequested => self.frame(event_loop),
             WindowEvent::Focused(false) => {
-                let c = &mut self.controls;
-                *c = Controls { stick: c.stick, throttle: c.throttle, target: c.target, since_style: c.since_style, ..Controls::default() };
+                self.controls.keys = Keys::default();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => self.controls.fire = down && captured,
-                    MouseButton::Right if down && captured => {
-                        if let Some(g) = &self.game {
-                            self.controls.target = g.battle.enemy_ahead();
+                    MouseButton::Left => self.controls.keys.fire = down && captured,
+                    MouseButton::Right => {
+                        let c = &mut self.controls;
+                        c.keys.precise = down && captured;
+                        if let Some(g) = self.game.as_ref().filter(|_| c.keys.precise)
+                            && let Some(me) = g.battle.me()
+                        {
+                            c.target = g.battle.enemy_ahead(c.pilot.sight(me.rot));
                         }
                     }
                     _ => {}

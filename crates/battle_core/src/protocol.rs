@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{Body, Input};
+use crate::sim::{Body, Flight, Input, NO_TARGET};
 use crate::state::ID_BITS;
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/2";
+pub const VERSION: &[u8] = b"space-battle/3";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -49,7 +49,15 @@ impl ClientPacket {
             w.write(i.throttle as u32, 8);
             w.flag(i.fire);
             w.flag(i.boost);
-            w.flag(i.flat);
+            w.write(i.flight as u32, 2);
+            for v in i.aim {
+                w.write(v as u8 as u32, 8);
+            }
+            if i.flight == Flight::Weightless {
+                for v in i.slide {
+                    w.write(v as u8 as u32, 8);
+                }
+            }
             w.write(i.target as u32, ID_BITS);
         }
         w.finish()
@@ -59,16 +67,30 @@ impl ClientPacket {
         let (ack, ack_bits, newest_input) = (r.read(16)? as u16, r.read(32)?, r.read(16)? as u16);
         let mut inputs = [Input::default(); INPUT_COPIES];
         for i in &mut inputs {
-            *i = Input {
+            let mut input = Input {
                 pitch: r.read(8)? as u8 as i8,
                 yaw: r.read(8)? as u8 as i8,
                 roll: r.read(8)? as u8 as i8,
                 throttle: r.read(8)? as u8,
                 fire: r.flag()?,
                 boost: r.flag()?,
-                flat: r.flag()?,
-                target: r.read(ID_BITS)? as u16,
+                flight: match r.read(2)? {
+                    0 => Flight::Plane,
+                    1 => Flight::Flat,
+                    2 => Flight::Weightless,
+                    _ => return None,
+                },
+                aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
+                slide: [0; 3],
+                target: NO_TARGET,
             };
+            if input.flight == Flight::Weightless {
+                for v in &mut input.slide {
+                    *v = r.read(8)? as u8 as i8;
+                }
+            }
+            input.target = r.read(ID_BITS)? as u16;
+            *i = input;
         }
         Some(ClientPacket { ack, ack_bits, newest_input, inputs })
     }

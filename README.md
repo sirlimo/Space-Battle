@@ -33,11 +33,17 @@ Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot
 
 ## Pilotage
 
-Les chasseurs volent comme des avions (`Body::fly_plane`) : ils s'inclinent
-vite, virent en tirant sur le manche, glissent un peu vers l'extérieur et ne
-s'arrêtent jamais. Une aile basse suffit à amorcer un virage vers elle. Le
-pilotage « simple » (`Body::fly_flat`) tourne à plat vers la souris ; la touche
-C passe de l'un à l'autre en vol. Les pilotes de l'ordinateur volent en avion.
+Quatre pilotages au choix, avec les touches 1 à 4 en vol (`crates/game/src/pilot.rs`) :
+
+1. **Viseur libre** : la souris montre où aller, le vaisseau suit et s'incline.
+2. **Virage assisté** : la souris est un manche, le vaisseau s'incline seul.
+3. **Avion** : il faut s'incliner puis tirer sur le manche (`Body::fly_plane`).
+4. **Apesanteur** : la souris vise, les touches poussent dans toutes les directions.
+
+Dans tous, les canons pivotent jusqu'à 8° autour du nez (`AIM_CONE`). L'aide à
+la visée, que l'on peut couper, dirige les tirs vers une cible proche du viseur ;
+avec un manche, le vaisseau accompagne aussi le mouvement de cette cible.
+Le test `aiming_help_makes_shots_land` mesure l'effet avec un joueur simulé.
 
 ## Limites connues
 

@@ -71,6 +71,20 @@ impl Class {
     }
 }
 
+/// How a fighter answers its controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flight {
+    /// Banks to turn, like a plane in air.
+    Plane = 0,
+    /// Turns the same in every direction and goes where it points.
+    Flat = 1,
+    /// Turns freely while it slides wherever it is pushed.
+    Weightless = 2,
+}
+
+/// The guns of a fighter turn this far from its nose, in radians.
+pub const AIM_CONE: f32 = 0.14;
+
 /// What a pilot asks of their ship, human or not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Input {
@@ -81,14 +95,17 @@ pub struct Input {
     pub fire: bool,
     /// Full power: much faster, but the ship turns less well.
     pub boost: bool,
-    /// Turns flat towards the mouse instead of banking like a plane.
-    pub flat: bool,
+    pub flight: Flight,
+    /// Where the guns point: right and up, as shares of `AIM_CONE`.
+    pub aim: [i8; 2],
+    /// Push to the right, up and forwards. Weightless flight only.
+    pub slide: [i8; 3],
     pub target: u16,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flat: false, target: NO_TARGET }
+        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flight: Flight::Plane, aim: [0; 2], slide: [0; 3], target: NO_TARGET }
     }
 }
 
@@ -128,10 +145,10 @@ impl Body {
     /// One tick of flight. The host runs this for every ship, and a player's
     /// machine for their own, so that the controls answer at once.
     pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
-        if class == Class::Fighter && !input.flat {
-            self.fly_plane(engine_share, input);
-        } else {
-            self.fly_flat(class, engine_share, input);
+        match (class, input.flight) {
+            (Class::Fighter, Flight::Plane) => self.fly_plane(engine_share, input),
+            (Class::Fighter, Flight::Weightless) => self.fly_weightless(engine_share, input),
+            _ => self.fly_flat(class, engine_share, input),
         }
         self.rot = (self.rot * Quat::from_scaled_axis(self.spin * DT)).normalized();
         self.pos += self.vel * DT;
@@ -140,10 +157,31 @@ impl Body {
         }
     }
 
+    /// Direction of a shot from a fighter.
+    pub fn shot_direction(&self, input: &Input) -> Vec3 {
+        let [x, y] = input.aim.map(|v| stick(v) * AIM_CONE);
+        self.rot.rotate(vec3(x, y, 1.0).normalized_or(Vec3::FORWARD))
+    }
+
+    fn turn_flat(&mut self, class: Class, input: &Input) {
+        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 2.2) * class.specs().turn_rate;
+        self.spin += (wanted - self.spin) * 0.12;
+    }
+
+    fn fly_weightless(&mut self, engine_share: f32, input: &Input) {
+        self.turn_flat(Class::Fighter, input);
+        // Seconds to reach most of its speed, or to lose it.
+        const EASE: f32 = 1.4;
+        let push = vec3(stick(input.slide[0]), stick(input.slide[1]), stick(input.slide[2]));
+        let push = push * (1.0 / push.length().max(1.0));
+        let boost = if input.boost { BOOST } else { 1.0 };
+        let wanted = self.rot.rotate(push) * (FIGHTER.speed * health(engine_share) * boost);
+        self.vel += (wanted - self.vel) * (DT / EASE);
+    }
+
     fn fly_flat(&mut self, class: Class, engine_share: f32, input: &Input) {
         let s = class.specs();
-        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 1.5) * s.turn_rate;
-        self.spin += (wanted - self.spin) * 0.12;
+        self.turn_flat(class, input);
         let boost = if input.boost { BOOST } else { 1.0 };
         let speed = s.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
         self.vel += (self.forward() * speed - self.vel) * 0.03;
@@ -334,7 +372,7 @@ impl World {
             return;
         }
         let dir = match ship.class {
-            Class::Fighter => ship.body.forward(),
+            Class::Fighter => ship.body.shot_direction(&ship.input),
             // Turrets aim by themselves at the chosen target.
             Class::Frigate => {
                 let Some(t) = self.ships.get(ship.input.target as usize).filter(|t| t.hull > 0.0) else { return };
