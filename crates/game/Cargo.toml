@@ -1,0 +1,20 @@
+[package]
+name = "game"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "space-battle"
+path = "src/main.rs"
+
+[dependencies]
+battle_core = { path = "../battle_core" }
+session = { path = "../session" }
+bytemuck = { version = "1", features = ["derive"] }
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = "0.38"
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "x11", "wayland"] }
+kira = { version = "0.12", default-features = false, features = ["cpal"] }
+pollster = "0.4"
+wgpu = "30"
+winit = "0.30"

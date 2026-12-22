@@ -111,7 +111,7 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
         count.store(players.len() as u32, Ordering::Relaxed);
 
         for p in players.values_mut() {
-            world.ships[p.ship].input = p.inputs.next();
+            world.ships[p.ship].input = p.inputs.take();
         }
         world.step();
         world.net_states(&mut states);

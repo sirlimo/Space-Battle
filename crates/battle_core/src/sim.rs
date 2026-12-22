@@ -290,7 +290,7 @@ impl World {
                 if (t.body.pos - ship.body.pos).length() > sp.range {
                     return;
                 }
-                let spread = self.rng.in_box(0.02);
+                let spread = self.rng.in_box(0.04);
                 (ai::lead(ship.body.pos, t.body.pos, t.body.vel, SHOT_SPEED) + spread).normalized_or(Vec3::FORWARD)
             }
         };

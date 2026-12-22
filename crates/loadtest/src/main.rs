@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use battle_core::protocol::{InputQueue, Own};
 use battle_core::server::Replicator;
 use battle_core::sim::{TICK_RATE, World};
 use battle_core::state::NetState;
@@ -39,7 +40,7 @@ fn options() -> Options {
         players: 40,
         frigates: 10,
         fighters: 290,
-        max_bytes: 1000,
+        max_bytes: 1080,
         rate: 30,
         seconds: 60,
         network: Network { loss: 0.02, delay_ms: 40.0, jitter_ms: 15.0 },
@@ -145,7 +146,8 @@ fn run_host(o: &Options, socket: &UdpSocket, addrs: &[SocketAddr], truth: &Truth
     for _ in 0..HEAD_START * TICK_RATE {
         world.step();
     }
-    let mut links: Vec<Replicator> = (0..o.players).map(|i| Replicator::new(i as u16, o.max_bytes, ticks_per_send)).collect();
+    let mut links: Vec<Replicator> = (0..o.players).map(|_| Replicator::new(o.max_bytes, ticks_per_send)).collect();
+    let mut inputs: Vec<InputQueue> = (0..o.players).map(|_| InputQueue::default()).collect();
     let mut st = HostStats::default();
     let mut buf = [0u8; 2048];
     let mut second_bytes = 0;
@@ -163,11 +165,14 @@ fn run_host(o: &Options, socket: &UdpSocket, addrs: &[SocketAddr], truth: &Truth
             if measured {
                 st.in_bytes += (len + HEADERS) as u64;
             }
-            if let Some(input) = links[i].receive(&buf[..len]) {
-                world.ships[i].input = input;
+            for (number, input) in links[i].receive(&buf[..len]).into_iter().flatten() {
+                inputs[i].push(number, input);
             }
         }
         let t1 = Instant::now();
+        for (ship, queue) in world.ships.iter_mut().zip(&mut inputs) {
+            ship.input = queue.take();
+        }
         world.step();
         let mut states = Vec::new();
         world.net_states(&mut states);
@@ -175,7 +180,16 @@ fn run_host(o: &Options, socket: &UdpSocket, addrs: &[SocketAddr], truth: &Truth
         // Players are served in turn, so that the upload has no spikes.
         for (i, link) in links.iter_mut().enumerate() {
             if (n + i as u32).is_multiple_of(ticks_per_send) {
-                let packet = link.build(world.tick, &states);
+                let s = &world.ships[i];
+                let own = Own {
+                    ship: i as u16,
+                    input_done: inputs[i].done,
+                    body: s.body,
+                    engine_share: s.engine_share(),
+                    kills: s.kills,
+                    score: world.score,
+                };
+                let packet = link.build(world.tick, &states, &own);
                 socket.send_to(&packet, addrs[i]).unwrap();
                 second_bytes += (packet.len() + HEADERS) as u64;
                 if measured {

@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/battle_core", "crates/loadtest", "crates/session"]
+members = ["crates/battle_core", "crates/loadtest", "crates/session", "crates/game"]
 
 [profile.release]
 debug = 1
+
+# What players receive: small, without the information used to find bugs.
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = true
+lto = "thin"

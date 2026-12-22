@@ -3,24 +3,42 @@
 Jeu de bataille de flottes spatiales, multijoueur, hébergé par un des joueurs,
 sur un moteur maison écrit en Rust.
 
-## État : étape 1, cœur réseau
+## État : étape 2, premier combat jouable
 
 - `crates/battle_core` : simulation de la bataille (vol, tirs, dégâts localisés,
-  pilotes de l'ordinateur) et envoi trié et compressé de son état à chaque joueur.
-  Ce code n'ouvre aucune connexion : il produit et lit des paquets, qui passeront
-  par Steam dans le jeu.
-- `crates/loadtest` : test de charge avec des joueurs simulés, sur de vraies
-  connexions UDP locales, avec un délai et des pertes ajoutés.
+  pilotes de l'ordinateur), envoi trié et compressé de son état à chaque joueur,
+  prédiction du vaisseau du joueur. Ce code n'ouvre aucune connexion.
+- `crates/session` : l'hôte, qui fait tourner la bataille sur son propre fil, et
+  les liaisons entre joueurs. `internet` relie les PC directement et
+  gratuitement avec iroh, sans compte ; une autre liaison (Steam par exemple)
+  peut s'ajouter à côté en suivant `link.rs`.
+- `crates/game` : la fenêtre, l'affichage (wgpu), le son (kira), les menus (egui).
+- `crates/loadtest` : test de charge avec des joueurs simulés.
 
 ## Lancer
 
 ```sh
+cargo run --release -p game
 cargo test
 cargo run --release -p loadtest
-cargo run --release -p loadtest -- --players 64 --frigates 20 --fighters 580 --bytes 1200
 ```
 
-## Mesures du 22 décembre 2026
+Version Windows depuis Linux (il faut `mingw-w64`) :
+
+```sh
+cargo build --profile dist --target x86_64-pc-windows-gnu -p game
+```
+
+Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot`.
+
+## Limites connues
+
+- Les relais publics d'iroh, utilisés quand deux PC ne peuvent pas se joindre
+  directement, sont prévus pour le développement et ont un débit limité. Avant
+  une vraie sortie, il faudra un autre relais.
+- La partie s'arrête si l'hôte la quitte.
+
+## Mesures de l'étape 1, 22 décembre 2026
 
 12 s de combat, 40 ms ± 15 de délai dans chaque sens, 2 % de pertes, processeur
 Xeon à 2,3 GHz, un seul cœur utilisé par l'hôte. L'écart est celui entre ce que

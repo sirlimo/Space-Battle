@@ -91,7 +91,7 @@ impl InputQueue {
     }
 
     /// The input for this tick. Repeats the last one if nothing arrived.
-    pub fn next(&mut self) -> Input {
+    pub fn take(&mut self) -> Input {
         if let Some((number, input)) = self.waiting.pop_front() {
             self.done = number;
             self.current = input;

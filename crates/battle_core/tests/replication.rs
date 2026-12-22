@@ -191,7 +191,7 @@ fn own_ship_is_predicted_exactly() {
             host.receive(&p).unwrap().into_iter().for_each(|(k, i)| queue.push(k, i));
         }
         if n > 20 || queue.done > 0 {
-            world.ships[0].input = queue.next();
+            world.ships[0].input = queue.take();
         }
         world.step();
         if let Some(b) = foreseen.get(&queue.done) {

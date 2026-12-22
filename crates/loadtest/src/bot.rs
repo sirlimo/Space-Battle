@@ -3,9 +3,10 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use battle_core::ai::{lead, steer};
+use battle_core::ai::Brain;
 use battle_core::client::ClientView;
-use battle_core::math::{Rng, Vec3};
+use battle_core::math::Rng;
+use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{Input, NO_TARGET, TICK_RATE};
 
 use crate::Truth;
@@ -39,7 +40,7 @@ impl Wire {
     }
 }
 
-const INPUT_PERIOD: Duration = Duration::from_millis(33);
+const INPUT_PERIOD: Duration = Duration::from_micros(1_000_000 / TICK_RATE as u64);
 
 pub struct Bot {
     socket: UdpSocket,
@@ -49,7 +50,8 @@ pub struct Bot {
     view: ClientView,
     rng: Rng,
     next_input: Instant,
-    evade_until: u32,
+    inputs: u32,
+    brain: Brain,
     pub packets: u64,
     pub refused: u64,
 }
@@ -66,7 +68,8 @@ impl Bot {
             view: ClientView::default(),
             rng: Rng::new(1000 + i as u64),
             next_input: Instant::now() + INPUT_PERIOD * i as u32 / 40,
-            evade_until: 0,
+            inputs: 0,
+            brain: Brain::default(),
             packets: 0,
             refused: 0,
         }
@@ -91,11 +94,14 @@ impl Bot {
                 self.compare(truth, stats);
             }
         }
-        if now >= self.next_input {
+        while now >= self.next_input {
             self.next_input += INPUT_PERIOD;
+            self.inputs += 1;
             let input = self.fly();
-            let packet = self.view.build(input);
-            self.outgoing.push(packet, now, &mut self.rng);
+            self.view.input(input);
+            if self.inputs.is_multiple_of(TICKS_PER_CLIENT_PACKET) {
+                self.outgoing.push(self.view.build(), now, &mut self.rng);
+            }
         }
         for packet in self.outgoing.due(now) {
             let _ = self.socket.send_to(&packet, self.host);
@@ -105,7 +111,7 @@ impl Bot {
     fn compare(&self, truth: &Truth, stats: &mut ViewStats) {
         let tick = self.view.tick;
         let Some(real) = truth.get(tick) else { return };
-        let me = self.view.ship as usize;
+        let Some(me) = self.view.own().map(|o| o.ship as usize) else { return };
         let eye = real[me].position();
         for (i, r) in real.iter().enumerate().filter(|(i, _)| *i != me) {
             let (Some(seen), Some((t, _))) = (self.view.estimate(i, tick), self.view.known(i)) else {
@@ -122,30 +128,23 @@ impl Bot {
         }
     }
 
+    /// Flies in predicted time, as the game does: own ship and targets are
+    /// where they will be when the host uses this input.
     fn fly(&mut self) -> Input {
-        let tick = self.view.tick;
         let idle = Input { throttle: 255, ..Input::default() };
-        let Some((_, me)) = self.view.known(self.view.ship as usize) else { return idle };
+        let (Some(own), Some(p)) = (self.view.own(), self.view.predict()) else { return idle };
+        let Some((_, mine)) = self.view.known(own.ship as usize) else { return idle };
+        let (me, tick) = (p.body, p.tick);
         let mut best = (f32::MAX, NO_TARGET);
         for i in 0..self.view.ship_slots() {
-            if let Some(s) = self.view.estimate(i, tick).filter(|s| s.team != me.team && s.alive()) {
-                let d = (s.position() - me.position()).length();
+            if let Some(s) = self.view.estimate(i, tick).filter(|s| s.team != mine.team && s.alive()) {
+                let d = (s.position() - me.pos).length();
                 if d < best.0 {
                     best = (d, i as u16);
                 }
             }
         }
         let Some(target) = self.view.estimate(best.1 as usize, tick) else { return idle };
-        if best.0 < 120.0 {
-            self.evade_until = tick + TICK_RATE;
-        }
-        let evading = tick < self.evade_until;
-        let dir = if evading {
-            me.rotation().rotate(Vec3 { x: 0.5, y: 0.6, z: 0.6 })
-        } else {
-            lead(me.position(), target.position(), target.velocity(), 1200.0)
-        };
-        let (pitch, yaw, ahead) = steer(me.rotation(), dir);
-        Input { pitch, yaw, roll: 0, throttle: 255, fire: !evading && ahead > 0.99 && best.0 < 1200.0, target: best.1 }
+        self.brain.dogfight(&me, target.position(), target.velocity(), tick).input(&me, best.1)
     }
 }

@@ -1,0 +1,231 @@
+//! Ship shapes, built from code. Units are metres; ships point towards +Z.
+
+use battle_core::math::{Rng, Vec3, vec3};
+use bytemuck::{Pod, Zeroable};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
+    /// See `Paint`.
+    kind: f32,
+}
+
+#[derive(Clone, Copy)]
+enum Paint {
+    Plain = 0,
+    /// Takes the team's colour.
+    Team = 1,
+    Engine = 2,
+    Light = 3,
+}
+
+const HULL: [f32; 3] = [0.42, 0.44, 0.48];
+const DARK: [f32; 3] = [0.10, 0.11, 0.13];
+const PALE: [f32; 3] = [0.62, 0.64, 0.67];
+const GLASS: [f32; 3] = [0.03, 0.05, 0.08];
+
+#[derive(Default)]
+struct Builder {
+    out: Vec<Vertex>,
+}
+
+impl Builder {
+    /// A flat triangle; `inside` is any point behind it.
+    fn tri(&mut self, p: [Vec3; 3], inside: Vec3, color: [f32; 3], paint: Paint) {
+        let mut n = (p[1] - p[0]).cross(p[2] - p[0]);
+        if n.length() < 1e-6 {
+            return;
+        }
+        n = n.normalized_or(Vec3::FORWARD);
+        if n.dot(p[0] - inside) < 0.0 {
+            n = -n;
+        }
+        for v in p {
+            self.out.push(Vertex { pos: [v.x, v.y, v.z], normal: [n.x, n.y, n.z], color, kind: paint as i32 as f32 });
+        }
+    }
+    fn quad(&mut self, p: [Vec3; 4], inside: Vec3, color: [f32; 3], paint: Paint) {
+        self.tri([p[0], p[1], p[2]], inside, color, paint);
+        self.tri([p[0], p[2], p[3]], inside, color, paint);
+    }
+    /// A tube through rings of the same number of points, closed at both ends.
+    fn loft(&mut self, rings: &[Vec<Vec3>], color: [f32; 3], paint: Paint) {
+        let middle = |r: &Vec<Vec3>| r.iter().fold(Vec3::ZERO, |a, &b| a + b) * (1.0 / r.len() as f32);
+        for w in rings.windows(2) {
+            let inside = (middle(&w[0]) + middle(&w[1])) * 0.5;
+            let n = w[0].len();
+            for i in 0..n {
+                let j = (i + 1) % n;
+                self.quad([w[0][i], w[0][j], w[1][j], w[1][i]], inside, color, paint);
+            }
+        }
+        let (first, last) = (&rings[0], &rings[rings.len() - 1]);
+        let centre = (middle(first) + middle(last)) * 0.5;
+        for ring in [first, last] {
+            let m = middle(ring);
+            for i in 0..ring.len() {
+                self.tri([m, ring[i], ring[(i + 1) % ring.len()]], centre, color, paint);
+            }
+        }
+    }
+    fn block(&mut self, c: Vec3, half: Vec3, color: [f32; 3], paint: Paint) {
+        self.loft(&[rect(c.x, c.y, half.x, half.y, c.z - half.z), rect(c.x, c.y, half.x, half.y, c.z + half.z)], color, paint);
+    }
+    fn both_sides(&mut self, make: impl Fn(&mut Builder, f32)) {
+        make(self, 1.0);
+        make(self, -1.0);
+    }
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32, z: f32) -> Vec<Vec3> {
+    vec![vec3(x - w, y - h, z), vec3(x + w, y - h, z), vec3(x + w, y + h, z), vec3(x - w, y + h, z)]
+}
+
+/// An ellipse with `n` corners.
+fn ring(x: f32, y: f32, w: f32, h: f32, z: f32, n: usize) -> Vec<Vec3> {
+    (0..n)
+        .map(|i| {
+            let a = (i as f32 + 0.5) / n as f32 * std::f32::consts::TAU;
+            vec3(x + a.cos() * w, y + a.sin() * h, z)
+        })
+        .collect()
+}
+
+pub fn fighter() -> Vec<Vertex> {
+    let mut b = Builder::default();
+    b.loft(
+        &[
+            ring(0.0, 0.0, 1.1, 0.9, -5.5, 8),
+            ring(0.0, 0.1, 1.5, 1.15, -2.5, 8),
+            ring(0.0, 0.0, 1.25, 1.0, 2.0, 8),
+            ring(0.0, -0.2, 0.7, 0.5, 6.0, 8),
+            ring(0.0, -0.3, 0.2, 0.15, 8.6, 8),
+        ],
+        PALE,
+        Paint::Plain,
+    );
+    b.loft(
+        &[
+            ring(0.0, 0.8, 0.45, 0.2, -1.6, 6),
+            ring(0.0, 0.95, 0.65, 0.62, 0.0, 6),
+            ring(0.0, 0.75, 0.55, 0.45, 1.8, 6),
+            ring(0.0, 0.4, 0.3, 0.12, 3.6, 6),
+        ],
+        GLASS,
+        Paint::Plain,
+    );
+    b.both_sides(|b, s| {
+        // Wing: a wide root, swept back to a thin tip, with a coloured band.
+        let wing = |x: f32, back: f32, front: f32, t: f32, y: f32| {
+            vec![vec3(s * x, y, back), vec3(s * x, y + t, back + (front - back) * 0.4), vec3(s * x, y, front), vec3(s * x, y - t, back + (front - back) * 0.4)]
+        };
+        b.loft(&[wing(1.0, -4.8, 2.4, 0.35, 0.0), wing(3.2, -4.8, 0.4, 0.24, -0.25)], HULL, Paint::Plain);
+        b.loft(&[wing(3.2, -4.8, 0.4, 0.26, -0.25), wing(4.6, -4.8, -0.9, 0.2, -0.42)], HULL, Paint::Team);
+        b.loft(&[wing(4.6, -4.8, -0.9, 0.18, -0.42), wing(6.6, -4.9, -2.7, 0.06, -0.65)], HULL, Paint::Plain);
+        // Cannon.
+        b.loft(&[ring(s * 4.2, -0.6, 0.2, 0.2, -2.6, 6), ring(s * 4.2, -0.6, 0.12, 0.12, 4.4, 6)], DARK, Paint::Plain);
+        // Engine and its flame.
+        b.loft(
+            &[ring(s * 1.9, 0.15, 0.7, 0.7, -5.9, 8), ring(s * 1.9, 0.15, 0.95, 0.95, -4.0, 8), ring(s * 1.8, 0.1, 0.55, 0.5, 0.6, 8)],
+            DARK,
+            Paint::Plain,
+        );
+        b.loft(&[ring(s * 1.9, 0.15, 0.5, 0.5, -6.0, 8), ring(s * 1.9, 0.15, 0.5, 0.5, -5.8, 8)], DARK, Paint::Engine);
+        // Tail fin.
+        b.loft(
+            &[
+                vec![vec3(s * 1.4, 0.7, -5.4), vec3(s * 1.55, 0.7, -3.8), vec3(s * 1.4, 0.7, -2.4), vec3(s * 1.25, 0.7, -3.8)],
+                vec![vec3(s * 2.3, 2.7, -6.2), vec3(s * 2.36, 2.7, -5.6), vec3(s * 2.3, 2.7, -5.0), vec3(s * 2.24, 2.7, -5.6)],
+            ],
+            HULL,
+            Paint::Team,
+        );
+    });
+    b.out
+}
+
+pub fn frigate() -> Vec<Vertex> {
+    let mut b = Builder::default();
+    let mut rng = Rng::new(77);
+    // Main hull: six-sided, widest at the back third.
+    let hull = |w: f32, h: f32, z: f32| {
+        vec![vec3(-w, 0.0, z), vec3(-w * 0.55, -h, z), vec3(w * 0.55, -h, z), vec3(w, 0.0, z), vec3(w * 0.6, h, z), vec3(-w * 0.6, h, z)]
+    };
+    b.loft(
+        &[hull(22.0, 15.0, -140.0), hull(32.0, 19.0, -95.0), hull(30.0, 18.0, -20.0), hull(21.0, 14.0, 70.0), hull(12.0, 9.0, 130.0), hull(4.0, 4.0, 164.0)],
+        HULL,
+        Paint::Plain,
+    );
+    // Tower and bridge.
+    b.loft(&[rect(0.0, 22.0, 12.0, 6.0, -105.0), rect(0.0, 22.0, 11.0, 6.0, -50.0), rect(0.0, 19.0, 7.0, 3.0, -25.0)], PALE, Paint::Plain);
+    b.loft(&[rect(0.0, 31.0, 9.0, 4.0, -98.0), rect(0.0, 31.0, 8.0, 3.5, -74.0)], HULL, Paint::Plain);
+    b.block(vec3(0.0, 31.5, -73.6), vec3(7.0, 1.0, 0.4), [1.0, 0.86, 0.6], Paint::Light);
+    b.block(vec3(0.0, 40.0, -90.0), vec3(0.5, 6.0, 0.5), DARK, Paint::Plain);
+    // Coloured bands across the top.
+    for z in [-128.0, 20.0, 34.0] {
+        b.block(vec3(0.0, if z < 0.0 { 15.5 } else { 15.0 }, z), vec3(13.0, 1.4, 4.0), HULL, Paint::Team);
+    }
+    b.both_sides(|b, s| {
+        // Side pods, with a team stripe.
+        b.loft(
+            &[ring(s * 36.0, -2.0, 6.0, 7.0, -120.0, 8), ring(s * 37.0, -2.0, 8.0, 9.0, -90.0, 8), ring(s * 34.0, -2.0, 5.0, 6.0, -10.0, 8)],
+            HULL,
+            Paint::Plain,
+        );
+        b.block(vec3(s * 43.5, -2.0, -86.0), vec3(1.4, 2.4, 20.0), HULL, Paint::Team);
+        b.loft(&[ring(s * 36.0, -2.0, 4.6, 5.4, -121.0, 8), ring(s * 36.0, -2.0, 4.6, 5.4, -119.0, 8)], DARK, Paint::Engine);
+        // Main engines.
+        for (x, y) in [(10.0, 5.0), (10.0, -7.0)] {
+            b.loft(&[ring(s * x, y, 6.6, 5.4, -148.0, 10), ring(s * x, y, 5.6, 4.6, -136.0, 10)], DARK, Paint::Plain);
+            b.loft(&[ring(s * x, y, 5.2, 4.2, -148.6, 10), ring(s * x, y, 5.2, 4.2, -147.0, 10)], DARK, Paint::Engine);
+        }
+        // Rows of windows, following the hull inwards towards the bow.
+        for row in 0..3 {
+            for i in 0..34 {
+                let z = -88.0 + i as f32 * 5.0;
+                let w = if z < -20.0 { 30.0 + (-20.0 - z) * 0.027 } else { 30.0 - (z + 20.0) * 0.1 };
+                let y = 2.5 + row as f32 * 3.6;
+                let slope = y / 17.0 * 0.42;
+                if (i * 7 + row * 5) % 4 != 0 {
+                    b.block(vec3(s * w * (1.0 - slope), y, z), vec3(0.35, 0.5, 1.1), [1.0, 0.86, 0.6], Paint::Light);
+                }
+            }
+        }
+        // Turrets.
+        for z in [-10.0, 50.0, 90.0] {
+            let y = if z > 60.0 { 13.0 } else { 17.0 };
+            b.loft(&[rect(s * 9.0, y, 3.6, 2.2, z - 4.0), rect(s * 9.0, y, 3.0, 1.6, z + 4.0)], DARK, Paint::Plain);
+            for dx in [-1.2, 1.2] {
+                b.block(vec3(s * 9.0 + dx, y + 0.6, z + 9.0), vec3(0.4, 0.4, 6.0), DARK, Paint::Plain);
+            }
+        }
+    });
+    // Machinery scattered over the hull breaks up the large flat faces.
+    for _ in 0..130 {
+        let z = rng.range(-125.0, 100.0);
+        let w = if z < 0.0 { 15.0 } else { 15.0 - z * 0.08 };
+        let top = rng.unit() < 0.5;
+        let y = if z < -20.0 { 18.0 } else { 18.0 - (z + 20.0) * 0.05 };
+        let half = vec3(rng.range(0.8, 3.5), rng.range(0.4, 1.3), rng.range(1.0, 6.0));
+        let shade = rng.range(0.6, 1.15);
+        b.block(vec3(rng.range(-w, w), if top { y } else { -y }, z), half, HULL.map(|c| c * shade), Paint::Plain);
+    }
+    b.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_fit_the_sizes_used_for_hits() {
+        for (mesh, reach) in [(fighter(), 10.0), (frigate(), 175.0)] {
+            assert!(mesh.len() > 300 && mesh.len().is_multiple_of(3));
+            let far = mesh.iter().map(|v| vec3(v.pos[0], v.pos[1], v.pos[2]).length()).fold(0.0, f32::max);
+            assert!(far > reach * 0.8 && far < reach, "{far}");
+        }
+    }
+}
