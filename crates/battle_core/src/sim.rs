@@ -8,8 +8,8 @@ pub const TICK_RATE: u32 = 60;
 pub const DT: f32 = 1.0 / TICK_RATE as f32;
 pub const NO_TARGET: u16 = MAX_SHIPS as u16 - 1;
 
-const SHOT_SPEED: f32 = 1200.0;
-const RESPAWN_TICKS: u32 = 5 * TICK_RATE;
+pub const SHOT_SPEED: f32 = 1200.0;
+pub const RESPAWN_TICKS: u32 = 5 * TICK_RATE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -88,14 +88,50 @@ impl Default for Input {
     }
 }
 
+/// Position and movement of a ship.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Body {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub rot: Quat,
+    /// Turn rate around the ship's own axes, in radians per second.
+    pub spin: Vec3,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Body { pos: Vec3::ZERO, vel: Vec3::ZERO, rot: Quat::IDENTITY, spin: Vec3::ZERO }
+    }
+}
+
+impl Body {
+    pub fn forward(&self) -> Vec3 {
+        self.rot.rotate(Vec3::FORWARD)
+    }
+
+    /// One tick of flight. The host runs this for every ship, and a player's
+    /// machine for their own, so that the controls answer at once.
+    pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
+        let s = class.specs();
+        let stick = |v: i8| v as f32 / 127.0;
+        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 1.5) * s.turn_rate;
+        self.spin += (wanted - self.spin) * 0.12;
+        self.rot = (self.rot * Quat::from_scaled_axis(self.spin * DT)).normalized();
+        let health = 0.35 + 0.65 * engine_share.clamp(0.0, 1.0);
+        let speed = s.speed * health * input.throttle as f32 / 255.0;
+        self.vel += (self.forward() * speed - self.vel) * 0.03;
+        self.pos += self.vel * DT;
+        for c in [&mut self.pos.x, &mut self.pos.y, &mut self.pos.z] {
+            *c = c.clamp(-WORLD_HALF, WORLD_HALF);
+        }
+    }
+}
+
 pub struct Ship {
     pub class: Class,
     pub team: Team,
     pub human: bool,
-    pub pos: Vec3,
-    pub vel: Vec3,
-    pub rot: Quat,
-    pub spin: Vec3,
+    pub body: Body,
     pub hull: f32,
     pub engines: f32,
     pub weapons: f32,
@@ -106,6 +142,12 @@ pub struct Ship {
     pub respawn_at: u32,
     ready_at: u32,
     pub(crate) brain: Brain,
+}
+
+impl Ship {
+    pub fn engine_share(&self) -> f32 {
+        self.engines / self.class.specs().engines
+    }
 }
 
 struct Shot {
@@ -120,26 +162,11 @@ struct Shot {
 pub struct World {
     pub tick: u32,
     pub ships: Vec<Ship>,
+    /// Ships destroyed by each team.
+    pub score: [u32; 2],
     shots: Vec<Shot>,
     grid: Grid,
     rng: Rng,
-}
-
-/// One tick of flight. Kept separate so clients can later predict their own ship.
-pub fn fly(ship: &mut Ship) {
-    let s = ship.class.specs();
-    let stick = |v: i8| v as f32 / 127.0;
-    let wanted = vec3(
-        stick(ship.input.pitch),
-        stick(ship.input.yaw),
-        stick(ship.input.roll),
-    ) * s.turn_rate;
-    ship.spin += (wanted - ship.spin) * 0.12;
-    ship.rot = (ship.rot * Quat::from_scaled_axis(ship.spin * DT)).normalized();
-    let health = 0.35 + 0.65 * (ship.engines / s.engines).max(0.0);
-    let speed = s.speed * health * ship.input.throttle as f32 / 255.0;
-    ship.vel += (ship.rot.rotate(Vec3::FORWARD) * speed - ship.vel) * 0.03;
-    ship.pos += ship.vel * DT;
 }
 
 impl World {
@@ -151,6 +178,7 @@ impl World {
         let mut w = World {
             tick: 0,
             ships: Vec::with_capacity(total),
+            score: [0; 2],
             shots: Vec::new(),
             grid: Grid::default(),
             rng: Rng::new(seed),
@@ -161,10 +189,7 @@ impl World {
                 class,
                 team: if i % 2 == 0 { Team::Blue } else { Team::Red },
                 human: i < humans,
-                pos: Vec3::ZERO,
-                vel: Vec3::ZERO,
-                rot: Quat::IDENTITY,
-                spin: Vec3::ZERO,
+                body: Body::default(),
                 hull: 0.0,
                 engines: 0.0,
                 weapons: 0.0,
@@ -193,7 +218,7 @@ impl World {
             // Anything not destroyed shows at least 1.
             let level = |v: f32, max: f32| if v <= 0.0 { 0 } else { ((v / max * 15.0).ceil() as u8).clamp(1, 15) };
             let hp = [level(s.hull, sp.hull), level(s.engines, sp.engines), level(s.weapons, sp.weapons)];
-            NetState::new(s.pos, s.vel, s.rot, hp, s.life, s.shots, s.input.target, s.class, s.team)
+            NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, s.human)
         }));
     }
 
@@ -209,14 +234,46 @@ impl World {
                 }
                 continue;
             }
-            fly(ship);
-            for c in [&mut ship.pos.x, &mut ship.pos.y, &mut ship.pos.z] {
-                *c = c.clamp(-WORLD_HALF, WORLD_HALF);
-            }
+            let engines = ship.engine_share();
+            ship.body.fly(ship.class, engines, &ship.input);
             self.shoot(i);
         }
+        self.crash_into_frigates();
         self.grid.build(&self.ships);
         self.move_shots();
+    }
+
+    /// Gives a player a fresh fighter, taken over from the computer.
+    pub fn take_ship(&mut self, team: Team) -> Option<usize> {
+        let i = self.ships.iter().position(|s| !s.human && s.class == Class::Fighter && s.team == team)?;
+        let ship = &mut self.ships[i];
+        ship.human = true;
+        ship.input = Input::default();
+        ship.kills = 0;
+        ship.life = (ship.life + 1) & 3;
+        spawn(ship, &mut self.rng);
+        Some(i)
+    }
+
+    /// The computer flies the ship again.
+    pub fn release_ship(&mut self, i: usize) {
+        self.ships[i].human = false;
+        self.ships[i].input = Input::default();
+    }
+
+    fn crash_into_frigates(&mut self) {
+        let hulls: Vec<(Vec3, Vec3)> = self
+            .ships
+            .iter()
+            .filter(|s| s.class == Class::Frigate && s.hull > 0.0)
+            .map(|s| (s.body.pos, s.body.forward() * FRIGATE.half_length))
+            .collect();
+        for ship in self.ships.iter_mut().filter(|s| s.class == Class::Fighter && s.hull > 0.0) {
+            let p = ship.body.pos;
+            if hulls.iter().any(|&(c, axis)| segment_gap(p, p, c - axis, c + axis).0 < FRIGATE.radius) {
+                destroy(ship, self.tick);
+            }
+        }
     }
 
     fn shoot(&mut self, i: usize) {
@@ -226,22 +283,22 @@ impl World {
             return;
         }
         let dir = match ship.class {
-            Class::Fighter => ship.rot.rotate(Vec3::FORWARD),
+            Class::Fighter => ship.body.forward(),
             // Turrets aim by themselves at the chosen target.
             Class::Frigate => {
                 let Some(t) = self.ships.get(ship.input.target as usize).filter(|t| t.hull > 0.0) else { return };
-                if (t.pos - ship.pos).length() > sp.range {
+                if (t.body.pos - ship.body.pos).length() > sp.range {
                     return;
                 }
                 let spread = self.rng.in_box(0.02);
-                (ai::lead(ship.pos, t.pos, t.vel, SHOT_SPEED) + spread).normalized_or(Vec3::FORWARD)
+                (ai::lead(ship.body.pos, t.body.pos, t.body.vel, SHOT_SPEED) + spread).normalized_or(Vec3::FORWARD)
             }
         };
         let ship = &mut self.ships[i];
         ship.ready_at = self.tick + sp.fire_ticks;
         ship.shots = (ship.shots + 1) & 15;
         self.shots.push(Shot {
-            pos: ship.pos + dir * (sp.radius + 5.0),
+            pos: ship.body.pos + dir * (sp.radius + 5.0),
             vel: dir * SHOT_SPEED,
             dies_at: self.tick + (sp.range / SHOT_SPEED * TICK_RATE as f32) as u32,
             owner: i as u16,
@@ -263,6 +320,7 @@ impl World {
                 let (owner, damage) = (shot.owner as usize, shot.damage);
                 if damage_ship(&mut self.ships[target], at, damage, tick) {
                     self.ships[owner].kills += 1;
+                    self.score[self.ships[owner].team as usize] += 1;
                 }
             }
             if hit.is_some() || tick >= self.shots[i].dies_at {
@@ -278,7 +336,7 @@ impl World {
 /// every hit hurts the hull. Returns true if the ship is destroyed.
 fn damage_ship(ship: &mut Ship, at: Vec3, damage: f32, tick: u32) -> bool {
     let sp = ship.class.specs();
-    let local = ship.rot.conjugate().rotate(at - ship.pos);
+    let local = ship.body.rot.conjugate().rotate(at - ship.body.pos);
     let length = sp.half_length + sp.radius;
     if local.z < -0.4 * length {
         ship.engines = (ship.engines - damage).max(0.0);
@@ -289,19 +347,26 @@ fn damage_ship(ship: &mut Ship, at: Vec3, damage: f32, tick: u32) -> bool {
     if ship.hull > 0.0 {
         return false;
     }
-    ship.hull = 0.0;
-    ship.vel = Vec3::ZERO;
-    ship.respawn_at = tick + RESPAWN_TICKS;
+    destroy(ship, tick);
     true
+}
+
+fn destroy(ship: &mut Ship, tick: u32) {
+    ship.hull = 0.0;
+    ship.body.vel = Vec3::ZERO;
+    ship.respawn_at = tick + RESPAWN_TICKS;
 }
 
 fn spawn(ship: &mut Ship, rng: &mut Rng) {
     let sp = ship.class.specs();
     let side = if ship.team == Team::Blue { -1.0 } else { 1.0 };
-    ship.pos = rng.in_box(1200.0) + vec3(0.0, 0.0, side * 2500.0);
-    ship.rot = if side < 0.0 { Quat::IDENTITY } else { Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), std::f32::consts::PI) };
-    ship.vel = ship.rot.rotate(Vec3::FORWARD) * sp.speed;
-    ship.spin = Vec3::ZERO;
+    let rot = if side < 0.0 { Quat::IDENTITY } else { Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), std::f32::consts::PI) };
+    ship.body = Body {
+        pos: rng.in_box(1200.0) + vec3(0.0, 0.0, side * 2500.0),
+        vel: rot.rotate(Vec3::FORWARD) * sp.speed,
+        rot,
+        spin: Vec3::ZERO,
+    };
     (ship.hull, ship.engines, ship.weapons) = (sp.hull, sp.engines, sp.weapons);
 }
 
@@ -329,7 +394,7 @@ impl Grid {
         self.big.clear();
         self.starts.clear();
         self.starts.resize(BUCKETS + 1, 0);
-        let of = |s: &Ship| bucket(cell(s.pos.x), cell(s.pos.y), cell(s.pos.z));
+        let of = |s: &Ship| bucket(cell(s.body.pos.x), cell(s.body.pos.y), cell(s.body.pos.z));
         for (i, s) in ships.iter().enumerate().filter(|(_, s)| s.hull > 0.0) {
             match s.class {
                 Class::Frigate => self.big.push(i as u16),
@@ -358,8 +423,8 @@ impl Grid {
                 return;
             }
             let sp = s.class.specs();
-            let axis = s.rot.rotate(Vec3::FORWARD) * sp.half_length;
-            let (dist, t) = segment_gap(from, to, s.pos - axis, s.pos + axis);
+            let axis = s.body.forward() * sp.half_length;
+            let (dist, t) = segment_gap(from, to, s.body.pos - axis, s.body.pos + axis);
             if dist <= sp.radius && best.is_none_or(|b| t < b.0) {
                 best = Some((t, i as usize, from + (to - from) * t));
             }
@@ -381,7 +446,7 @@ impl Grid {
 }
 
 /// Smallest distance between two segments, and where it falls on the first (0..1).
-fn segment_gap(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32) {
+pub fn segment_gap(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32) {
     let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
     let (a, e, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
     let c = d1.dot(r);
@@ -412,9 +477,9 @@ mod tests {
     #[test]
     fn a_shot_hits_the_hull_and_the_part_it_strikes() {
         let mut w = World::new(0, 0, 2, 1);
-        w.ships[0].pos = Vec3::ZERO;
-        w.ships[1].pos = vec3(0.0, 0.0, 500.0);
-        w.ships[1].rot = Quat::IDENTITY; // seen from behind by ship 0
+        w.ships[0].body.pos = Vec3::ZERO;
+        w.ships[1].body.pos = vec3(0.0, 0.0, 500.0);
+        w.ships[1].body.rot = Quat::IDENTITY; // seen from behind by ship 0
         w.grid.build(&w.ships);
         let hit = w.grid.first_hit(&w.ships, vec3(0.0, 0.0, 480.0), vec3(0.0, 0.0, 500.0), Team::Blue);
         let (i, _) = hit.expect("shot passes through the ship");
@@ -431,6 +496,6 @@ mod tests {
         }
         let kills: u32 = w.ships.iter().map(|s| s.kills).sum();
         assert!(kills > 10, "only {kills} kills in a minute");
-        assert!(w.ships.iter().all(|s| s.pos.length().is_finite()));
+        assert!(w.ships.iter().all(|s| s.body.pos.length().is_finite()));
     }
 }

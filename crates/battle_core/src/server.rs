@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 use crate::bits::BitWriter;
 use crate::math::Vec3;
-use crate::protocol::{AGE_BITS, ClientPacket, HISTORY, INPUT_COPIES, widen};
+use crate::protocol::{AGE_BITS, ClientPacket, HISTORY, Own, widen};
 use crate::sim::{Input, TICK_RATE};
 use crate::state::{ID_BITS, NetState};
 
@@ -45,34 +45,32 @@ struct Sent {
 
 /// Everything the host remembers about one player's connection.
 pub struct Replicator {
-    pub ship: u16,
     pub max_bytes: usize,
     /// A packet is built every this many ticks.
     pub ticks_per_send: u32,
     seq: u32,
-    client_seq: Option<u32>,
+    newest_input: u32,
     tracked: Vec<Tracked>,
     sent: VecDeque<Sent>,
     order: Vec<(f32, u16)>,
 }
 
 impl Replicator {
-    pub fn new(ship: u16, max_bytes: usize, ticks_per_send: u32) -> Replicator {
+    pub fn new(max_bytes: usize, ticks_per_send: u32) -> Replicator {
         Replicator {
-            ship,
             max_bytes,
             ticks_per_send,
             seq: 0,
-            client_seq: None,
+            newest_input: 0,
             tracked: Vec::new(),
             sent: VecDeque::new(),
             order: Vec::new(),
         }
     }
 
-    /// Handles a packet from the player. Returns the newest input, unless the
-    /// packet is malformed or older than one already handled.
-    pub fn receive(&mut self, bytes: &[u8]) -> Option<Input> {
+    /// Handles a packet from the player. Returns the inputs not seen before,
+    /// numbered, oldest first; None if the packet is malformed.
+    pub fn receive(&mut self, bytes: &[u8]) -> Option<Vec<(u32, Input)>> {
         let p = ClientPacket::decode(bytes)?;
         let ack = widen(p.ack as u32, self.seq);
         for s in &self.sent {
@@ -86,28 +84,27 @@ impl Replicator {
                 }
             }
         }
-        let seq = widen(p.seq as u32, self.client_seq.unwrap_or(p.seq as u32));
-        let newer = self.client_seq.is_none_or(|last| seq > last);
-        if newer {
-            let missed = self.client_seq.map_or(0, |last| seq - last - 1) as usize;
-            self.client_seq = Some(seq);
-            // A shot fired in a lost packet still counts.
-            let mut input = p.inputs[0];
-            input.fire |= p.inputs[1..=missed.min(INPUT_COPIES - 1)].iter().any(|i| i.fire);
-            return Some(input);
+        let newest = widen(p.newest_input as u32, self.newest_input);
+        let mut fresh = Vec::new();
+        for (age, input) in p.inputs.iter().enumerate().rev() {
+            let number = newest.wrapping_sub(age as u32);
+            if number.wrapping_sub(self.newest_input) as i32 > 0 {
+                self.newest_input = number;
+                fresh.push((number, *input));
+            }
         }
-        None
+        Some(fresh)
     }
 
-    pub fn build(&mut self, tick: u32, ships: &[NetState]) -> Vec<u8> {
+    pub fn build(&mut self, tick: u32, ships: &[NetState], own: &Own) -> Vec<u8> {
         self.seq += 1;
         self.tracked.resize(ships.len(), Tracked::default());
-        self.prioritize(tick, ships);
+        self.prioritize(tick, ships, own.ship);
 
         let mut w = BitWriter::default();
         w.write(self.seq & 0xFFFF, 16);
         w.write(tick, 32);
-        w.write(self.ship as u32, ID_BITS);
+        own.write(&mut w);
         let mut included = Vec::with_capacity(64);
         for &(_, id) in &self.order {
             let state = ships[id as usize];
@@ -143,14 +140,14 @@ impl Replicator {
         w.finish()
     }
 
-    fn prioritize(&mut self, tick: u32, ships: &[NetState]) {
-        let me = &ships[self.ship as usize];
+    fn prioritize(&mut self, tick: u32, ships: &[NetState], own: u16) {
+        let me = &ships[own as usize];
         let (eye, forward) = (me.position(), me.rotation().rotate(Vec3::FORWARD));
         self.order.clear();
         for (i, s) in ships.iter().enumerate() {
             let t = &mut self.tracked[i];
             let id = i as u16;
-            if id == self.ship {
+            if id == own {
                 self.order.push((f32::MAX, id));
                 continue;
             }
@@ -166,7 +163,7 @@ impl Replicator {
                         if dist > 300.0 && to.dot(forward) < 0.3 * dist {
                             notice *= 0.3; // off screen
                         }
-                        if s.target == self.ship || me.target == id {
+                        if s.target == own || me.target == id {
                             notice *= 3.0;
                         }
                         t.debt += notice;

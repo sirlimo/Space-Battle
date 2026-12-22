@@ -1,15 +1,24 @@
-//! Packet headers shared by both ends.
+//! Packet contents shared by both ends, other than ship states.
+
+use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
-use crate::sim::Input;
+use crate::math::{Quat, Vec3, vec3};
+use crate::sim::{Body, Input};
 use crate::state::ID_BITS;
+
+/// Two games can only play together if this is the same. Change it whenever
+/// packets change.
+pub const VERSION: &[u8] = b"space-battle/1";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
 pub const AGE_BITS: u32 = 7;
 
-/// Inputs repeated in each client packet, so one lost packet costs nothing.
-pub const INPUT_COPIES: usize = 3;
+/// Packets per second sent by a player: one for every two inputs.
+pub const TICKS_PER_CLIENT_PACKET: u32 = 2;
+/// Inputs in each packet. Each is sent twice, so one lost packet costs nothing.
+pub const INPUT_COPIES: usize = 4;
 
 /// Restores a full sequence number from its low 16 bits and a nearby value.
 pub fn widen(low: u32, near: u32) -> u32 {
@@ -19,20 +28,20 @@ pub fn widen(low: u32, near: u32) -> u32 {
 /// What a client sends: which packets it received, and its latest inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientPacket {
-    pub seq: u16,
     pub ack: u16,
     /// Bit n set: packet `ack - n` was received.
     pub ack_bits: u32,
-    /// Latest first.
+    /// Number of the first input below; each one after it is one older.
+    pub newest_input: u16,
     pub inputs: [Input; INPUT_COPIES],
 }
 
 impl ClientPacket {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.write(self.seq as u32, 16);
         w.write(self.ack as u32, 16);
         w.write(self.ack_bits, 32);
+        w.write(self.newest_input as u32, 16);
         for i in &self.inputs {
             w.write(i.pitch as u8 as u32, 8);
             w.write(i.yaw as u8 as u32, 8);
@@ -45,7 +54,7 @@ impl ClientPacket {
     }
     pub fn decode(bytes: &[u8]) -> Option<ClientPacket> {
         let r = &mut BitReader::new(bytes);
-        let (seq, ack, ack_bits) = (r.read(16)? as u16, r.read(16)? as u16, r.read(32)?);
+        let (ack, ack_bits, newest_input) = (r.read(16)? as u16, r.read(32)?, r.read(16)? as u16);
         let mut inputs = [Input::default(); INPUT_COPIES];
         for i in &mut inputs {
             *i = Input {
@@ -57,6 +66,87 @@ impl ClientPacket {
                 target: r.read(ID_BITS)? as u16,
             };
         }
-        Some(ClientPacket { seq, ack, ack_bits, inputs })
+        Some(ClientPacket { ack, ack_bits, newest_input, inputs })
+    }
+}
+
+/// Inputs received from a player, waiting for the tick that will use them.
+#[derive(Default)]
+pub struct InputQueue {
+    waiting: VecDeque<(u32, Input)>,
+    current: Input,
+    /// Number of the last input used.
+    pub done: u32,
+}
+
+impl InputQueue {
+    /// Beyond this many, the player's controls would feel late.
+    const LONGEST: usize = 8;
+
+    pub fn push(&mut self, number: u32, input: Input) {
+        self.waiting.push_back((number, input));
+        if self.waiting.len() > Self::LONGEST {
+            self.waiting.drain(..Self::LONGEST / 2);
+        }
+    }
+
+    /// The input for this tick. Repeats the last one if nothing arrived.
+    pub fn next(&mut self) -> Input {
+        if let Some((number, input)) = self.waiting.pop_front() {
+            self.done = number;
+            self.current = input;
+        }
+        self.current
+    }
+}
+
+/// What a player is told about the battle and their own ship. Their machine
+/// needs the ship's exact movement to predict it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub ship: u16,
+    /// Last of the player's inputs used in this state.
+    pub input_done: u32,
+    pub body: Body,
+    pub engine_share: f32,
+    pub kills: u32,
+    pub score: [u32; 2],
+}
+
+impl Own {
+    pub fn write(&self, w: &mut BitWriter) {
+        w.write(self.ship as u32, ID_BITS);
+        w.write(self.input_done, 32);
+        let b = &self.body;
+        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.engine_share, 0.0)] {
+            for c in [v.x, v.y, v.z] {
+                w.write(c.to_bits(), 32);
+            }
+        }
+        for n in [self.kills, self.score[0], self.score[1]] {
+            w.write(n.min(0xFFFF), 16);
+        }
+    }
+    pub fn read(r: &mut BitReader) -> Option<Own> {
+        let ship = r.read(ID_BITS)? as u16;
+        let input_done = r.read(32)?;
+        let mut v = [Vec3::ZERO; 5];
+        for v in &mut v {
+            for c in [&mut v.x, &mut v.y, &mut v.z] {
+                *c = f32::from_bits(r.read(32)?);
+                if !c.is_finite() {
+                    return None;
+                }
+            }
+        }
+        let rot = Quat { x: v[3].x, y: v[3].y, z: v[3].z, w: v[4].x };
+        Some(Own {
+            ship,
+            input_done,
+            body: Body { pos: v[0], vel: v[1], rot, spin: v[2] },
+            engine_share: v[4].y,
+            kills: r.read(16)?,
+            score: [r.read(16)?, r.read(16)?],
+        })
     }
 }

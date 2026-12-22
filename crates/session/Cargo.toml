@@ -1,0 +1,10 @@
+[package]
+name = "session"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+battle_core = { path = "../battle_core" }
+bytes = "1"
+iroh = "1.7"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }

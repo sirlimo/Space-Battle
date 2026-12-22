@@ -1,9 +1,9 @@
 use battle_core::bits::{BitReader, BitWriter};
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
-use battle_core::protocol::ClientPacket;
+use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
-use battle_core::sim::{Class, Input, Team, World};
+use battle_core::sim::{Body, Class, Input, Team, World};
 use battle_core::state::NetState;
 
 const TICKS_PER_SEND: u32 = 3;
@@ -12,10 +12,15 @@ fn random_state(r: &mut Rng) -> NetState {
     let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
     let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
     NetState::new(
-        r.in_box(16_000.0), r.in_box(500.0), q.normalized(), hp,
+        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
-        Class::Fighter, Team::Red,
+        Class::Fighter, Team::Red, false,
     )
+}
+
+fn own(w: &World, ship: usize, input_done: u32) -> Own {
+    let s = &w.ships[ship];
+    Own { ship: ship as u16, input_done, body: s.body, engine_share: s.engine_share(), kills: s.kills, score: w.score }
 }
 
 #[test]
@@ -42,7 +47,7 @@ fn rotation_survives_packing() {
     let mut r = Rng::new(2);
     for _ in 0..2000 {
         let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) }.normalized();
-        let s = NetState::new(Vec3::ZERO, Vec3::ZERO, q, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue);
+        let s = NetState::new(&Body { rot: q, ..Body::default() }, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue, false);
         let gap = q.rotate(Vec3::FORWARD) - s.rotation().rotate(Vec3::FORWARD);
         assert!(gap.length() < 0.005, "{q:?} became {:?}", s.rotation());
     }
@@ -76,7 +81,7 @@ fn states_round_trip_against_any_base() {
 fn heavy_loss_never_corrupts() {
     let mut r = Rng::new(4);
     let mut world = World::new(1, 2, 60, 5);
-    let mut host = Replicator::new(0, 700, TICKS_PER_SEND);
+    let mut host = Replicator::new(700, TICKS_PER_SEND);
     let mut client = ClientView::default();
     let mut late: Vec<Vec<u8>> = Vec::new();
     let mut truth = vec![Vec::new()];
@@ -86,7 +91,7 @@ fn heavy_loss_never_corrupts() {
         let mut now = Vec::new();
         world.net_states(&mut now);
         if world.tick.is_multiple_of(TICKS_PER_SEND) {
-            let packet = host.build(world.tick, &now);
+            let packet = host.build(world.tick, &now, &own(&world, 0, 0));
             assert!(packet.len() <= 700);
             truth.push(now);
             match r.next_u32() % 6 {
@@ -100,7 +105,8 @@ fn heavy_loss_never_corrupts() {
                 }
             }
             if r.next_u32() % 3 != 0 {
-                host.receive(&client.build(Input::default()));
+                client.input(Input::default());
+                host.receive(&client.build());
             }
             for id in 0..client.ship_slots() {
                 if let Some((t, s)) = client.known(id) {
@@ -117,7 +123,7 @@ fn heavy_loss_never_corrupts() {
 fn garbage_is_refused_without_a_crash() {
     let mut r = Rng::new(6);
     let mut world = World::new(1, 1, 30, 5);
-    let mut host = Replicator::new(0, 1200, 1);
+    let mut host = Replicator::new(1200, 1);
     let mut client = ClientView::default();
     let mut states = Vec::new();
     for _ in 0..20_000 {
@@ -131,8 +137,9 @@ fn garbage_is_refused_without_a_crash() {
     for _ in 0..2000 {
         world.step();
         world.net_states(&mut states);
-        let mut p = host.build(world.tick, &states);
-        let mut ack = client.build(Input::default());
+        let mut p = host.build(world.tick, &states, &own(&world, 0, 0));
+        client.input(Input::default());
+        let mut ack = client.build();
         host.receive(&ack);
         let (i, j) = (r.next_u32() as usize % p.len(), r.next_u32() as usize % ack.len());
         client.receive(&p);
@@ -142,4 +149,59 @@ fn garbage_is_refused_without_a_crash() {
         client.receive(&p);
         host.receive(&ack);
     }
+}
+
+/// The player's machine foresees exactly where the host will put their ship,
+/// even with a delay and lost packets, as long as the inputs get there in time.
+#[test]
+fn own_ship_is_predicted_exactly() {
+    let mut r = Rng::new(8);
+    let mut world = World::new(1, 0, 0, 5);
+    let mut host = Replicator::new(1000, 2);
+    let mut client = ClientView::default();
+    let mut queue = InputQueue::default();
+    let (mut to_host, mut to_client) = (Vec::new(), Vec::new());
+    let mut foreseen = std::collections::HashMap::new();
+    let (mut states, mut checked) = (Vec::new(), 0);
+    let mut last_loss = 0;
+    const DELAY: u32 = 5;
+    for n in 0..3000u32 {
+        // Player.
+        while to_client.first().is_some_and(|(due, _)| *due <= n) {
+            let (_, p): (u32, Vec<u8>) = to_client.remove(0);
+            client.receive(&p).unwrap();
+        }
+        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, throttle: 200, ..Input::default() };
+        client.input(input);
+        if client.own().is_some_and(|o| o.input_done > 0) {
+            let p = client.predict().unwrap();
+            foreseen.insert(n + 1, p.body);
+        }
+        if n % 2 == 0 {
+            // Never two lost packets in a row, which redundancy cannot cover.
+            if r.next_u32() % 10 != 0 || n - last_loss < 6 {
+                to_host.push((n + DELAY, client.build()));
+            } else {
+                last_loss = n;
+            }
+        }
+        // Host.
+        while to_host.first().is_some_and(|(due, _)| *due <= n) {
+            let (_, p) = to_host.remove(0);
+            host.receive(&p).unwrap().into_iter().for_each(|(k, i)| queue.push(k, i));
+        }
+        if n > 20 || queue.done > 0 {
+            world.ships[0].input = queue.next();
+        }
+        world.step();
+        if let Some(b) = foreseen.get(&queue.done) {
+            assert!((b.pos - world.ships[0].body.pos).length() < 12.0, "input {}", queue.done);
+            checked += ((b.pos - world.ships[0].body.pos).length() < 0.01) as u32;
+        }
+        world.net_states(&mut states);
+        if world.tick.is_multiple_of(2) {
+            to_client.push((n + DELAY, host.build(world.tick, &states, &own(&world, 0, queue.done))));
+        }
+    }
+    assert!(checked > 2500, "exact only {checked} times");
 }

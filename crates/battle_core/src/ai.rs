@@ -1,7 +1,7 @@
 //! Pilots for the ships without a human.
 
 use crate::math::{Quat, Vec3};
-use crate::sim::{Class, Input, NO_TARGET, Ship, TICK_RATE};
+use crate::sim::{Class, Input, NO_TARGET, SHOT_SPEED, Ship, TICK_RATE};
 
 #[derive(Default)]
 pub struct Brain {
@@ -29,6 +29,11 @@ pub fn steer(rot: Quat, dir: Vec3) -> (i8, i8, f32) {
 }
 
 pub fn think(ships: &mut [Ship], tick: u32) {
+    let frigates: Vec<(Vec3, Vec3)> = ships
+        .iter()
+        .filter(|s| s.class == Class::Frigate && s.hull > 0.0)
+        .map(|s| (s.body.pos, s.body.vel))
+        .collect();
     for i in 0..ships.len() {
         if ships[i].human || ships[i].hull <= 0.0 {
             continue;
@@ -39,13 +44,13 @@ pub fn think(ships: &mut [Ship], tick: u32) {
         if (tick + i as u32).is_multiple_of(TICK_RATE) || lost && (tick + i as u32).is_multiple_of(10) {
             ships[i].input.target = nearest_enemy(ships, i);
         }
-        let Some((pos, vel)) = ships.get(ships[i].input.target as usize).map(|t| (t.pos, t.vel)) else {
+        let Some((pos, vel)) = ships.get(ships[i].input.target as usize).map(|t| (t.body.pos, t.body.vel)) else {
             ships[i].input = Input { throttle: 128, ..Input::default() };
             continue;
         };
         let ship = &mut ships[i];
         let sp = ship.class.specs();
-        let to = pos - ship.pos;
+        let to = pos - ship.body.pos;
         let dist = to.length();
         match ship.class {
             Class::Fighter => {
@@ -54,18 +59,19 @@ pub fn think(ships: &mut [Ship], tick: u32) {
                 }
                 let evading = tick < ship.brain.evade_until;
                 let dir = if evading {
-                    (ship.rot.rotate(Vec3 { x: 0.6, y: 0.5, z: 1.0 }) - to * (0.5 / dist.max(1.0))).normalized_or(Vec3::FORWARD)
+                    (ship.body.rot.rotate(Vec3 { x: 0.6, y: 0.5, z: 1.0 }) - to * (0.5 / dist.max(1.0))).normalized_or(Vec3::FORWARD)
                 } else {
-                    lead(ship.pos, pos, vel, 1200.0)
+                    lead(ship.body.pos, pos, vel, SHOT_SPEED)
                 };
-                let (pitch, yaw, ahead) = steer(ship.rot, dir);
+                let dir = around(ship.body.pos, dir, &frigates);
+                let (pitch, yaw, ahead) = steer(ship.body.rot, dir);
                 ship.input.pitch = pitch;
                 ship.input.yaw = yaw;
                 ship.input.throttle = 255;
                 ship.input.fire = !evading && ahead > 0.995 && dist < sp.range * 0.7;
             }
             Class::Frigate => {
-                let (pitch, yaw, _) = steer(ship.rot, to.normalized_or(Vec3::FORWARD));
+                let (pitch, yaw, _) = steer(ship.body.rot, to.normalized_or(Vec3::FORWARD));
                 ship.input.pitch = pitch;
                 ship.input.yaw = yaw;
                 ship.input.throttle = if dist > 1500.0 { 255 } else { 60 };
@@ -75,12 +81,29 @@ pub fn think(ships: &mut [Ship], tick: u32) {
     }
 }
 
+/// Bends a direction so as not to fly into a frigate.
+fn around(from: Vec3, dir: Vec3, frigates: &[(Vec3, Vec3)]) -> Vec3 {
+    const CLEARANCE: f32 = 260.0;
+    let mut out = dir;
+    for &(pos, vel) in frigates {
+        let to = pos + vel - from;
+        let along = to.dot(dir);
+        let aside = dir * along - to;
+        let miss = aside.length();
+        if (-CLEARANCE..700.0).contains(&along) && miss < CLEARANCE {
+            let push = (1.0 - miss / CLEARANCE) * 2.0 + 0.3;
+            out += aside.normalized_or(Vec3 { x: 0.0, y: 1.0, z: 0.0 }) * push;
+        }
+    }
+    out.normalized_or(dir)
+}
+
 fn nearest_enemy(ships: &[Ship], i: usize) -> u16 {
     let me = &ships[i];
     let mut best = (f32::MAX, NO_TARGET);
     for (j, s) in ships.iter().enumerate() {
         if s.team != me.team && s.hull > 0.0 {
-            let d = s.pos - me.pos;
+            let d = s.body.pos - me.body.pos;
             let d2 = d.dot(d);
             if d2 < best.0 {
                 best = (d2, j as u16);
