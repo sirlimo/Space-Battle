@@ -171,7 +171,7 @@ fn own_ship_is_predicted_exactly() {
             let (_, p): (u32, Vec<u8>) = to_client.remove(0);
             client.receive(&p).unwrap();
         }
-        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, throttle: 200, ..Input::default() };
+        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, ..Input::default() };
         client.input(input);
         if client.own().is_some_and(|o| o.input_done > 0) {
             let p = client.predict().unwrap();

@@ -1,6 +1,8 @@
 //! The battle as this player sees it: smooths what arrives from the host,
 //! and adds what is only for the eyes, such as shots and explosions.
 
+use std::collections::VecDeque;
+
 use battle_core::ai::lead;
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3, vec3};
@@ -16,6 +18,44 @@ pub struct Shown {
     pub state: NetState,
     /// Seconds since the last visible hit.
     pub since_hit: f32,
+    /// Where the wing tips were lately, newest last, and how hard the ship
+    /// was turning then.
+    pub trail: VecDeque<([Vec3; 2], f32)>,
+    /// Seconds before the next point of the trail.
+    trail_in: f32,
+}
+
+const TRAIL_POINTS: usize = 16;
+const TRAIL_STEP: f32 = 0.05;
+/// Farther than this from the player, trails could not be seen.
+const TRAIL_REACH: f32 = 1500.0;
+
+impl Shown {
+    pub fn wing_tips(&self) -> [Vec3; 2] {
+        [-6.6, 6.6].map(|x| self.pos + self.rot.rotate(vec3(x, -0.65, -4.0)))
+    }
+
+    /// How hard the ship turns, 0 to 1, seen from how much it slides.
+    pub fn strain(&self) -> f32 {
+        let along = self.vel.normalized_or(Vec3::FORWARD).dot(self.rot.rotate(Vec3::FORWARD));
+        ((1.0 - along - 0.012) * 18.0).clamp(0.0, 1.0)
+    }
+
+    fn leave_trail(&mut self, dt: f32, near: bool) {
+        self.trail_in -= dt;
+        if self.trail_in > 0.0 {
+            return;
+        }
+        self.trail_in = TRAIL_STEP;
+        if !near {
+            self.trail.clear();
+            return;
+        }
+        if self.trail.len() == TRAIL_POINTS {
+            self.trail.pop_front();
+        }
+        self.trail.push_back((self.wing_tips(), self.strain()));
+    }
 }
 
 pub struct Tracer {
@@ -212,7 +252,7 @@ impl Battle {
                 pos = b.pos + b.vel * self.clock + self.pos_offset;
                 rot = (self.rot_offset * b.rot * Quat::from_scaled_axis(b.spin * self.clock)).normalized();
             }
-            let old = self.ships[id].take();
+            let mut old = self.ships[id].take();
             let same_life = old.as_ref().is_some_and(|o| (o.state.life, o.state.alive()) == (state.life, state.alive()));
             let mut since_hit = old.as_ref().map_or(NOT_YET, |o| o.since_hit + dt);
             if let Some(o) = &old {
@@ -246,7 +286,14 @@ impl Battle {
             if id == mine && state.alive() {
                 self.died_at = None;
             }
-            self.ships[id] = Some(Shown { pos, vel, rot, state, since_hit });
+            let (trail, trail_in) = match &mut old {
+                Some(o) if same_life => (std::mem::take(&mut o.trail), o.trail_in),
+                _ => (VecDeque::new(), 0.0),
+            };
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in };
+            let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
+            ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
+            self.ships[id] = Some(ship);
         }
     }
 

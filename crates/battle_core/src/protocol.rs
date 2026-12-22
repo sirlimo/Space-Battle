@@ -9,7 +9,7 @@ use crate::state::ID_BITS;
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/1";
+pub const VERSION: &[u8] = b"space-battle/2";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -48,6 +48,8 @@ impl ClientPacket {
             w.write(i.roll as u8 as u32, 8);
             w.write(i.throttle as u32, 8);
             w.flag(i.fire);
+            w.flag(i.boost);
+            w.flag(i.flat);
             w.write(i.target as u32, ID_BITS);
         }
         w.finish()
@@ -63,6 +65,8 @@ impl ClientPacket {
                 roll: r.read(8)? as u8 as i8,
                 throttle: r.read(8)? as u8,
                 fire: r.flag()?,
+                boost: r.flag()?,
+                flat: r.flag()?,
                 target: r.read(ID_BITS)? as u16,
             };
         }

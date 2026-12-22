@@ -147,6 +147,31 @@ pub fn fighter() -> Vec<Vertex> {
     b.out
 }
 
+/// What the pilot sees around them. The eye is at the origin.
+pub fn cockpit() -> Vec<Vertex> {
+    // Unlit by the sun in real life: the ship itself would be in the way.
+    const DIM: [f32; 3] = [0.022, 0.025, 0.032];
+    let mut b = Builder::default();
+    // Dashboard, with a hood over the instruments.
+    b.loft(&[rect(0.0, -0.98, 1.5, 0.30, 0.75), rect(0.0, -0.95, 1.15, 0.27, 1.55)], DIM, Paint::Plain);
+    b.loft(&[rect(0.0, -0.70, 0.46, 0.05, 1.0), rect(0.0, -0.64, 0.40, 0.05, 1.5)], DIM.map(|c| c * 1.6), Paint::Plain);
+    b.block(vec3(0.0, -0.592, 1.40), vec3(0.26, 0.006, 0.02), DARK, Paint::Engine);
+    b.both_sides(|b, s| {
+        for i in 0..4 {
+            let lamp = if i == 2 { [1.0, 0.45, 0.1] } else { [0.15, 0.6, 0.9] };
+            b.block(vec3(s * (0.62 + i as f32 * 0.09), -0.665, 1.42), vec3(0.022, 0.012, 0.03), lamp, Paint::Light);
+        }
+        // Canopy frame: a post on each side, meeting at the top.
+        let post = |x: f32, y: f32, z: f32, w: f32| rect(s * x, y, w, w, z);
+        b.loft(&[post(1.30, -0.80, 1.05, 0.055), post(1.16, 0.10, 1.25, 0.04)], DIM.map(|c| c * 1.8), Paint::Plain);
+        b.loft(&[post(1.16, 0.10, 1.25, 0.04), post(0.72, 0.80, 1.35, 0.04)], DIM.map(|c| c * 1.8), Paint::Plain);
+        b.loft(&[post(0.72, 0.80, 1.35, 0.04), post(0.0, 1.02, 1.40, 0.04)], DIM.map(|c| c * 1.8), Paint::Plain);
+        // Side rail.
+        b.loft(&[rect(s * 1.5, -0.82, 0.16, 0.14, 0.3), rect(s * 1.32, -0.84, 0.10, 0.10, 1.2)], DIM, Paint::Plain);
+    });
+    b.out
+}
+
 pub fn frigate() -> Vec<Vertex> {
     let mut b = Builder::default();
     let mut rng = Rng::new(77);

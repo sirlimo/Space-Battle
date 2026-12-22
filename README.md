@@ -31,6 +31,14 @@ cargo build --profile dist --target x86_64-pc-windows-gnu -p game
 
 Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot`.
 
+## Pilotage
+
+Les chasseurs volent comme des avions (`Body::fly_plane`) : ils s'inclinent
+vite, virent en tirant sur le manche, glissent un peu vers l'extérieur et ne
+s'arrêtent jamais. Une aile basse suffit à amorcer un virage vers elle. Le
+pilotage « simple » (`Body::fly_flat`) tourne à plat vers la souris ; la touche
+C passe de l'un à l'autre en vol. Les pilotes de l'ordinateur volent en avion.
+
 ## Limites connues
 
 - Les relais publics d'iroh, utilisés quand deux PC ne peuvent pas se joindre

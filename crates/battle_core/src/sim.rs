@@ -79,12 +79,16 @@ pub struct Input {
     pub roll: i8,
     pub throttle: u8,
     pub fire: bool,
+    /// Full power: much faster, but the ship turns less well.
+    pub boost: bool,
+    /// Turns flat towards the mouse instead of banking like a plane.
+    pub flat: bool,
     pub target: u16,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, target: NO_TARGET }
+        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flat: false, target: NO_TARGET }
     }
 }
 
@@ -104,6 +108,18 @@ impl Default for Body {
     }
 }
 
+/// How many times faster a ship goes at full power.
+pub const BOOST: f32 = 1.65;
+
+fn stick(v: i8) -> f32 {
+    v as f32 / 127.0
+}
+
+/// Share of its speed that a ship keeps with damaged engines.
+fn health(engine_share: f32) -> f32 {
+    0.35 + 0.65 * engine_share.clamp(0.0, 1.0)
+}
+
 impl Body {
     pub fn forward(&self) -> Vec3 {
         self.rot.rotate(Vec3::FORWARD)
@@ -112,18 +128,53 @@ impl Body {
     /// One tick of flight. The host runs this for every ship, and a player's
     /// machine for their own, so that the controls answer at once.
     pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
-        let s = class.specs();
-        let stick = |v: i8| v as f32 / 127.0;
-        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 1.5) * s.turn_rate;
-        self.spin += (wanted - self.spin) * 0.12;
+        if class == Class::Fighter && !input.flat {
+            self.fly_plane(engine_share, input);
+        } else {
+            self.fly_flat(class, engine_share, input);
+        }
         self.rot = (self.rot * Quat::from_scaled_axis(self.spin * DT)).normalized();
-        let health = 0.35 + 0.65 * engine_share.clamp(0.0, 1.0);
-        let speed = s.speed * health * input.throttle as f32 / 255.0;
-        self.vel += (self.forward() * speed - self.vel) * 0.03;
         self.pos += self.vel * DT;
         for c in [&mut self.pos.x, &mut self.pos.y, &mut self.pos.z] {
             *c = c.clamp(-WORLD_HALF, WORLD_HALF);
         }
+    }
+
+    fn fly_flat(&mut self, class: Class, engine_share: f32, input: &Input) {
+        let s = class.specs();
+        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 1.5) * s.turn_rate;
+        self.spin += (wanted - self.spin) * 0.12;
+        let boost = if input.boost { BOOST } else { 1.0 };
+        let speed = s.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
+        self.vel += (self.forward() * speed - self.vel) * 0.03;
+    }
+
+    /// Flies like a plane in air: rolls fast, pulls up well, barely turns with
+    /// the rudder, and a banked ship turns towards its lower wing.
+    fn fly_plane(&mut self, engine_share: f32, input: &Input) {
+        let forward = self.forward();
+        let along = self.vel.dot(forward);
+        let pace = along / FIGHTER.speed;
+        // The controls bite best at medium speed.
+        let grip = if pace < 0.7 { 0.6 + 0.4 * (pace / 0.7).max(0.0) } else { (1.0 - 0.45 * (pace - 0.7)).max(0.5) };
+        // Pulling up is stronger than pushing down, as pilots bear it better.
+        let pitch = stick(input.pitch) * if input.pitch < 0 { 1.7 } else { 0.95 };
+        let lean = -self.rot.rotate(vec3(1.0, 0.0, 0.0)).y;
+        let turn = self.rot.conjugate().rotate(vec3(0.0, lean * 0.4, 0.0));
+        let wanted = vec3(pitch, stick(input.yaw) * 0.45, 0.0) * grip + turn + vec3(0.0, 0.0, stick(input.roll) * 3.4);
+        self.spin.x += (wanted.x - self.spin.x) * 0.10;
+        self.spin.y += (wanted.y - self.spin.y) * 0.10;
+        self.spin.z += (wanted.z - self.spin.z) * 0.14;
+
+        // A plane never stops, gains speed slowly and loses some in hard turns.
+        let throttle = 0.35 + 0.65 * input.throttle as f32 / 255.0;
+        let boost = if input.boost { BOOST } else { 1.0 };
+        let effort = 1.0 - 0.14 * self.spin.x.abs();
+        let speed = FIGHTER.speed * health(engine_share) * throttle * boost * effort;
+        let gain = if input.boost { 0.028 } else { 0.014 };
+        // It slides outwards a little before following its nose.
+        let slide = self.vel - forward * along;
+        self.vel += forward * ((speed - along) * gain) - slide * 0.06;
     }
 }
 
@@ -473,6 +524,32 @@ pub fn segment_gap(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fighter_flies_like_a_plane() {
+        let fly = |b: &mut Body, input: Input, ticks: u32| (0..ticks).for_each(|_| b.fly(Class::Fighter, 1.0, &input));
+        let right_wing = |b: &Body| b.rot.rotate(vec3(1.0, 0.0, 0.0));
+        let cruise = Input { throttle: 200, ..Input::default() };
+        let mut b = Body::default();
+        fly(&mut b, cruise, 120);
+        assert!(b.forward().z > 0.999);
+
+        // Rolling right lowers the right wing, which alone starts a right turn.
+        fly(&mut b, Input { roll: -127, ..cruise }, 25);
+        assert!(right_wing(&b).y < -0.5);
+        let mut pulled = b;
+        fly(&mut b, cruise, 60);
+        assert!(b.forward().x > 0.2, "{:?}", b.forward());
+        // Pulling the stick makes the turn much tighter.
+        fly(&mut pulled, Input { pitch: -127, ..cruise }, 60);
+        assert!(pulled.forward().z < b.forward().z - 0.3);
+
+        // Even without power it keeps flying, and full power is faster.
+        fly(&mut b, Input::default(), 600);
+        assert!(b.vel.length() > 40.0);
+        fly(&mut b, Input { throttle: 255, boost: true, ..Input::default() }, 600);
+        assert!(b.vel.length() > 270.0);
+    }
 
     #[test]
     fn a_shot_hits_the_hull_and_the_part_it_strikes() {

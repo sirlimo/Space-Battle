@@ -57,6 +57,8 @@ pub struct Glow {
 pub struct Frame {
     pub fighters: Vec<ShipInstance>,
     pub frigates: Vec<ShipInstance>,
+    /// The inside of the player's ship, around the camera.
+    pub cockpits: Vec<ShipInstance>,
     pub glows: Vec<Glow>,
     /// 0 to 1: how red the edges of the screen are.
     pub hurt: f32,
@@ -133,8 +135,10 @@ pub struct Renderer {
     targets: Targets,
     fighter: Mesh,
     frigate: Mesh,
+    cockpit: Mesh,
     fighter_instances: Instances,
     frigate_instances: Instances,
+    cockpit_instances: Instances,
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
@@ -359,15 +363,16 @@ impl Renderer {
             }),
             count: v.len() as u32,
         };
-        let (fighter, frigate) = (make_mesh(mesh::fighter()), make_mesh(mesh::frigate()));
+        let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(mesh::frigate()), make_mesh(mesh::cockpit()));
         let targets = Targets::new(&device, &post_layout, &sampler, &effect_buffer, config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
             fighter_instances: Instances::new(&device),
             frigate_instances: Instances::new(&device),
+            cockpit_instances: Instances::new(&device),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scene_buffer, scene_group, effect_buffer, post_layout, sampler,
-            sky, ships, glow, first_down, down, up, finish, targets, fighter, frigate, egui, card,
+            sky, ships, glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
         })
     }
 
@@ -425,6 +430,7 @@ impl Renderer {
         self.queue.write_buffer(&self.effect_buffer, 0, bytemuck::cast_slice(&[frame.hurt, gamma, 0.0, 0.0]));
         self.fighter_instances.fill(&self.device, &self.queue, &frame.fighters);
         self.frigate_instances.fill(&self.device, &self.queue, &frame.frigates);
+        self.cockpit_instances.fill(&self.device, &self.queue, &frame.cockpits);
         self.glow_instances.fill(&self.device, &self.queue, &frame.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -446,7 +452,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_pipeline(&self.ships);
-            for (mesh, list) in [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances)] {
+            for (mesh, list) in [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances), (&self.cockpit, &self.cockpit_instances)] {
                 if list.len > 0 {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_vertex_buffer(1, list.buffer.slice(..));

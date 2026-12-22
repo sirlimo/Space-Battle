@@ -1,6 +1,6 @@
 //! Pilots for the ships without a human.
 
-use crate::math::{Quat, Vec3};
+use crate::math::{Quat, Vec3, vec3};
 use crate::sim::{Body, Class, Input, NO_TARGET, SHOT_SPEED, Ship, TICK_RATE};
 
 #[derive(Default)]
@@ -15,12 +15,14 @@ pub struct Plan {
     pub throttle: u8,
     /// Fire once the nose points in this direction.
     pub attack: bool,
+    pub boost: bool,
 }
 
 impl Plan {
     pub fn input(&self, me: &Body, target: u16) -> Input {
-        let (pitch, yaw, ahead) = steer(me.rot, self.dir);
-        Input { pitch, yaw, roll: 0, throttle: self.throttle, fire: self.attack && ahead > 0.998, target }
+        let (pitch, yaw, roll, ahead) = bank(me.rot, self.dir);
+        let fire = self.attack && ahead > 0.998;
+        Input { pitch, yaw, roll, throttle: self.throttle, fire, boost: self.boost && ahead > 0.9, flat: false, target }
     }
 }
 
@@ -35,13 +37,14 @@ impl Brain {
         }
         if tick < self.evade_until {
             let away = me.rot.rotate(Vec3 { x: 0.25, y: 0.2, z: 1.0 }) - to * (0.5 / dist);
-            return Plan { dir: away.normalized_or(Vec3::FORWARD), throttle: 255, attack: false };
+            return Plan { dir: away.normalized_or(Vec3::FORWARD), throttle: 255, attack: false, boost: true };
         }
         Plan {
             dir: lead(me.pos, target, target_vel, SHOT_SPEED),
             // Slower ships turn in a smaller circle.
             throttle: if facing < 0.5 { 130 } else { 255 },
-            attack: dist < Class::Fighter.specs().range * 0.7,
+            attack: dist < Class::Fighter.specs().range * 0.5,
+            boost: dist > 1200.0,
         }
     }
 }
@@ -50,6 +53,24 @@ impl Brain {
 pub fn lead(from: Vec3, target: Vec3, target_vel: Vec3, shot_speed: f32) -> Vec3 {
     let flight = (target - from).length() / shot_speed;
     (target + target_vel * flight - from).normalized_or(Vec3::FORWARD)
+}
+
+/// Stick position (pitch, yaw, roll) that turns a fighter towards a direction
+/// as a plane does, and how well it is aligned already (1 = dead ahead).
+fn bank(rot: Quat, dir: Vec3) -> (i8, i8, i8, f32) {
+    let l = rot.conjugate().rotate(dir);
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0) as i8;
+    let off = l.x.hypot(l.y);
+    if l.z > 0.0 && off < 0.12 {
+        // Nearly there: fine corrections, wings brought back level.
+        let level = -rot.rotate(vec3(1.0, 0.0, 0.0)).y;
+        return (q(-l.y * 9.0), q(l.x * 14.0), q(level * 0.5 - l.x * 3.0), l.z);
+    }
+    // Roll until the direction is above the canopy, then pull, though never
+    // as hard as a good player could.
+    let aside = l.x.atan2(l.y);
+    let pull = aside.cos().max(0.0).powi(2) * if l.z > 0.0 { (off * 4.0).min(1.0) } else { 1.0 };
+    (q(-pull * 0.7), q(l.x), q(-aside * 1.2), l.z)
 }
 
 /// Stick position that turns a ship towards a direction, and how well it is

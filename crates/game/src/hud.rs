@@ -1,7 +1,7 @@
 //! Menus and flight instruments.
 
 use battle_core::ai::lead;
-use battle_core::math::Vec3;
+use battle_core::math::{Vec3, vec3};
 use battle_core::sim::{Class, SHOT_SPEED, Team};
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 use session::link::Status;
@@ -106,15 +106,27 @@ fn battle_options(ui: &mut egui::Ui, s: &mut Settings) {
 fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.volume, 0.0..=1.0).text("volume"));
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
-    ui.checkbox(&mut s.invert, "Inverser haut et bas");
+    ui.horizontal(|ui| {
+        ui.label("Pilotage :");
+        ui.selectable_value(&mut s.plane, true, "avion");
+        ui.selectable_value(&mut s.plane, false, "simple");
+    });
+    if s.plane {
+        ui.checkbox(&mut s.pull, "Tirer la souris vers soi lève le nez");
+    } else {
+        ui.checkbox(&mut s.invert, "Inverser haut et bas");
+    }
     ui.add_space(4.0);
     for (key, what) in [
-        ("Souris", "diriger le vaisseau"),
+        ("Souris", if s.plane { "s'incliner, lever ou baisser le nez" } else { "diriger le vaisseau" }),
         ("Clic gauche", "tirer"),
         ("Clic droit", "viser l'ennemi devant soi"),
         ("Z / S", "accélérer, ralentir"),
-        ("Q / D", "rouler sur le côté"),
-        ("V", "changer de vue"),
+        ("Maj", "pleine puissance"),
+        ("Q / D", "s'incliner à gauche, à droite"),
+        ("A / E", "pivoter à gauche, à droite"),
+        ("V", "vue extérieure ou cockpit"),
+        ("C", "pilotage avion ou simple"),
         ("Échap", "pause et code de la partie"),
     ] {
         ui.horizontal(|ui| {
@@ -170,6 +182,8 @@ pub struct Flight<'a> {
     pub throttle: f32,
     pub target: u16,
     pub hint: bool,
+    pub plane: bool,
+    pub style_changed: bool,
 }
 
 pub fn flight(ctx: &egui::Context, f: &Flight) {
@@ -196,6 +210,10 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         let left = f.battle.respawn_in().ceil();
         text(&paint, centre + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
         return;
+    }
+
+    if f.plane {
+        horizon(&paint, f.camera, me, &at);
     }
 
     for (id, s) in f.battle.living() {
@@ -234,6 +252,11 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         }
     }
 
+    if f.style_changed {
+        let name = if f.plane { "Pilotage avion" } else { "Pilotage simple" };
+        text(&paint, centre - vec2(0.0, 150.0), Align2::CENTER_CENTER, 22.0, AMBER, name);
+    }
+
     // Ship's state, bottom left.
     for (i, (name, hp)) in ["Coque", "Moteurs", "Armes"].iter().zip(me.state.hp).enumerate() {
         let y = area.bottom() - 92.0 + i as f32 * 26.0;
@@ -244,8 +267,48 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = "Souris : diriger    Clic gauche : tirer    Clic droit : viser    Z / S : vitesse    Q / D : rouler    Échap : pause";
+        let line = if f.plane {
+            "Penche avec Q / D ou la souris, puis tire la souris vers toi pour virer    Maj : pleine puissance    V : cockpit    Échap : commandes"
+        } else {
+            "Souris : diriger    Clic gauche : tirer    Clic droit : viser    Z / S : vitesse    Q / D : rouler    Échap : commandes"
+        };
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
+    }
+}
+
+/// Lines that stay level while the ship tilts, as in a fighter plane.
+fn horizon(paint: &Painter, camera: &Camera, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    let up = vec3(0.0, 1.0, 0.0);
+    let ahead = camera.rot.rotate(Vec3::FORWARD);
+    let flat = ahead - up * ahead.dot(up);
+    // Looking straight up or down, there is no side to draw it on.
+    let shown = ((flat.length() - 0.15) * 5.0).clamp(0.0, 1.0);
+    let heading = flat.normalized_or(Vec3::FORWARD);
+    let side = up.cross(heading);
+    let point = |pitch: f32, x: f32| at(camera.pos + (heading * pitch.cos() + up * pitch.sin() + side * x) * 1000.0);
+    for step in -5i32..=5 {
+        let pitch = (step as f32 * 15.0).to_radians();
+        let (from, to, light) = if step == 0 { (0.10, 0.42, 0.55) } else { (0.10, 0.18, 0.3) };
+        let c = SOFT.gamma_multiply(light * shown);
+        for s in [-1.0, 1.0] {
+            let (Some(a), Some(b)) = (point(pitch, s * from), point(pitch, s * to)) else { continue };
+            if step < 0 {
+                paint.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(1.5, c), 6.0, 5.0));
+            } else {
+                paint.line_segment([a, b], Stroke::new(1.5, c));
+            }
+            if step != 0 {
+                paint.text(b + (b - a).normalized() * 14.0, Align2::CENTER_CENTER, (step * 15).abs(), FontId::proportional(11.0), c);
+            }
+        }
+    }
+    // Where the ship is really going: it slides outwards in turns.
+    if let Some(p) = at(me.pos + me.vel.normalized_or(Vec3::FORWARD) * 900.0) {
+        let stroke = Stroke::new(1.5, BLUE.gamma_multiply(0.7));
+        paint.circle_stroke(p, 4.0, stroke);
+        for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0)] {
+            paint.line_segment([p + d * 4.0, p + d * 10.0], stroke);
+        }
     }
 }
 
