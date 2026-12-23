@@ -7,8 +7,8 @@ use battle_core::ai::lead;
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
-use battle_core::sim::{AIM_CONE, Body, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, TICK_RATE, Team, segment_gap};
-use battle_core::state::NetState;
+use battle_core::sim::{AIM_CONE, Body, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, segment_gap};
+use battle_core::state::{NetState, Pilot};
 use session::link::{GuestLink, Status};
 
 pub struct Shown {
@@ -87,6 +87,7 @@ pub enum Noise {
     ImHit,
     Kill,
     Launch(f32),
+    Order,
 }
 
 pub struct Battle {
@@ -158,6 +159,11 @@ impl Battle {
     }
     pub fn score(&self) -> [u32; 2] {
         self.view.own().map_or([0; 2], |o| o.score)
+    }
+    /// The player's wingmen, by place; None where nobody is left to fill it.
+    pub fn squad(&self) -> [Option<(usize, &Shown)>; SQUAD] {
+        let ids = self.view.own().map_or([NO_TARGET; SQUAD], |o| o.squad);
+        ids.map(|id| Some((id as usize, self.ships.get(id as usize)?.as_ref()?)))
     }
     /// Seconds before the player gets a new ship.
     pub fn respawn_in(&self) -> f32 {
@@ -317,9 +323,9 @@ impl Battle {
         match state.class {
             Class::Fighter => {
                 self.noises.push(Noise::Shot(pos));
-                // The guns of players turn a little towards their target.
+                // The guns of players and wingmen turn a little towards their target.
                 let nose = rot.rotate(Vec3::FORWARD);
-                let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.human);
+                let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.pilot != Pilot::Computer);
                 let dir = target.map(|t| lead(pos, t.pos, t.vel, SHOT_SPEED)).filter(|d| d.dot(nose) > AIM_CONE.cos());
                 self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false);
             }

@@ -2,10 +2,12 @@
 
 use battle_core::ai::lead;
 use battle_core::math::{Vec3, vec3};
-use battle_core::sim::{Class, SHOT_SPEED, Team};
+use battle_core::sim::{Class, Order, SHOT_SPEED, Team};
+use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 use session::link::Status;
 
+use crate::News;
 use crate::battle::{Battle, Shown};
 use crate::pilot::{Pilot, Style};
 use crate::render::Camera;
@@ -28,6 +30,7 @@ pub enum Choice {
 const BLUE: Color32 = Color32::from_rgb(90, 175, 255);
 const RED: Color32 = Color32::from_rgb(255, 95, 70);
 const SOFT: Color32 = Color32::from_rgb(190, 205, 220);
+const GREEN: Color32 = Color32::from_rgb(120, 230, 140);
 const AMBER: Color32 = Color32::from_rgb(255, 190, 80);
 
 fn color(team: Team) -> Color32 {
@@ -128,7 +131,8 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
         ("Z / S", if s.style == Style::Weightless { "avancer, reculer" } else { "accélérer, ralentir" }),
         ("Maj", "pleine puissance"),
         ("V", "vue extérieure ou cockpit"),
-        ("1 à 5", "changer de pilotage en vol"),
+        ("1 2 3 4", "escouade : formation, attaque, couverture, libre"),
+        ("C", "passer du virage assisté au pilotage mixte"),
         ("Échap", "pause et code de la partie"),
     ] {
         ui.horizontal(|ui| {
@@ -182,6 +186,10 @@ pub struct Flight<'a> {
     pub camera: &'a Camera,
     pub pilot: &'a Pilot,
     pub target: u16,
+    pub order: Order,
+    /// The squad's target.
+    pub mark: u16,
+    pub news: Option<News>,
     pub hint: bool,
     pub style_changed: bool,
 }
@@ -216,14 +224,24 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         horizon(&paint, f.camera, me, &at);
     }
 
+    let squad = f.battle.squad();
     for (id, s) in f.battle.living() {
+        if id as u16 == f.mark
+            && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
+        {
+            // Beside the brackets of the player's own target.
+            diamond(&paint, p, 11.0, GREEN);
+            text(&paint, p + vec2(16.0, 0.0), Align2::LEFT_CENTER, 12.0, GREEN, "Escouade");
+        }
         if Some(id) == f.battle.my_id() || id as u16 == f.target {
             continue;
         }
         let dist = (s.pos - me.pos).length();
         let Some(p) = at(s.pos).filter(|p| area.contains(*p)) else { continue };
         let c = color(s.state.team);
-        if s.state.human {
+        if let Some(n) = squad.iter().position(|w| w.is_some_and(|w| w.0 == id)) {
+            text(&paint, p - vec2(0.0, 12.0), Align2::CENTER_BOTTOM, 13.0, GREEN, &(n + 1).to_string());
+        } else if s.state.pilot == state::Pilot::Human {
             text(&paint, p - vec2(0.0, 16.0), Align2::CENTER_BOTTOM, 13.0, c, "Joueur");
             diamond(&paint, p, 7.0, c);
         } else if s.state.class == Class::Frigate {
@@ -271,13 +289,13 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         paint.circle_stroke(p, 17.0, Stroke::new(2.0, c));
         paint.circle_filled(p, 2.0, c);
     }
-    let mut x = 24.0;
-    for (i, s) in Style::ALL.into_iter().enumerate() {
-        let on = s == f.pilot.style;
-        let label = format!("{} {}", i + 1, s.name());
-        let c = if on { AMBER } else { SOFT.gamma_multiply(0.55) };
-        text(&paint, pos2(area.left() + x, 24.0), Align2::LEFT_CENTER, 13.0, c, &label);
-        x += 14.0 + label.chars().count() as f32 * 7.0;
+    squad_panel(&paint, f, me);
+    if let Some(news) = f.news.filter(|_| !f.style_changed) {
+        let what = match news {
+            News::Order => order_name(f.order).1,
+            News::MarkDestroyed => "Cible de l'escouade détruite !",
+        };
+        text(&paint, centre - vec2(0.0, 175.0), Align2::CENTER_CENTER, 22.0, GREEN, what);
     }
     if f.style_changed {
         text(&paint, centre - vec2(0.0, 190.0), Align2::CENTER_CENTER, 24.0, AMBER, f.pilot.style.name());
@@ -294,8 +312,46 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = "1 à 5 : pilotage    Clic gauche : tirer    F : cible et zoom    Maj : pleine puissance    V : cockpit    Échap : commandes";
+        let line = "1 à 4 : escouade    Clic gauche : tirer    F : cible et zoom    Maj : pleine puissance    V : cockpit    Échap : aide";
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
+    }
+}
+
+/// Short name of an order, and the way the player gives it.
+fn order_name(order: Order) -> (&'static str, &'static str) {
+    match order {
+        Order::Formation => ("Formation", "Escouade, en formation !"),
+        Order::Attack => ("Attaquer ma cible", "Escouade, attaquez ma cible !"),
+        Order::Cover => ("Me couvrir", "Escouade, couvrez-moi !"),
+        Order::Free => ("Combat libre", "Escouade, combat libre !"),
+    }
+}
+
+/// Top left: the orders with their keys, then how each wingman is doing.
+fn squad_panel(paint: &Painter, f: &Flight, me: &Shown) {
+    let corner = paint.clip_rect().left_top() + vec2(24.0, 22.0);
+    text(paint, corner, Align2::LEFT_CENTER, 14.0, GREEN, "ESCOUADE");
+    for (i, order) in Order::ALL.into_iter().enumerate() {
+        let c = if order == f.order { AMBER } else { SOFT.gamma_multiply(0.6) };
+        text(paint, corner + vec2(0.0, 22.0 + i as f32 * 19.0), Align2::LEFT_CENTER, 14.0, c, &format!("{}  {}", i + 1, order_name(order).0));
+    }
+    for (i, wingman) in f.battle.squad().into_iter().enumerate() {
+        let at = corner + vec2(0.0, 108.0 + i as f32 * 20.0);
+        let Some((_, s)) = wingman else {
+            text(paint, at, Align2::LEFT_CENTER, 13.0, SOFT.gamma_multiply(0.4), &format!("Ailier {}  aucun", i + 1));
+            continue;
+        };
+        if !s.state.alive() {
+            text(paint, at, Align2::LEFT_CENTER, 13.0, RED, &format!("Ailier {}  détruit, il revient", i + 1));
+            continue;
+        }
+        text(paint, at, Align2::LEFT_CENTER, 13.0, SOFT, &format!("Ailier {}", i + 1));
+        let share = s.state.hp[0] as f32 / 15.0;
+        let c = if share > 0.5 { GREEN } else if share > 0.25 { AMBER } else { RED };
+        let left = at + vec2(58.0, 0.0);
+        paint.line_segment([left, left + vec2(70.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
+        paint.line_segment([left, left + vec2(70.0 * share, 0.0)], Stroke::new(5.0, c));
+        text(paint, left + vec2(80.0, 0.0), Align2::LEFT_CENTER, 13.0, SOFT, &metres((s.pos - me.pos).length()));
     }
 }
 

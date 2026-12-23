@@ -38,8 +38,10 @@ impl Style {
             Style::Mixed => "Vise avec la souris.    Q / D : glisser    A / E : rouler    Clic droit : freiner et pivoter, puis relâche pour être propulsé",
         }
     }
-    pub fn next(self) -> Style {
-        Style::ALL[(self as usize + 1) % Style::ALL.len()]
+    /// The one key that changes the way of flying goes between the main one
+    /// and its closest rival; the menu offers them all.
+    pub fn other(self) -> Style {
+        if self == Style::Assisted { Style::Mixed } else { Style::Assisted }
     }
     /// The mouse moves a point to fly to, rather than a stick.
     pub fn points(self) -> bool {

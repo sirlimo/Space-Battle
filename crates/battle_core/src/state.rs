@@ -18,6 +18,15 @@ const ROT_BITS: u32 = 10;
 const POS_LIMIT: i32 = (1 << (POS_BITS - 1)) - 1;
 const VEL_LIMIT: i32 = (1 << (VEL_BITS - 1)) - 1;
 
+/// Who flies a ship.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pilot {
+    Computer = 0,
+    /// The computer, flying in formation: its guns turn like a player's.
+    Wingman = 1,
+    Human = 2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetState {
     pub pos: [i32; 3],
@@ -31,8 +40,7 @@ pub struct NetState {
     /// Counts shots, modulo 16. Clients draw the shots from this and the target.
     pub shots: u8,
     pub target: u16,
-    /// Flown by a player.
-    pub human: bool,
+    pub pilot: Pilot,
     pub class: Class,
     pub team: Team,
 }
@@ -82,7 +90,7 @@ fn unpack_rot(r: [u32; 4]) -> Quat {
 impl NetState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        body: &Body, hp: [u8; 3], life: u8, shots: u8, target: u16, class: Class, team: Team, human: bool,
+        body: &Body, hp: [u8; 3], life: u8, shots: u8, target: u16, class: Class, team: Team, pilot: Pilot,
     ) -> NetState {
         NetState {
             pos: quantize(body.pos, POS_PER_M, POS_LIMIT),
@@ -92,7 +100,7 @@ impl NetState {
             life: life & 3,
             shots: shots & 15,
             target,
-            human,
+            pilot,
             class,
             team,
         }
@@ -155,7 +163,7 @@ impl NetState {
         if self.hp != b.hp {
             self.write_hp(w);
         }
-        let misc = (self.life, self.shots, self.target, self.human) != (b.life, b.shots, b.target, b.human);
+        let misc = (self.life, self.shots, self.target, self.pilot) != (b.life, b.shots, b.target, b.pilot);
         w.flag(misc);
         if misc {
             self.write_misc(w);
@@ -174,10 +182,10 @@ impl NetState {
             }
             let rot = read_rot(r)?;
             let hp = read_hp(r)?;
-            let (life, shots, target, human) = read_misc(r)?;
+            let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, human, class, team });
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -196,7 +204,7 @@ impl NetState {
             s.hp = read_hp(r)?;
         }
         if r.flag()? {
-            (s.life, s.shots, s.target, s.human) = read_misc(r)?;
+            (s.life, s.shots, s.target, s.pilot) = read_misc(r)?;
         }
         Some(s)
     }
@@ -216,7 +224,7 @@ impl NetState {
         w.write(self.life as u32, 2);
         w.write(self.shots as u32, 4);
         w.write(self.target as u32, ID_BITS);
-        w.flag(self.human);
+        w.write(self.pilot as u32, 2);
     }
 }
 
@@ -226,8 +234,10 @@ fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
 fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
     Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
 }
-fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, bool)> {
-    Some((r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16, r.flag()?))
+fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, Pilot)> {
+    let (life, shots, target) = (r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16);
+    let pilot = *[Pilot::Computer, Pilot::Wingman, Pilot::Human].get(r.read(2)? as usize)?;
+    Some((life, shots, target, pilot))
 }
 
 fn sub(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {

@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{Body, Flight, Input, NO_TARGET};
+use crate::sim::{Body, Flight, Input, NO_TARGET, Order, SQUAD, World};
 use crate::state::ID_BITS;
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/4";
+pub const VERSION: &[u8] = b"space-battle/5";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -60,6 +60,10 @@ impl ClientPacket {
                 }
             }
             w.write(i.target as u32, ID_BITS);
+            w.write(i.order as u32, 2);
+            if i.order == Order::Attack {
+                w.write(i.mark as u32, ID_BITS);
+            }
         }
         w.finish()
     }
@@ -78,8 +82,7 @@ impl ClientPacket {
                 flight: *Flight::ALL.get(r.read(3)? as usize)?,
                 brake: r.flag()?,
                 aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
-                slide: [0; 3],
-                target: NO_TARGET,
+                ..Input::default()
             };
             if input.flight.slides() {
                 for v in &mut input.slide {
@@ -87,6 +90,10 @@ impl ClientPacket {
                 }
             }
             input.target = r.read(ID_BITS)? as u16;
+            input.order = Order::ALL[r.read(2)? as usize];
+            if input.order == Order::Attack {
+                input.mark = r.read(ID_BITS)? as u16;
+            }
             *i = input;
         }
         Some(ClientPacket { ack, ack_bits, newest_input, inputs })
@@ -134,9 +141,24 @@ pub struct Own {
     pub engine_share: f32,
     pub kills: u32,
     pub score: [u32; 2],
+    /// The player's wingmen; `NO_TARGET` marks an empty place.
+    pub squad: [u16; SQUAD],
 }
 
 impl Own {
+    pub fn of(world: &World, ship: usize, input_done: u32) -> Own {
+        let s = &world.ships[ship];
+        Own {
+            ship: ship as u16,
+            input_done,
+            body: s.body,
+            engine_share: s.engine_share(),
+            kills: s.kills,
+            score: world.score,
+            squad: world.squad(ship),
+        }
+    }
+
     pub fn write(&self, w: &mut BitWriter) {
         w.write(self.ship as u32, ID_BITS);
         w.write(self.input_done, 32);
@@ -148,6 +170,9 @@ impl Own {
         }
         for n in [self.kills, self.score[0], self.score[1]] {
             w.write(n.min(0xFFFF), 16);
+        }
+        for id in self.squad {
+            w.write(id as u32, ID_BITS);
         }
     }
     pub fn read(r: &mut BitReader) -> Option<Own> {
@@ -170,6 +195,13 @@ impl Own {
             engine_share: v[4].y,
             kills: r.read(16)?,
             score: [r.read(16)?, r.read(16)?],
+            squad: {
+                let mut squad = [NO_TARGET; SQUAD];
+                for id in &mut squad {
+                    *id = r.read(ID_BITS)? as u16;
+                }
+                squad
+            },
         })
     }
 }

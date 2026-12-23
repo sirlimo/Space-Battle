@@ -3,8 +3,8 @@ use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
-use battle_core::sim::{Body, Class, Flight, Input, Team, World};
-use battle_core::state::NetState;
+use battle_core::sim::{Body, Class, Flight, Input, NO_TARGET, Order, Team, World};
+use battle_core::state::{NetState, Pilot};
 
 const TICKS_PER_SEND: u32 = 3;
 
@@ -14,13 +14,8 @@ fn random_state(r: &mut Rng) -> NetState {
     NetState::new(
         &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
-        Class::Fighter, Team::Red, false,
+        Class::Fighter, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
     )
-}
-
-fn own(w: &World, ship: usize, input_done: u32) -> Own {
-    let s = &w.ships[ship];
-    Own { ship: ship as u16, input_done, body: s.body, engine_share: s.engine_share(), kills: s.kills, score: w.score }
 }
 
 #[test]
@@ -47,7 +42,7 @@ fn rotation_survives_packing() {
     let mut r = Rng::new(2);
     for _ in 0..2000 {
         let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) }.normalized();
-        let s = NetState::new(&Body { rot: q, ..Body::default() }, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue, false);
+        let s = NetState::new(&Body { rot: q, ..Body::default() }, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue, Pilot::Computer);
         let gap = q.rotate(Vec3::FORWARD) - s.rotation().rotate(Vec3::FORWARD);
         assert!(gap.length() < 0.005, "{q:?} became {:?}", s.rotation());
     }
@@ -75,6 +70,16 @@ fn states_round_trip_against_any_base() {
     }
 }
 
+#[test]
+fn orders_reach_the_host() {
+    for order in Order::ALL {
+        let mark = if order == Order::Attack { 7 } else { NO_TARGET };
+        let input = Input { order, mark, target: 9, slide: [1, 2, 3], flight: Flight::Mixed, ..Input::default() };
+        let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [input; 4] };
+        assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
+    }
+}
+
 /// With a third of packets lost and others late, the client never fails to
 /// decode, and whatever it shows for a given tick is exactly the host's state.
 #[test]
@@ -91,7 +96,7 @@ fn heavy_loss_never_corrupts() {
         let mut now = Vec::new();
         world.net_states(&mut now);
         if world.tick.is_multiple_of(TICKS_PER_SEND) {
-            let packet = host.build(world.tick, &now, &own(&world, 0, 0));
+            let packet = host.build(world.tick, &now, &Own::of(&world, 0, 0));
             assert!(packet.len() <= 700);
             truth.push(now);
             match r.next_u32() % 6 {
@@ -137,7 +142,7 @@ fn garbage_is_refused_without_a_crash() {
     for _ in 0..2000 {
         world.step();
         world.net_states(&mut states);
-        let mut p = host.build(world.tick, &states, &own(&world, 0, 0));
+        let mut p = host.build(world.tick, &states, &Own::of(&world, 0, 0));
         client.input(Input::default());
         let mut ack = client.build();
         host.receive(&ack);
@@ -200,7 +205,7 @@ fn own_ship_is_predicted_exactly() {
         }
         world.net_states(&mut states);
         if world.tick.is_multiple_of(2) {
-            to_client.push((n + DELAY, host.build(world.tick, &states, &own(&world, 0, queue.done))));
+            to_client.push((n + DELAY, host.build(world.tick, &states, &Own::of(&world, 0, queue.done))));
         }
     }
     assert!(checked > 2500, "exact only {checked} times");

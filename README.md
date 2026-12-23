@@ -3,7 +3,7 @@
 Jeu de bataille de flottes spatiales, multijoueur, hébergé par un des joueurs,
 sur un moteur maison écrit en Rust.
 
-## État : étape 2, premier combat jouable
+## État : étape 3 en cours, escouades jouables, frégates à venir
 
 - `crates/battle_core` : simulation de la bataille (vol, tirs, dégâts localisés,
   pilotes de l'ordinateur), envoi trié et compressé de son état à chaque joueur,
@@ -33,7 +33,8 @@ Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot
 
 ## Pilotage
 
-Cinq pilotages au choix, avec les touches 1 à 5 en vol (`crates/game/src/pilot.rs`) :
+Le virage assisté est le pilotage principal. La touche C passe au pilotage mixte et
+en revient ; le menu Échap propose les cinq (`crates/game/src/pilot.rs`) :
 
 1. **Viseur libre** : la souris montre où aller, le vaisseau suit et s'incline.
 2. **Virage assisté** : la souris est un manche. Rien ne ramène à l'horizontale.
@@ -49,6 +50,19 @@ Dans tous, les canons pivotent jusqu'à 8° autour du nez (`AIM_CONE`). L'aide �
 la visée, que l'on peut couper, dirige les tirs vers une cible proche du viseur ;
 avec un manche, le vaisseau accompagne aussi le mouvement de cette cible.
 Le test `aiming_help_makes_shots_land` mesure l'effet avec un joueur simulé.
+
+## Escouade
+
+Chaque joueur mène quatre chasseurs de l'ordinateur (`World::recruit`). Un ailier
+détruit revient de lui-même. Les ordres sont sur les touches 1 à 4 :
+
+1. **Formation** : l'escouade vole à côté du joueur et tire sur sa cible quand il tire.
+2. **Attaquer ma cible** : elle détruit la cible choisie, puis reprend l'ordre précédent.
+3. **Me couvrir** : elle chasse les ennemis à moins de 1 km du joueur.
+4. **Combat libre**.
+
+L'ordre voyage avec chaque commande du joueur (`Input::order`), donc un paquet perdu
+ne le perd pas. S'il ne reste plus de chasseur sans chef, une escouade est incomplète.
 
 ## Limites connues
 

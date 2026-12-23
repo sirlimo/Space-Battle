@@ -21,7 +21,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { volume: 0.6, sensitivity: 1.0, invert: false, style: Style::Cursor, help: true, pull: true, cockpit: false, ships: 300, cooperative: true }
+        Settings { volume: 0.6, sensitivity: 1.0, invert: false, style: Style::Assisted, help: true, pull: true, cockpit: false, ships: 300, cooperative: true }
     }
 }
 
@@ -43,7 +43,9 @@ impl Settings {
                 ("volume", Some(n)) => s.volume = n.clamp(0.0, 1.0),
                 ("sensitivity", Some(n)) => s.sensitivity = n.clamp(0.2, 3.0),
                 ("invert", Some(n)) => s.invert = n != 0.0,
-                ("style", Some(n)) => s.style = Style::ALL.get(n as usize).copied().unwrap_or(s.style),
+                // Called "style" before version 0.6, which starts everyone afresh
+                // on the assisted turn.
+                ("controls", Some(n)) => s.style = Style::ALL.get(n as usize).copied().unwrap_or(s.style),
                 ("help", Some(n)) => s.help = n != 0.0,
                 ("pull", Some(n)) => s.pull = n != 0.0,
                 ("cockpit", Some(n)) => s.cockpit = n != 0.0,
@@ -57,7 +59,7 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "volume={}\nsensitivity={}\ninvert={}\nstyle={}\nhelp={}\npull={}\ncockpit={}\nships={}\ncooperative={}\n",
+            "volume={}\nsensitivity={}\ninvert={}\ncontrols={}\nhelp={}\npull={}\ncockpit={}\nships={}\ncooperative={}\n",
             self.volume, self.sensitivity, self.invert as u8, self.style as u8, self.help as u8, self.pull as u8, self.cockpit as u8, self.ships, self.cooperative as u8
         )
     }

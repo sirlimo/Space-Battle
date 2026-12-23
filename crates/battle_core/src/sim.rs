@@ -2,7 +2,7 @@
 
 use crate::ai::{self, Brain};
 use crate::math::{Quat, Rng, Vec3, vec3};
-use crate::state::{MAX_SHIPS, NetState, WORLD_HALF};
+use crate::state::{MAX_SHIPS, NetState, Pilot, WORLD_HALF};
 
 pub const TICK_RATE: u32 = 60;
 pub const DT: f32 = 1.0 / TICK_RATE as f32;
@@ -98,6 +98,26 @@ impl Flight {
     }
 }
 
+/// Fighters flown by the computer that follow each player.
+pub const SQUAD: usize = 4;
+
+/// What a player asks of their squad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Fly beside the leader, and shoot at their target when they shoot.
+    Formation = 0,
+    /// Destroy `Input::mark`.
+    Attack = 1,
+    /// Chase the enemies that come near the leader.
+    Cover = 2,
+    /// Fight wherever they like.
+    Free = 3,
+}
+
+impl Order {
+    pub const ALL: [Order; 4] = [Order::Formation, Order::Attack, Order::Cover, Order::Free];
+}
+
 /// The guns of a fighter turn this far from its nose, in radians.
 pub const AIM_CONE: f32 = 0.14;
 
@@ -120,11 +140,28 @@ pub struct Input {
     /// Push to the right, up and forwards, where `Flight::slides`.
     pub slide: [i8; 3],
     pub target: u16,
+    pub order: Order,
+    /// The squad's target, for `Order::Attack` only.
+    pub mark: u16,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, boost: false, flight: Flight::Plane, aim: [0; 2], brake: false, slide: [0; 3], target: NO_TARGET }
+        Input {
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+            throttle: 0,
+            fire: false,
+            boost: false,
+            flight: Flight::Plane,
+            aim: [0; 2],
+            brake: false,
+            slide: [0; 3],
+            target: NO_TARGET,
+            order: Order::Formation,
+            mark: NO_TARGET,
+        }
     }
 }
 
@@ -294,6 +331,10 @@ pub struct Ship {
     pub shots: u8,
     pub kills: u32,
     pub respawn_at: u32,
+    /// The player whose squad this ship belongs to, or `NO_TARGET`.
+    pub leader: u16,
+    /// Its place in that squad, below `SQUAD`.
+    pub slot: u8,
     ready_at: u32,
     pub(crate) brain: Brain,
 }
@@ -352,12 +393,15 @@ impl World {
                 shots: 0,
                 kills: 0,
                 respawn_at: 0,
+                leader: NO_TARGET,
+                slot: 0,
                 ready_at: 0,
                 brain: Brain::default(),
             };
             spawn(&mut ship, &mut w.rng);
             w.ships.push(ship);
         }
+        (0..humans).for_each(|i| w.recruit(i));
         w
     }
 
@@ -372,7 +416,12 @@ impl World {
             // Anything not destroyed shows at least 1.
             let level = |v: f32, max: f32| if v <= 0.0 { 0 } else { ((v / max * 15.0).ceil() as u8).clamp(1, 15) };
             let hp = [level(s.hull, sp.hull), level(s.engines, sp.engines), level(s.weapons, sp.weapons)];
-            NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, s.human)
+            let pilot = match (s.human, s.input.flight) {
+                (true, _) => Pilot::Human,
+                (false, Flight::Plane) => Pilot::Computer,
+                (false, _) => Pilot::Wingman,
+            };
+            NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, pilot)
         }));
     }
 
@@ -385,6 +434,9 @@ impl World {
                 if self.tick >= ship.respawn_at {
                     ship.life = (ship.life + 1) & 3;
                     spawn(ship, &mut self.rng);
+                    if ship.human {
+                        self.recruit(i);
+                    }
                 }
                 continue;
             }
@@ -397,22 +449,53 @@ impl World {
         self.move_shots();
     }
 
-    /// Gives a player a fresh fighter, taken over from the computer.
+    /// Fills the empty places in a player's squad with the nearest fighters
+    /// that follow nobody.
+    fn recruit(&mut self, leader: usize) {
+        let (team, pos) = (self.ships[leader].team, self.ships[leader].body.pos);
+        for (slot, _) in self.squad(leader).into_iter().enumerate().filter(|(_, id)| *id == NO_TARGET) {
+            let nearest = self
+                .ships
+                .iter_mut()
+                .filter(|s| !s.human && s.class == Class::Fighter && s.team == team && s.leader == NO_TARGET && s.hull > 0.0)
+                .min_by(|a, b| (a.body.pos - pos).length().total_cmp(&(b.body.pos - pos).length()));
+            let Some(ship) = nearest else { return };
+            (ship.leader, ship.slot) = (leader as u16, slot as u8);
+        }
+    }
+
+    /// The ships of a player's squad; `NO_TARGET` marks an empty place.
+    pub fn squad(&self, leader: usize) -> [u16; SQUAD] {
+        let mut out = [NO_TARGET; SQUAD];
+        for (i, s) in self.ships.iter().enumerate().filter(|(_, s)| s.leader == leader as u16) {
+            out[s.slot as usize] = i as u16;
+        }
+        out
+    }
+
+    /// Gives a player a fresh fighter, taken over from the computer, and a
+    /// squad. Other players' wingmen are only taken when nothing else is left.
     pub fn take_ship(&mut self, team: Team) -> Option<usize> {
-        let i = self.ships.iter().position(|s| !s.human && s.class == Class::Fighter && s.team == team)?;
+        let free = |s: &Ship| !s.human && s.class == Class::Fighter && s.team == team;
+        let (i, _) = self.ships.iter().enumerate().filter(|(_, s)| free(s)).min_by_key(|(_, s)| s.leader != NO_TARGET)?;
         let ship = &mut self.ships[i];
         ship.human = true;
         ship.input = Input::default();
+        ship.leader = NO_TARGET;
         ship.kills = 0;
         ship.life = (ship.life + 1) & 3;
         spawn(ship, &mut self.rng);
+        self.recruit(i);
         Some(i)
     }
 
-    /// The computer flies the ship again.
+    /// The computer flies the ship again, and its squad is dismissed.
     pub fn release_ship(&mut self, i: usize) {
         self.ships[i].human = false;
         self.ships[i].input = Input::default();
+        for s in self.ships.iter_mut().filter(|s| s.leader == i as u16) {
+            s.leader = NO_TARGET;
+        }
     }
 
     fn crash_into_frigates(&mut self) {
@@ -667,6 +750,111 @@ mod tests {
         assert_eq!(i, 1);
         damage_ship(&mut w.ships[1], vec3(0.0, 0.0, 493.0), 12.0, 0);
         assert_eq!((w.ships[1].hull, w.ships[1].engines, w.ships[1].weapons), (88.0, 38.0, 50.0));
+    }
+
+    /// A player in blue with their squad, and one unarmed red fighter far away.
+    fn squad_world() -> World {
+        let mut w = World::new(1, 0, 11, 3);
+        for (i, s) in w.ships.iter_mut().enumerate() {
+            s.body.pos = vec3(i as f32 * 40.0, 200.0, -300.0);
+            if s.team == Team::Red || !s.human && s.leader == NO_TARGET {
+                s.hull = 0.0;
+                s.respawn_at = u32::MAX;
+            }
+        }
+        let red = &mut w.ships[1];
+        (red.hull, red.weapons) = (100.0, 0.0);
+        red.body.pos = vec3(0.0, 0.0, 9000.0);
+        assert!(w.squad(0).iter().all(|&i| w.ships[i as usize].team == Team::Blue && i != 0));
+        w
+    }
+
+    /// Farthest wingman from their leader.
+    fn spread(w: &World) -> f32 {
+        w.squad(0).iter().map(|&i| (w.ships[i as usize].body.pos - w.ships[0].body.pos).length()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_squad_stays_with_its_leader() {
+        let mut w = squad_world();
+        let cruise = Input { throttle: 200, flight: Flight::Agile, ..Input::default() };
+        let mut fly = |name: &str, input: Input, ticks: u32, limit: f32| {
+            w.ships[0].input = input;
+            (0..ticks).for_each(|_| w.step());
+            println!("{name}: {:.0} m", spread(&w));
+            assert!(spread(&w) < limit, "{name}: {:.0} m", spread(&w));
+        };
+        fly("joins", cruise, 600, 60.0);
+        fly("turns", Input { yaw: 60, ..cruise }, 300, 90.0);
+        fly("turns hard", Input { pitch: -127, ..cruise }, 180, 130.0);
+        fly("straight again", cruise, 240, 60.0);
+        fly("full power", Input { throttle: 255, boost: true, ..cruise }, 300, 70.0);
+        fly("brakes", Input { brake: true, ..cruise }, 120, 80.0);
+        fly("is thrown forwards", cruise, 240, 70.0);
+        fly("stops", Input { throttle: 0, ..cruise }, 240, 60.0);
+    }
+
+    #[test]
+    fn a_squad_obeys() {
+        // How far the squad ends up from its leader, and whether it attacked.
+        let chase = |order: Order, prey: Vec3| {
+            let mut w = squad_world();
+            w.ships[0].input = Input { throttle: 128, flight: Flight::Agile, order, mark: 1, ..Input::default() };
+            w.ships[1].body.pos = prey;
+            let mut attacked = false;
+            for _ in 0..60 * 20 {
+                w.ships[1].hull = 1e6; // too tough to end the test early
+                w.step();
+                attacked |= w.ships.iter().any(|s| s.leader == 0 && s.input.target == 1);
+            }
+            (spread(&w), attacked)
+        };
+        let (near, far) = (vec3(0.0, 0.0, 700.0), vec3(0.0, 0.0, 9000.0));
+        assert!(!chase(Order::Formation, far).1);
+        let (away, engaged) = chase(Order::Attack, far);
+        assert!(engaged && away > 1000.0, "{away}");
+        assert!(chase(Order::Cover, near).1);
+        let (away, engaged) = chase(Order::Cover, far);
+        assert!(!engaged && away < 80.0, "{away}");
+        assert!(chase(Order::Free, far).1);
+    }
+
+    #[test]
+    fn a_squad_shoots_with_its_leader() {
+        let mut w = squad_world();
+        w.ships[0].input = Input { throttle: 0, flight: Flight::Agile, target: 1, ..Input::default() };
+        w.ships[0].body.rot = Quat::IDENTITY;
+        let hold = |w: &mut World, ticks: u32| {
+            for _ in 0..ticks {
+                let ahead = w.ships[0].body.pos + w.ships[0].body.forward() * 500.0;
+                w.ships[1].body = Body { pos: ahead, ..Body::default() };
+                w.step();
+            }
+        };
+        hold(&mut w, 600);
+        assert_eq!(w.ships[1].hull, 100.0);
+        w.ships[0].input.fire = true;
+        w.ships[0].weapons = 0.0; // only the squad can shoot
+        hold(&mut w, 240);
+        assert!(w.score[0] > 0);
+    }
+
+    #[test]
+    fn squads_are_filled_kept_and_dismissed() {
+        let mut w = World::new(0, 0, 24, 3);
+        let a = w.take_ship(Team::Blue).unwrap();
+        let b = w.take_ship(Team::Blue).unwrap();
+        let (first, second) = (w.squad(a), w.squad(b));
+        assert!(first.iter().chain(&second).all(|&i| i != NO_TARGET && !w.ships[i as usize].human));
+        assert!(first.iter().all(|i| !second.contains(i)));
+        // Only two of the twelve blue ships are left: the next player gets one
+        // of them to fly and one to lead, the one after takes a wingman's.
+        let c = w.take_ship(Team::Blue).unwrap();
+        assert_eq!(w.squad(c).iter().filter(|&&i| i != NO_TARGET).count(), 1);
+        assert_eq!((w.squad(a), w.squad(b)), (first, second));
+        w.take_ship(Team::Blue).unwrap();
+        w.release_ship(a);
+        assert_eq!(w.squad(a), [NO_TARGET; SQUAD]);
     }
 
     #[test]

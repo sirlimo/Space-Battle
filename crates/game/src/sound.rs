@@ -19,6 +19,7 @@ pub struct Sounds {
     tick: StaticSoundData,
     kill: StaticSoundData,
     launch: StaticSoundData,
+    order: StaticSoundData,
     engine: Option<StaticSoundHandle>,
     engine_data: StaticSoundData,
     rng: Rng,
@@ -77,12 +78,17 @@ impl Sounds {
             let push = (t * 14.0).min(1.0) * (-t * 3.6).exp();
             ((rumble(&mut r4, &mut s4, 0.93) * 7.0 + (t * 48.0 * TAU).sin() * 0.7) * push).tanh() * 0.9
         });
+        // Two short beeps, like a radio.
+        let order = make(0.14, |t| {
+            let f = if t < 0.06 { 880.0 } else { 1175.0 };
+            (t * f * TAU).sin().clamp(-0.6, 0.6) * 0.4 * if (0.05..0.06).contains(&t) { 0.0 } else { 1.0 }
+        });
         // One second that loops: every frequency in it is a whole number of hertz.
         let engine_data = make(1.0, |t| {
             let hum = |f: f32| (t * f * TAU).sin();
             (hum(52.0) * 0.5 + hum(104.0) * 0.3 + hum(157.0) * 0.15 + hum(211.0) * 0.1) * (0.85 + 0.15 * hum(7.0))
         });
-        Some(Sounds { manager, laser, cannon, blast, hit, tick, kill, launch, engine: None, engine_data, rng: Rng::new(10) })
+        Some(Sounds { manager, laser, cannon, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
     }
 
     fn play(&mut self, sound: StaticSoundData, gain: f32, pan: f32, pitch: f32) {
@@ -109,6 +115,7 @@ impl Sounds {
                 Noise::IHit => (self.tick.clone(), (volume * 0.7, 0.0)),
                 Noise::ImHit => (self.hit.clone(), (volume * 0.8, 0.0)),
                 Noise::Launch(charge) => (self.launch.clone(), (volume * 0.8 * charge, 0.0)),
+                Noise::Order => (self.order.clone(), (volume * 0.5, 0.0)),
                 Noise::Kill => (self.kill.clone(), (volume * 0.8, 0.0)),
             };
             self.play(sound, gain, pan, pitch);

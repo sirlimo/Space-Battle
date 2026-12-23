@@ -117,15 +117,7 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
         world.net_states(&mut states);
         for ((l, peer), p) in &mut players {
             if (world.tick + peer).is_multiple_of(p.ticks_per_send) {
-                let s = &world.ships[p.ship];
-                let own = Own {
-                    ship: p.ship as u16,
-                    input_done: p.inputs.done,
-                    body: s.body,
-                    engine_share: s.engine_share(),
-                    kills: s.kills,
-                    score: world.score,
-                };
+                let own = Own::of(&world, p.ship, p.inputs.done);
                 links[*l].send(*peer, p.replicator.build(world.tick, &states, &own));
             }
         }
