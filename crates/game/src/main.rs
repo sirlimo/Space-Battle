@@ -8,13 +8,14 @@ mod render;
 mod scene;
 mod settings;
 mod sound;
+mod squad;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
-use battle_core::sim::{Body, Input, NO_TARGET, Order, SHOT_SPEED, TICK_RATE};
+use battle_core::sim::{Body, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
 use session::host::{self, Host};
 use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, HostLink, Status, memory};
@@ -31,6 +32,7 @@ use render::{Renderer, Ui};
 use scene::Scene;
 use settings::Settings;
 use sound::Sounds;
+use squad::{Key, Leader};
 
 const MAX_PLAYERS: usize = 40;
 const FRIGATE_SHARE: usize = 30;
@@ -80,13 +82,7 @@ struct Controls {
     since_style: f32,
     pilot: Pilot,
     lives: u8,
-    order: Order,
-    /// What the squad returns to once its target is destroyed.
-    order_before: Order,
-    /// The squad's target, and which of its lives.
-    mark: (u16, u8),
-    news: News,
-    since_news: f32,
+    leader: Leader,
     /// Used by the autopilot only.
     brain: Brain,
 }
@@ -99,26 +95,10 @@ impl Controls {
             since_style: 0.0,
             pilot: Pilot::new(style),
             lives: 0,
-            order: Order::Formation,
-            order_before: Order::Formation,
-            mark: (NO_TARGET, 0),
-            news: News::Order,
-            since_news: 1e9,
+            leader: Leader::new(),
             brain: Brain::default(),
         }
     }
-
-    /// The ship the squad was told to destroy, or `NO_TARGET`.
-    fn marked(&self) -> u16 {
-        if self.order == Order::Attack { self.mark.0 } else { NO_TARGET }
-    }
-}
-
-/// What the player was last told about their squad.
-#[derive(Clone, Copy, PartialEq)]
-pub enum News {
-    Order,
-    MarkDestroyed,
 }
 
 struct App {
@@ -224,7 +204,6 @@ impl App {
         let Some(game) = &self.game else { return Input::default() };
         let c = &mut self.controls;
         c.since_style += dt;
-        c.since_news += dt;
         let Some(me) = game.battle.me() else { return Input::default() };
         if me.state.life != c.lives {
             c.lives = me.state.life;
@@ -237,24 +216,20 @@ impl App {
             (c.keys.brake, c.keys.precise) = (false, false);
             c.since_style = 0.0;
         }
-        if game.battle.alive_target(c.target).is_none() {
-            c.target = game.battle.enemy_ahead(c.pilot.sight(me.rot));
-        }
-        if c.order == Order::Attack && game.battle.alive_target(c.mark.0).is_none_or(|t| t.state.life != c.mark.1) {
-            c.order = c.order_before;
-            (c.news, c.since_news) = (News::MarkDestroyed, 0.0);
-        }
-        let (target, order, mark) = (c.target, c.order, c.marked());
+        let sight = c.pilot.sight(me.rot);
+        c.leader.update(dt, &game.battle.field(sight));
+        c.target = game.battle.best_target(sight, &c.leader, c.target);
+        let (target, squad) = (c.target, c.leader.orders());
         if self.arguments.autopilot {
             let flown = autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
-            return Input { order, mark, ..flown };
+            return Input { squad, ..flown };
         }
         let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
         });
         let lead = near.map(|t| lead(me.pos, t.pos, t.vel, SHOT_SPEED));
         let keys = if game.paused { Keys::default() } else { c.keys };
-        Input { target, order, mark, ..c.pilot.input(dt, me.rot, &keys, lead) }
+        Input { target, squad, ..c.pilot.input(dt, me.rot, &keys, lead) }
     }
 
     fn mouse(&mut self, dx: f32, dy: f32) {
@@ -264,38 +239,34 @@ impl App {
         c.pilot.mouse(dx * k, if reversed { -dy * k } else { dy * k }, &c.keys);
     }
 
-    /// Zooms while held, and picks the enemy closest to the sight.
-    fn focus(&mut self, down: bool) {
+    /// Orders to the squad, given in flight only.
+    fn command(&mut self, code: KeyCode, down: bool) {
         let c = &mut self.controls;
-        c.keys.precise = down;
-        if let Some(me) = self.game.as_ref().filter(|_| down).and_then(|g| g.battle.me()) {
-            let sight = c.pilot.sight(me.rot);
-            c.target = self.game.as_ref().map_or(NO_TARGET, |g| g.battle.enemy_ahead(sight));
-        }
-    }
-
-    fn give_order(&mut self, order: Order) {
-        let Some(game) = self.game.as_mut().filter(|g| !g.paused) else { return };
-        let c = &mut self.controls;
-        if game.battle.me().is_none_or(|m| !m.state.alive()) {
+        let held = match code {
+            KeyCode::KeyF => Some(Key::Lock),
+            KeyCode::Digit2 => Some(Key::Attack),
+            KeyCode::Digit3 => Some(Key::Cover),
+            _ => None,
+        };
+        if !down {
+            held.into_iter().for_each(|k| c.leader.release(k));
             return;
         }
-        if order == Order::Attack {
-            let Some(target) = game.battle.alive_target(c.target) else { return };
-            c.mark = (c.target, target.state.life);
+        let Some(game) = self.game.as_mut().filter(|g| !g.paused) else { return };
+        let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        match (held, code) {
+            (Some(key), _) => c.leader.press(key, &game.battle.field(c.pilot.sight(me.rot))),
+            (_, KeyCode::Digit1) => c.leader.recall(),
+            (_, KeyCode::Space) => c.leader.change_formation(),
+            (_, KeyCode::Digit4) => c.leader.engage(),
+            (_, KeyCode::KeyX) => c.leader.unlock_all(),
+            _ => return,
         }
-        if c.order != Order::Attack {
-            c.order_before = c.order;
-        }
-        c.order = order;
-        (c.news, c.since_news) = (News::Order, 0.0);
         game.battle.noises.push(Noise::Order);
     }
 
     fn key(&mut self, code: KeyCode, down: bool, event_loop: &ActiveEventLoop) {
-        if code == KeyCode::KeyF {
-            self.focus(down);
-        }
+        self.command(code, down);
         let k = &mut self.controls.keys;
         // Places on the keyboard, not letters: Z Q S D on a French one.
         match code {
@@ -307,15 +278,11 @@ impl App {
             KeyCode::KeyE => k.e = down,
             KeyCode::ArrowDown => k.nose_up = down,
             KeyCode::ArrowUp => k.nose_down = down,
-            KeyCode::Space => k.rise = down,
+            KeyCode::KeyR => k.rise = down,
             KeyCode::ControlLeft | KeyCode::ControlRight => k.sink = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => k.boost = down,
             KeyCode::KeyV if down => self.settings.cockpit = !self.settings.cockpit,
             KeyCode::KeyC if down => self.settings.style = self.settings.style.other(),
-            KeyCode::Digit1 if down => self.give_order(Order::Formation),
-            KeyCode::Digit2 if down => self.give_order(Order::Attack),
-            KeyCode::Digit3 if down => self.give_order(Order::Cover),
-            KeyCode::Digit4 if down => self.give_order(Order::Free),
             KeyCode::F11 if down => {
                 if let Some(s) = &self.screen {
                     let full = s.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
@@ -323,7 +290,10 @@ impl App {
                 }
             }
             KeyCode::Escape if down => match &mut self.game {
-                Some(g) => g.paused = !g.paused,
+                Some(g) => {
+                    g.paused = !g.paused;
+                    self.controls.leader.release_all();
+                }
                 None => event_loop.exit(),
             },
             _ => {}
@@ -393,9 +363,7 @@ impl App {
                         camera: &scene.camera,
                         pilot: &controls.pilot,
                         target: controls.target,
-                        order: controls.order,
-                        mark: controls.marked(),
-                        news: (controls.since_news < 2.5).then_some(controls.news),
+                        leader: &controls.leader,
                         hint: g.age < 30.0,
                         style_changed: controls.since_style < 7.0 && !g.paused,
                     });
@@ -496,13 +464,14 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(event_loop),
             WindowEvent::Focused(false) => {
                 self.controls.keys = Keys::default();
+                self.controls.leader.release_all();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 match button {
                     MouseButton::Left => self.controls.keys.fire = down && captured,
                     MouseButton::Right if self.settings.style.brakes() => self.controls.keys.brake = down && captured,
-                    MouseButton::Right | MouseButton::Middle => self.focus(down && captured),
+                    MouseButton::Right | MouseButton::Middle => self.controls.keys.precise = down && captured,
                     _ => {}
                 }
             }

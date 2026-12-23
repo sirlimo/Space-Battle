@@ -34,7 +34,7 @@ impl Style {
             Style::Cursor => "Vise avec la souris : le vaisseau suit et s'incline tout seul.    Q / D : tonneaux",
             Style::Assisted => "La souris tient le manche.    Q / D : rouler    Clic droit : freiner et pivoter, puis relâche pour être propulsé",
             Style::Plane => "Penche avec Q / D ou la souris, puis tire la souris vers toi pour virer.",
-            Style::Weightless => "Vise avec la souris.    Z Q S D : avancer, reculer, glisser    Espace / Ctrl : monter, descendre    A / E : rouler",
+            Style::Weightless => "Vise avec la souris.    Z Q S D : avancer, reculer, glisser    R / Ctrl : monter, descendre    A / E : rouler",
             Style::Mixed => "Vise avec la souris.    Q / D : glisser    A / E : rouler    Clic droit : freiner et pivoter, puis relâche pour être propulsé",
         }
     }

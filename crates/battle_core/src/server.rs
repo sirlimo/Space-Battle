@@ -167,6 +167,10 @@ impl Replicator {
                             notice *= 3.0;
                         }
                         t.debt += notice;
+                        // Players are shown who aims at them.
+                        if (s.target == own) != (seen.target == own) {
+                            t.debt += 5.0;
+                        }
                     }
                 }
                 // Never seen, destroyed or respawned: tell the player soon.

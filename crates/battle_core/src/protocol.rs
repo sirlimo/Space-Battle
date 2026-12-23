@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{Body, Flight, Input, NO_TARGET, Order, SQUAD, World};
+use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, Task, World};
 use crate::state::ID_BITS;
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/5";
+pub const VERSION: &[u8] = b"space-battle/6";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -42,6 +42,7 @@ impl ClientPacket {
         w.write(self.ack as u32, 16);
         w.write(self.ack_bits, 32);
         w.write(self.newest_input as u32, 16);
+        let mut squad = None;
         for i in &self.inputs {
             w.write(i.pitch as u8 as u32, 8);
             w.write(i.yaw as u8 as u32, 8);
@@ -60,9 +61,11 @@ impl ClientPacket {
                 }
             }
             w.write(i.target as u32, ID_BITS);
-            w.write(i.order as u32, 2);
-            if i.order == Order::Attack {
-                w.write(i.mark as u32, ID_BITS);
+            // Orders rarely change from one input to the next.
+            w.flag(squad == Some(i.squad));
+            if squad != Some(i.squad) {
+                write_squad(&mut w, &i.squad);
+                squad = Some(i.squad);
             }
         }
         w.finish()
@@ -71,6 +74,7 @@ impl ClientPacket {
         let r = &mut BitReader::new(bytes);
         let (ack, ack_bits, newest_input) = (r.read(16)? as u16, r.read(32)?, r.read(16)? as u16);
         let mut inputs = [Input::default(); INPUT_COPIES];
+        let mut squad = None;
         for i in &mut inputs {
             let mut input = Input {
                 pitch: r.read(8)? as u8 as i8,
@@ -90,14 +94,52 @@ impl ClientPacket {
                 }
             }
             input.target = r.read(ID_BITS)? as u16;
-            input.order = Order::ALL[r.read(2)? as usize];
-            if input.order == Order::Attack {
-                input.mark = r.read(ID_BITS)? as u16;
-            }
+            input.squad = if r.flag()? { squad? } else { read_squad(r)? };
+            squad = Some(input.squad);
             *i = input;
         }
         Some(ClientPacket { ack, ack_bits, newest_input, inputs })
     }
+}
+
+fn write_squad(w: &mut BitWriter, s: &Squad) {
+    w.flag(s.armed);
+    for t in s.tasks {
+        let kind = match t {
+            Task::Formation => 0,
+            Task::Attack(_) => 1,
+            Task::Cover => 2,
+            Task::Engage => 3,
+        };
+        w.write(kind, 2);
+        if let Task::Attack(id) = t {
+            w.write(id as u32, ID_BITS);
+        }
+    }
+    for id in s.locks {
+        w.flag(id != NO_TARGET);
+        if id != NO_TARGET {
+            w.write(id as u32, ID_BITS);
+        }
+    }
+}
+
+fn read_squad(r: &mut BitReader) -> Option<Squad> {
+    let mut s = Squad { armed: r.flag()?, ..Squad::default() };
+    for t in &mut s.tasks {
+        *t = match r.read(2)? {
+            0 => Task::Formation,
+            1 => Task::Attack(r.read(ID_BITS)? as u16),
+            2 => Task::Cover,
+            _ => Task::Engage,
+        };
+    }
+    for id in &mut s.locks {
+        if r.flag()? {
+            *id = r.read(ID_BITS)? as u16;
+        }
+    }
+    Some(s)
 }
 
 /// Inputs received from a player, waiting for the tick that will use them.

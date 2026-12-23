@@ -54,15 +54,24 @@ Le test `aiming_help_makes_shots_land` mesure l'effet avec un joueur simulé.
 ## Escouade
 
 Chaque joueur mène quatre chasseurs de l'ordinateur (`World::recruit`). Un ailier
-détruit revient de lui-même. Les ordres sont sur les touches 1 à 4 :
+détruit revient de lui-même. Chacun a sa propre tâche (`Task`), que le joueur donne
+avec ces touches (`crates/game/src/squad.rs`) :
 
-1. **Formation** : l'escouade vole à côté du joueur et tire sur sa cible quand il tire.
-2. **Attaquer ma cible** : elle détruit la cible choisie, puis reprend l'ordre précédent.
-3. **Me couvrir** : elle chasse les ennemis à moins de 1 km du joueur.
-4. **Combat libre**.
+- **F** verrouille l'ennemi le plus proche du viseur, ou le libère. Maintenue, elle
+  verrouille toute une zone qui s'élargit, jusqu'à 8 cibles. **X** les libère toutes.
+- **1** rappelle tout le monde en formation.
+- **Espace** change le mode de la formation, sans rappeler personne :
+  attaque (ils tirent sur les ennemis devant, verrouillés d'abord, sans quitter leur
+  place) ou esquive (ils ne tirent pas et évitent les tirs).
+- **2** envoie un ailier sur une cible verrouillée ; maintenue, tous se les répartissent.
+  Chacun revient à sa tâche précédente une fois sa cible détruite.
+- **3** envoie un ailier couvrir le joueur contre les chasseurs à moins de 1 km ;
+  maintenue, tous ceux de la formation.
+- **4** : tous ceux de la formation engagent chacun un ennemi, jusqu'au rappel.
 
-L'ordre voyage avec chaque commande du joueur (`Input::order`), donc un paquet perdu
-ne le perd pas. S'il ne reste plus de chasseur sans chef, une escouade est incomplète.
+Les tâches et les cibles voyagent avec les commandes du joueur (`Input::squad`), donc un
+paquet perdu ne les perd pas. S'il ne reste plus de chasseur sans chef, une escouade est
+incomplète.
 
 ## Limites connues
 

@@ -11,6 +11,8 @@ use battle_core::sim::{AIM_CONE, Body, Class, DT, Input, NO_TARGET, RESPAWN_TICK
 use battle_core::state::{NetState, Pilot};
 use session::link::{GuestLink, Status};
 
+use crate::squad::{Enemy, Field, Leader};
+
 pub struct Shown {
     pub pos: Vec3,
     pub vel: Vec3,
@@ -395,18 +397,52 @@ impl Battle {
         }
     }
 
-    /// The living enemy closest to where the player aims.
-    pub fn enemy_ahead(&self, ahead: Vec3) -> u16 {
+    /// The enemy the player seems to want: the one closest to the sight, close
+    /// ones first, and only locked ones if there are any. Changes only for a
+    /// clearly better one.
+    pub fn best_target(&self, sight: Vec3, leader: &Leader, current: u16) -> u16 {
         let Some(me) = self.me() else { return NO_TARGET };
+        let locked = leader.locks() > 0;
         self.living()
-            .filter(|(_, s)| s.state.team != me.state.team)
+            .filter(|(i, s)| s.state.team != me.state.team && (!locked || leader.locked(*i as u16)))
             .map(|(i, s)| {
                 let to = s.pos - me.pos;
                 let dist = to.length().max(1.0);
-                (i, (1.0 - to.dot(ahead) / dist) * 4000.0 + dist * 0.3)
+                let cost = (1.0 - to.dot(sight) / dist) * 4000.0 + dist * 0.3;
+                (i as u16, if i as u16 == current { cost * 0.6 - 60.0 } else { cost })
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(NO_TARGET, |(i, _)| i as u16)
+            .map_or(NO_TARGET, |(i, _)| i)
+    }
+
+    pub fn field(&self, sight: Vec3) -> Field {
+        let Some(me) = self.me() else { return Field::default() };
+        let enemies = self
+            .living()
+            .filter(|(_, s)| s.state.team != me.state.team)
+            .map(|(i, s)| {
+                let angle = (s.pos - me.pos).normalized_or(sight).dot(sight).clamp(-1.0, 1.0).acos();
+                // Beyond that, a fighter is only a speck on the screen.
+                let reach = if s.state.class == Class::Frigate { 8000.0 } else { 3500.0 };
+                Enemy { id: i as u16, life: s.state.life, pos: s.pos, angle, near: (s.pos - me.pos).length() < reach }
+            })
+            .collect();
+        Field { enemies, wingmen: self.squad().map(|w| w.filter(|(_, s)| s.state.alive()).map(|(_, s)| s.pos)) }
+    }
+
+    /// Enemies who have chosen the player as their target and are close enough
+    /// to be a danger, and whether each could hit now.
+    pub fn hunters(&self) -> Vec<(Vec3, bool)> {
+        let (Some(me), Some(id)) = (self.me(), self.my_id()) else { return Vec::new() };
+        self.living()
+            .filter(|(_, s)| s.state.team != me.state.team && s.state.target as usize == id)
+            .filter_map(|(_, s)| {
+                let to = me.pos - s.pos;
+                let (dist, range) = (to.length().max(1.0), s.state.class.specs().range);
+                let facing = s.state.class == Class::Frigate || to.dot(s.rot.rotate(Vec3::FORWARD)) / dist > 0.96;
+                (dist < range * 1.3).then_some((s.pos, facing && dist < range))
+            })
+            .collect()
     }
 
     pub fn alive_target(&self, id: u16) -> Option<&Shown> {

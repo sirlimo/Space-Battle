@@ -101,21 +101,37 @@ impl Flight {
 /// Fighters flown by the computer that follow each player.
 pub const SQUAD: usize = 4;
 
-/// What a player asks of their squad.
+/// Enemies a player can lock at the same time.
+pub const LOCKS: usize = 8;
+
+/// What a player asks of one of their wingmen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Order {
-    /// Fly beside the leader, and shoot at their target when they shoot.
-    Formation = 0,
-    /// Destroy `Input::mark`.
-    Attack = 1,
+pub enum Task {
+    /// Fly beside the leader, see `Squad::armed`.
+    Formation,
+    /// Go and destroy this ship.
+    Attack(u16),
     /// Chase the enemies that come near the leader.
-    Cover = 2,
-    /// Fight wherever they like.
-    Free = 3,
+    Cover,
+    /// Fight one enemy after another, each wingman its own.
+    Engage,
 }
 
-impl Order {
-    pub const ALL: [Order; 4] = [Order::Formation, Order::Attack, Order::Cover, Order::Free];
+/// What a player asks of their squad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Squad {
+    /// In formation, shoot at the enemies ahead. Otherwise hold fire and
+    /// dodge incoming shots.
+    pub armed: bool,
+    pub tasks: [Task; SQUAD],
+    /// Enemies to shoot first; `NO_TARGET` marks an empty place.
+    pub locks: [u16; LOCKS],
+}
+
+impl Default for Squad {
+    fn default() -> Self {
+        Squad { armed: true, tasks: [Task::Formation; SQUAD], locks: [NO_TARGET; LOCKS] }
+    }
 }
 
 /// The guns of a fighter turn this far from its nose, in radians.
@@ -140,9 +156,7 @@ pub struct Input {
     /// Push to the right, up and forwards, where `Flight::slides`.
     pub slide: [i8; 3],
     pub target: u16,
-    pub order: Order,
-    /// The squad's target, for `Order::Attack` only.
-    pub mark: u16,
+    pub squad: Squad,
 }
 
 impl Default for Input {
@@ -159,8 +173,7 @@ impl Default for Input {
             brake: false,
             slide: [0; 3],
             target: NO_TARGET,
-            order: Order::Formation,
-            mark: NO_TARGET,
+            squad: Squad::default(),
         }
     }
 }
@@ -345,12 +358,12 @@ impl Ship {
     }
 }
 
-struct Shot {
-    pos: Vec3,
-    vel: Vec3,
+pub(crate) struct Shot {
+    pub(crate) pos: Vec3,
+    pub(crate) vel: Vec3,
     dies_at: u32,
     owner: u16,
-    team: Team,
+    pub(crate) team: Team,
     damage: f32,
 }
 
@@ -427,7 +440,7 @@ impl World {
 
     pub fn step(&mut self) {
         self.tick += 1;
-        ai::think(&mut self.ships, self.tick);
+        ai::think(&mut self.ships, &self.shots, self.tick);
         for i in 0..self.ships.len() {
             let ship = &mut self.ships[i];
             if ship.hull <= 0.0 {
@@ -794,49 +807,118 @@ mod tests {
         fly("stops", Input { throttle: 0, ..cruise }, 240, 60.0);
     }
 
+    fn all(task: Task) -> Squad {
+        Squad { tasks: [task; SQUAD], ..Squad::default() }
+    }
+
     #[test]
     fn a_squad_obeys() {
-        // How far the squad ends up from its leader, and whether it attacked.
-        let chase = |order: Order, prey: Vec3| {
+        // How far the squad ends up from its leader, and which wingmen attacked.
+        let chase = |squad: Squad, prey: Vec3| {
             let mut w = squad_world();
-            w.ships[0].input = Input { throttle: 128, flight: Flight::Agile, order, mark: 1, ..Input::default() };
+            w.ships[0].input = Input { throttle: 128, flight: Flight::Agile, squad, ..Input::default() };
             w.ships[1].body.pos = prey;
-            let mut attacked = false;
+            let mut attacked = [false; SQUAD];
             for _ in 0..60 * 20 {
                 w.ships[1].hull = 1e6; // too tough to end the test early
                 w.step();
-                attacked |= w.ships.iter().any(|s| s.leader == 0 && s.input.target == 1);
+                for s in w.ships.iter().filter(|s| s.leader == 0) {
+                    attacked[s.slot as usize] |= s.input.target == 1 && s.input.flight == Flight::Plane;
+                }
             }
             (spread(&w), attacked)
         };
         let (near, far) = (vec3(0.0, 0.0, 700.0), vec3(0.0, 0.0, 9000.0));
-        assert!(!chase(Order::Formation, far).1);
-        let (away, engaged) = chase(Order::Attack, far);
-        assert!(engaged && away > 1000.0, "{away}");
-        assert!(chase(Order::Cover, near).1);
-        let (away, engaged) = chase(Order::Cover, far);
-        assert!(!engaged && away < 80.0, "{away}");
-        assert!(chase(Order::Free, far).1);
+        assert_eq!(chase(Squad::default(), far).1, [false; SQUAD]);
+        // One leaves, the others stay.
+        let one = Squad { tasks: [Task::Formation, Task::Attack(1), Task::Formation, Task::Formation], ..Squad::default() };
+        let (away, attacked) = chase(one, far);
+        assert!(attacked == [false, true, false, false] && away > 1000.0, "{away}");
+        assert_eq!(chase(all(Task::Cover), near).1, [true; SQUAD]);
+        let (away, attacked) = chase(all(Task::Cover), far);
+        assert!(attacked == [false; SQUAD] && away < 80.0, "{away}");
+        assert_eq!(chase(all(Task::Engage), far).1, [true; SQUAD]);
+    }
+
+    /// Puts these red ships at fixed places around the leader, unarmed.
+    fn pin(w: &mut World, reds: &[(usize, Vec3)]) {
+        let leader = w.ships[0].body;
+        for &(i, at) in reds {
+            (w.ships[i].hull, w.ships[i].weapons) = (1000.0, 0.0);
+            w.ships[i].body = Body { pos: leader.pos + leader.rot.rotate(at), vel: leader.vel, ..Body::default() };
+        }
     }
 
     #[test]
-    fn a_squad_shoots_with_its_leader() {
+    fn an_engaging_squad_shares_out_the_enemies() {
         let mut w = squad_world();
-        w.ships[0].input = Input { throttle: 0, flight: Flight::Agile, target: 1, ..Input::default() };
-        w.ships[0].body.rot = Quat::IDENTITY;
-        let hold = |w: &mut World, ticks: u32| {
-            for _ in 0..ticks {
-                let ahead = w.ships[0].body.pos + w.ships[0].body.forward() * 500.0;
-                w.ships[1].body = Body { pos: ahead, ..Body::default() };
+        w.ships[0].input.squad = all(Task::Engage);
+        for _ in 0..90 {
+            pin(&mut w, &[(1, vec3(0.0, 0.0, 900.0)), (3, vec3(400.0, 0.0, 900.0)), (5, vec3(-400.0, 0.0, 900.0)), (7, vec3(0.0, 400.0, 900.0))]);
+            w.step();
+        }
+        let mut targets = w.squad(0).map(|i| w.ships[i as usize].input.target);
+        targets.sort();
+        assert_eq!(targets, [1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn an_armed_formation_shoots_ahead_and_stays() {
+        // Damage done to an enemy ahead and to one off to the side.
+        let shoot = |armed: bool, locks: &[u16]| {
+            let mut w = squad_world();
+            let mut squad = Squad { armed, ..Squad::default() };
+            squad.locks[..locks.len()].copy_from_slice(locks);
+            w.ships[0].input = Input { throttle: 200, flight: Flight::Agile, squad, ..Input::default() };
+            (0..600).for_each(|_| w.step());
+            let (mut hurt, mut farthest) = ([0.0; 2], 0.0f32);
+            for _ in 0..600 {
+                pin(&mut w, &[(1, vec3(20.0, 0.0, 600.0)), (3, vec3(150.0, 60.0, 600.0))]);
                 w.step();
+                hurt[0] += 1000.0 - w.ships[1].hull;
+                hurt[1] += 1000.0 - w.ships[3].hull;
+                farthest = farthest.max(spread(&w));
             }
+            println!("armed {armed}, locks {locks:?}: {hurt:?}, {farthest:.0} m");
+            assert!(farthest < 85.0, "{farthest}");
+            hurt
         };
-        hold(&mut w, 600);
-        assert_eq!(w.ships[1].hull, 100.0);
-        w.ships[0].input.fire = true;
-        w.ships[0].weapons = 0.0; // only the squad can shoot
-        hold(&mut w, 240);
-        assert!(w.score[0] > 0);
+        assert_eq!(shoot(false, &[]), [0.0; 2]);
+        let free = shoot(true, &[]);
+        assert!(free[0] > 200.0 && free[1] > 200.0);
+        let locked = shoot(true, &[3]);
+        assert!(locked[0] == 0.0 && locked[1] > 300.0);
+    }
+
+    #[test]
+    fn a_formation_that_holds_fire_dodges() {
+        // A steady gunner behind the squad, who leads their target well.
+        let hits = |armed: bool| {
+            let mut w = squad_world();
+            w.ships[0].input = Input { throttle: 200, flight: Flight::Agile, squad: Squad { armed, ..Squad::default() }, ..Input::default() };
+            (0..600).for_each(|_| w.step());
+            let (mut hurt, mut farthest) = (0.0, 0.0f32);
+            for n in 0..1800 {
+                pin(&mut w, &[(1, vec3(30.0, 40.0, -500.0))]);
+                let prey = w.squad(0)[n / 60 % SQUAD] as usize;
+                if n % 12 == 0 {
+                    let from = w.ships[1].body.pos;
+                    let dir = ai::lead(from, w.ships[prey].body.pos, w.ships[prey].body.vel, SHOT_SPEED);
+                    w.shots.push(Shot { pos: from, vel: dir * SHOT_SPEED, dies_at: w.tick + 60, owner: 1, team: Team::Red, damage: 12.0 });
+                }
+                w.step();
+                for i in w.squad(0) {
+                    let s = &mut w.ships[i as usize];
+                    hurt += FIGHTER.hull - s.hull;
+                    s.hull = FIGHTER.hull;
+                }
+                farthest = farthest.max(spread(&w));
+            }
+            println!("armed {armed}: {hurt} damage, {farthest:.0} m");
+            assert!(farthest < 100.0);
+            hurt
+        };
+        assert!(hits(false) < hits(true) * 0.3);
     }
 
     #[test]

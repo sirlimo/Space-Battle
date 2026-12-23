@@ -1,7 +1,7 @@
 //! Pilots for the ships without a human.
 
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, Order, SHOT_SPEED, SQUAD, Ship, TICK_RATE, agile_turn};
+use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn};
 
 #[derive(Default)]
 pub struct Brain {
@@ -84,7 +84,7 @@ pub fn steer(rot: Quat, dir: Vec3) -> (i8, i8, f32) {
     (quantize(pitch), quantize(yaw), l.z)
 }
 
-pub fn think(ships: &mut [Ship], tick: u32) {
+pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], tick: u32) {
     let frigates: Vec<(Vec3, Vec3)> = ships
         .iter()
         .filter(|s| s.class == Class::Frigate && s.hull > 0.0)
@@ -94,7 +94,7 @@ pub fn think(ships: &mut [Ship], tick: u32) {
         if ships[i].human || ships[i].hull <= 0.0 {
             continue;
         }
-        if follow_orders(ships, i, tick, &frigates) {
+        if follow_orders(ships, i, tick, &frigates, shots) {
             continue;
         }
         let current = ships[i].input.target;
@@ -134,60 +134,127 @@ fn attack(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)]) ->
 /// Where each wingman flies, seen from the leader: on both sides and a little
 /// ahead, so that the player sees them without having them in their sights.
 const PLACES: [Vec3; SQUAD] = [vec3(-24.0, 0.0, 20.0), vec3(24.0, 0.0, 20.0), vec3(-42.0, 3.0, 38.0), vec3(42.0, 3.0, 38.0)];
-/// `Order::Cover` is about enemies this close to the leader.
+/// `Task::Cover` is about enemies this close to the leader.
 const COVER: f32 = 1000.0;
+/// In formation, a wingman shoots at enemies this close, and turns its nose
+/// this far from the leader's, in radians.
+const REACH: f32 = 1100.0;
+const LEAN: f32 = 0.26;
 
-/// Does what the player leading this ship asks. False if nobody does, or if
-/// they leave it free.
-fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)]) -> bool {
+/// Does what the player leading this ship asks. False if nobody does.
+fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)], shots: &[Shot]) -> bool {
     let Some(leader) = ships.get(ships[i].leader as usize).filter(|l| l.hull > 0.0) else { return false };
-    let (body, asked, team, id) = (leader.body, leader.input, ships[i].team, ships[i].leader);
+    let (body, squad, team, id) = (leader.body, leader.input.squad, ships[i].team, ships[i].leader);
     let enemy = |ships: &[Ship], t: u16| ships.get(t as usize).is_some_and(|t| t.team != team && t.hull > 0.0);
-    match asked.order {
-        Order::Free => return false,
-        Order::Attack if enemy(ships, asked.mark) => {
-            ships[i].input.target = asked.mark;
+    // Beside the leader, the target may not be one to leave the formation for.
+    let chasing = ships[i].input.flight == Flight::Plane && enemy(ships, ships[i].input.target);
+    let look = (tick + i as u32).is_multiple_of(TICK_RATE / 2);
+    match squad.tasks[ships[i].slot as usize] {
+        Task::Attack(mark) if enemy(ships, mark) => {
+            ships[i].input.target = mark;
             return attack(ships, i, tick, frigates);
         }
-        Order::Cover => {
-            // Beside the leader, the target may only be the one the leader shoots at.
-            let chasing = ships[i].input.flight == Flight::Plane;
-            if (tick + i as u32).is_multiple_of(TICK_RATE / 2) {
-                ships[i].input.target = threat(ships, i, body.pos, id);
-            } else if !chasing || !enemy(ships, ships[i].input.target) {
+        Task::Engage => {
+            if look && !chasing || !enemy(ships, ships[i].input.target) {
+                ships[i].input.target = choose(ships, i, |s| {
+                    let locked = squad.locks.contains(&s.0);
+                    Some((s.1.body.pos - body.pos).length() - if locked { 3000.0 } else { 0.0 })
+                });
+            }
+            return attack(ships, i, tick, frigates);
+        }
+        Task::Cover => {
+            if look {
+                ships[i].input.target = choose(ships, i, |(_, s)| {
+                    let near = s.class == Class::Fighter && (s.body.pos - body.pos).length() < COVER;
+                    near.then(|| if s.input.target == id { -COVER } else { 0.0 })
+                });
+            } else if !chasing {
                 ships[i].input.target = NO_TARGET;
             }
             if attack(ships, i, tick, frigates) {
                 return true;
             }
         }
-        Order::Attack | Order::Formation => {}
+        Task::Attack(_) | Task::Formation => {}
     }
-    let prey = ships.get(asked.target as usize).filter(|_| enemy(ships, asked.target)).map(|t| (t.body.pos, t.body.vel));
+
+    let place = PLACES[ships[i].slot as usize];
+    if !squad.armed {
+        let ship = &mut ships[i];
+        ship.input = hold_place(&ship.body, &body, place, body.forward(), dodge(&ship.body, team, shots), frigates);
+        return true;
+    }
+    if look || !enemy(ships, ships[i].input.target) {
+        let (me, current, ahead) = (ships[i].body.pos, ships[i].input.target, body.forward());
+        ships[i].input.target = choose(ships, i, |(j, s)| {
+            let angle = (s.body.pos - me).normalized_or(ahead).dot(ahead).clamp(-1.0, 1.0).acos();
+            let seen = (s.body.pos - me).length() < REACH && angle < LEAN + AIM_CONE;
+            let wanted = if squad.locks.contains(&j) { 20_000.0 } else { 0.0 } + if j == current { 150.0 } else { 0.0 };
+            seen.then_some(angle * 1500.0 - wanted)
+        });
+    }
+    let target = ships[i].input.target;
+    let prey = ships.get(target as usize).map(|t| (t.body.pos, t.body.vel));
     let ship = &mut ships[i];
-    ship.input = hold_place(&ship.body, &body, PLACES[ship.slot as usize], frigates);
+    let shot = prey.map(|(pos, vel)| lead(ship.body.pos, pos, vel, SHOT_SPEED));
+    let nose = shot.map_or(body.forward(), |dir| towards(body.forward(), dir, LEAN));
+    ship.input = Input { target, ..hold_place(&ship.body, &body, place, nose, Vec3::ZERO, frigates) };
     // Turns shooting with its neighbour, so that the squad is not one huge gun.
     let turn = (tick / 40 + ship.slot as u32).is_multiple_of(2);
-    if let Some((pos, vel)) = prey.filter(|_| asked.fire && turn)
-        && (pos - ship.body.pos).length() < ship.class.specs().range
-        && let Some(aim) = aim(ship.body.rot, lead(ship.body.pos, pos, vel, SHOT_SPEED))
-    {
-        (ship.input.aim, ship.input.fire, ship.input.target) = (aim, true, asked.target);
+    if let (Some((pos, _)), Some(aim)) = (prey, shot.and_then(|dir| aim(ship.body.rot, dir))) {
+        (ship.input.aim, ship.input.fire) = (aim, turn && (pos - ship.body.pos).length() < REACH);
     }
     true
 }
 
-/// The enemy fighter that most endangers the leader, seen from ship `i`.
-fn threat(ships: &[Ship], i: usize, leader: Vec3, id: u16) -> u16 {
+/// The living enemy with the lowest cost, counting its distance. Wingmen
+/// share out the enemies: one that another already has costs more.
+fn choose(ships: &[Ship], i: usize, cost: impl Fn((u16, &Ship)) -> Option<f32>) -> u16 {
     let me = &ships[i];
-    let near = |s: &Ship| (s.body.pos - leader).length() < COVER;
+    let mates: Vec<u16> =
+        ships.iter().enumerate().filter(|(j, s)| *j != i && s.leader == me.leader && s.hull > 0.0).map(|(_, s)| s.input.target).collect();
     ships
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.team != me.team && s.hull > 0.0 && s.class == Class::Fighter && near(s))
-        .map(|(j, s)| (j, (s.body.pos - me.body.pos).length() - if s.input.target == id { COVER } else { 0.0 }))
+        .filter(|(_, s)| s.team != me.team && s.hull > 0.0)
+        .filter_map(|(j, s)| {
+            let taken = mates.iter().filter(|&&t| t == j as u16).count() as f32;
+            Some((j as u16, cost((j as u16, s))? + (s.body.pos - me.body.pos).length() + taken * 4000.0))
+        })
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or(NO_TARGET, |(j, _)| j as u16)
+        .map_or(NO_TARGET, |(j, _)| j)
+}
+
+/// Turns a direction towards another, by this angle at most.
+fn towards(from: Vec3, to: Vec3, most: f32) -> Vec3 {
+    let along = from.dot(to).clamp(-1.0, 1.0);
+    if along.acos() <= most {
+        return to;
+    }
+    let side = (to - from * along).normalized_or(Vec3::ZERO);
+    from * most.cos() + side * most.sin()
+}
+
+/// Speed to add to get out of the way of the shots about to hit.
+fn dodge(me: &Body, team: Team, shots: &[Shot]) -> Vec3 {
+    const CLEAR: f32 = 26.0;
+    let mut push = Vec3::ZERO;
+    for s in shots.iter().filter(|s| s.team != team) {
+        let (to, closing) = (me.pos - s.pos, s.vel - me.vel);
+        let when = to.dot(closing) / closing.dot(closing).max(1.0);
+        if !(0.0..0.9).contains(&when) {
+            continue;
+        }
+        let miss = to - closing * when;
+        let gap = miss.length();
+        if gap < CLEAR {
+            // Dead on target, any side is as good: the ship's own right.
+            let aside = if gap > 0.5 { miss * (1.0 / gap) } else { me.rot.rotate(vec3(1.0, 0.0, 0.0)) };
+            push += aside * (1.0 - gap / CLEAR + 0.2);
+        }
+    }
+    push.normalized_or(Vec3::ZERO) * (push.length() * 200.0).min(120.0)
 }
 
 /// Where to turn the guns to shoot in this direction, if they reach that far.
@@ -202,18 +269,19 @@ fn quantize(v: f32) -> i8 {
 }
 
 /// Flies to a place beside the leader and stays there, sliding sideways as
-/// needed rather than turning away.
-fn hold_place(me: &Body, leader: &Body, place: Vec3, frigates: &[(Vec3, Vec3)]) -> Input {
+/// needed rather than turning away. Once there, it points its nose at `nose`;
+/// `extra` is a speed to add for a moment.
+fn hold_place(me: &Body, leader: &Body, place: Vec3, nose: Vec3, extra: Vec3, frigates: &[(Vec3, Vec3)]) -> Input {
     let gap = leader.pos + leader.rot.rotate(place) - me.pos;
     let dist = gap.length();
     // Closes the gap in about half a second, or as fast as it can.
-    let wanted = leader.vel + gap * (2.0f32).min(250.0 / dist.max(1.0));
+    let wanted = leader.vel + extra + gap * (2.0f32).min(250.0 / dist.max(1.0));
     let speed = wanted.length();
     let wanted = around(me.pos, wanted.normalized_or(leader.forward()), frigates) * speed;
 
-    // Far away it points where it goes; once there, where the leader points.
+    // Far away it points where it goes.
     let away = ((dist - 60.0) / 140.0).clamp(0.0, 1.0);
-    let nose = (leader.forward() * (1.0 - away) + wanted.normalized_or(leader.forward()) * away).normalized_or(leader.forward());
+    let nose = (nose * (1.0 - away) + wanted.normalized_or(leader.forward()) * away).normalized_or(leader.forward());
     let l = me.rot.conjugate().rotate(nose);
     let off = l.x.hypot(l.y);
     let push = (off.atan2(l.z) * 4.6 / agile_turn(false)).min(1.0) / off.max(1e-5);

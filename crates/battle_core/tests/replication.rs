@@ -3,7 +3,7 @@ use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
-use battle_core::sim::{Body, Class, Flight, Input, NO_TARGET, Order, Team, World};
+use battle_core::sim::{Body, Class, Flight, Input, Squad, Task, Team, World};
 use battle_core::state::{NetState, Pilot};
 
 const TICKS_PER_SEND: u32 = 3;
@@ -72,12 +72,12 @@ fn states_round_trip_against_any_base() {
 
 #[test]
 fn orders_reach_the_host() {
-    for order in Order::ALL {
-        let mark = if order == Order::Attack { 7 } else { NO_TARGET };
-        let input = Input { order, mark, target: 9, slide: [1, 2, 3], flight: Flight::Mixed, ..Input::default() };
-        let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [input; 4] };
-        assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
-    }
+    let mut squad = Squad { armed: false, tasks: [Task::Attack(7), Task::Cover, Task::Engage, Task::Formation], ..Squad::default() };
+    (squad.locks[0], squad.locks[2]) = (7, 1000);
+    let now = Input { squad, target: 9, slide: [1, 2, 3], flight: Flight::Mixed, ..Input::default() };
+    let before = Input { squad: Squad::default(), ..now };
+    let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [now, now, before, before] };
+    assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
 }
 
 /// With a third of packets lost and others late, the client never fails to

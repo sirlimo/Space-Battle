@@ -2,16 +2,16 @@
 
 use battle_core::ai::lead;
 use battle_core::math::{Vec3, vec3};
-use battle_core::sim::{Class, Order, SHOT_SPEED, Team};
+use battle_core::sim::{Class, SHOT_SPEED, SQUAD, Task, Team};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 use session::link::Status;
 
-use crate::News;
 use crate::battle::{Battle, Shown};
 use crate::pilot::{Pilot, Style};
 use crate::render::Camera;
 use crate::settings::Settings;
+use crate::squad::Leader;
 
 #[derive(Default)]
 pub struct Menu {
@@ -68,7 +68,7 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
     panel(ctx, "menu", 460.0, |ui| {
         if menu.show_options {
             battle_options(ui, settings);
-            options(ui, settings);
+            ui.scope(|ui| options(ui, settings));
             if ui.button("Retour").clicked() {
                 menu.show_options = false;
             }
@@ -124,16 +124,20 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
         ui.checkbox(&mut s.invert, "Inverser haut et bas");
     }
     ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
     for (key, what) in [
         ("Clic gauche", "tirer"),
-        ("F ou molette", "choisir la cible ; garder enfoncé pour zoomer"),
-        ("Clic droit", if s.style.brakes() { "freiner et pivoter, puis propulsion" } else { "comme F" }),
+        ("F / X", "verrouiller, maintenir : toute une zone / tout libérer"),
+        ("Clic molette", "zoomer"),
+        ("Clic droit", if s.style.brakes() { "freiner et pivoter, puis propulsion" } else { "zoomer" }),
         ("Z / S", if s.style == Style::Weightless { "avancer, reculer" } else { "accélérer, ralentir" }),
         ("Maj", "pleine puissance"),
         ("V", "vue extérieure ou cockpit"),
-        ("1 2 3 4", "escouade : formation, attaque, couverture, libre"),
+        ("1", "rappeler l'escouade en formation"),
+        ("Espace", "formation d'attaque ou d'esquive"),
+        ("2 / 3", "un ailier attaque / te couvre ; maintenir : tous"),
+        ("4", "l'escouade engage l'ennemi"),
         ("C", "passer du virage assisté au pilotage mixte"),
-        ("Échap", "pause et code de la partie"),
     ] {
         ui.horizontal(|ui| {
             ui.add_sized([130.0, 18.0], egui::Label::new(RichText::new(key).color(AMBER)));
@@ -173,7 +177,7 @@ pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, p
         if ui.button("Reprendre").clicked() {
             out = Some(Pause::Resume);
         }
-        options(ui, settings);
+        ui.scope(|ui| options(ui, settings));
         if ui.button("Quitter la partie").clicked() {
             out = Some(Pause::Leave);
         }
@@ -186,10 +190,7 @@ pub struct Flight<'a> {
     pub camera: &'a Camera,
     pub pilot: &'a Pilot,
     pub target: u16,
-    pub order: Order,
-    /// The squad's target.
-    pub mark: u16,
-    pub news: Option<News>,
+    pub leader: &'a Leader,
     pub hint: bool,
     pub style_changed: bool,
 }
@@ -226,12 +227,14 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
 
     let squad = f.battle.squad();
     for (id, s) in f.battle.living() {
-        if id as u16 == f.mark
+        if f.leader.locked(id as u16)
             && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
         {
-            // Beside the brackets of the player's own target.
-            diamond(&paint, p, 11.0, GREEN);
-            text(&paint, p + vec2(16.0, 0.0), Align2::LEFT_CENTER, 12.0, GREEN, "Escouade");
+            diamond(&paint, p, 12.0, AMBER);
+            let sent = f.leader.attackers(id as u16);
+            if sent > 0 {
+                text(&paint, p + vec2(16.0, 0.0), Align2::LEFT_CENTER, 13.0, GREEN, &format!("×{sent}"));
+            }
         }
         if Some(id) == f.battle.my_id() || id as u16 == f.target {
             continue;
@@ -267,6 +270,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             }
             paint.circle_stroke(p + pull, 5.0, Stroke::new(1.5, SOFT));
         }
+        hunters(&paint, f, p);
         if f.battle.since_kill < 1.6 {
             text(&paint, p + vec2(0.0, 56.0), Align2::CENTER_CENTER, 20.0, AMBER, "Ennemi détruit !");
         }
@@ -290,12 +294,14 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         paint.circle_filled(p, 2.0, c);
     }
     squad_panel(&paint, f, me);
-    if let Some(news) = f.news.filter(|_| !f.style_changed) {
-        let what = match news {
-            News::Order => order_name(f.order).1,
-            News::MarkDestroyed => "Cible de l'escouade détruite !",
-        };
-        text(&paint, centre - vec2(0.0, 175.0), Align2::CENTER_CENTER, 22.0, GREEN, what);
+    if let Some(zone) = f.leader.zone()
+        && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * 900.0)
+    {
+        let radius = zone.tan() / (f.camera.fov * 0.5).tan() * area.height() * 0.5;
+        paint.circle_stroke(p, radius, Stroke::new(1.5, AMBER));
+    }
+    if f.leader.since_news < 2.5 && !f.style_changed {
+        text(&paint, centre - vec2(0.0, 175.0), Align2::CENTER_CENTER, 20.0, GREEN, &f.leader.news);
     }
     if f.style_changed {
         text(&paint, centre - vec2(0.0, 190.0), Align2::CENTER_CENTER, 24.0, AMBER, f.pilot.style.name());
@@ -312,28 +318,52 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = "1 à 4 : escouade    Clic gauche : tirer    F : cible et zoom    Maj : pleine puissance    V : cockpit    Échap : aide";
+        let line = "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    Maj : pleine puissance    V : cockpit    Échap : aide";
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
 }
 
-/// Short name of an order, and the way the player gives it.
-fn order_name(order: Order) -> (&'static str, &'static str) {
-    match order {
-        Order::Formation => ("Formation", "Escouade, en formation !"),
-        Order::Attack => ("Attaquer ma cible", "Escouade, attaquez ma cible !"),
-        Order::Cover => ("Me couvrir", "Escouade, couvrez-moi !"),
-        Order::Free => ("Combat libre", "Escouade, combat libre !"),
+/// Around the sight: an arrow towards each enemy that aims at the player,
+/// bright if it can hit now, and how many there are.
+fn hunters(paint: &Painter, f: &Flight, sight: Pos2) {
+    let hunters = f.battle.hunters();
+    if hunters.is_empty() {
+        return;
     }
+    let danger = hunters.iter().any(|h| h.1);
+    for (pos, close) in &hunters {
+        let v = f.camera.rot.conjugate().rotate(*pos - f.camera.pos);
+        let dir = vec2(v.x, -v.y).normalized();
+        let side = vec2(-dir.y, dir.x) * if *close { 7.0 } else { 5.0 };
+        let p = sight + dir * 46.0;
+        let c = if *close { RED } else { RED.gamma_multiply(0.75) };
+        paint.add(egui::Shape::convex_polygon(vec![p + dir * if *close { 13.0 } else { 9.0 }, p + side, p - side], c, Stroke::NONE));
+    }
+    let c = if danger { RED } else { AMBER };
+    let what = if hunters.len() == 1 { "1 ennemi te vise".into() } else { format!("{} ennemis te visent", hunters.len()) };
+    text(paint, sight + vec2(0.0, 80.0), Align2::CENTER_CENTER, 14.0, c, &what);
 }
 
-/// Top left: the orders with their keys, then how each wingman is doing.
+/// Top left: the orders with their keys and how many follow each, then how
+/// each wingman is doing.
 fn squad_panel(paint: &Painter, f: &Flight, me: &Shown) {
     let corner = paint.clip_rect().left_top() + vec2(24.0, 22.0);
+    let locks = f.leader.locks();
     text(paint, corner, Align2::LEFT_CENTER, 14.0, GREEN, "ESCOUADE");
-    for (i, order) in Order::ALL.into_iter().enumerate() {
-        let c = if order == f.order { AMBER } else { SOFT.gamma_multiply(0.6) };
-        text(paint, corner + vec2(0.0, 22.0 + i as f32 * 19.0), Align2::LEFT_CENTER, 14.0, c, &format!("{}  {}", i + 1, order_name(order).0));
+    let c = if locks > 0 { AMBER } else { SOFT.gamma_multiply(0.6) };
+    text(paint, corner + vec2(88.0, 0.0), Align2::LEFT_CENTER, 13.0, c, &format!("cibles verrouillées : {locks}"));
+    let doing = f.leader.tasks.map(|t| match t {
+        Task::Formation => 0,
+        Task::Attack(_) => 1,
+        Task::Cover => 2,
+        Task::Engage => 3,
+    });
+    let formation = if f.leader.armed { "Formation d'attaque (Espace)" } else { "Formation d'esquive (Espace)" };
+    for (i, name) in [formation, "Attaquer ma cible", "Me couvrir", "Engager l'ennemi"].into_iter().enumerate() {
+        let count = doing.iter().filter(|d| **d == i).count();
+        let c = if count > 0 { AMBER } else { SOFT.gamma_multiply(0.6) };
+        let line = if count > 0 && count < SQUAD { format!("{}  {name} ({count})", i + 1) } else { format!("{}  {name}", i + 1) };
+        text(paint, corner + vec2(0.0, 22.0 + i as f32 * 19.0), Align2::LEFT_CENTER, 14.0, c, &line);
     }
     for (i, wingman) in f.battle.squad().into_iter().enumerate() {
         let at = corner + vec2(0.0, 108.0 + i as f32 * 20.0);
@@ -352,6 +382,8 @@ fn squad_panel(paint: &Painter, f: &Flight, me: &Shown) {
         paint.line_segment([left, left + vec2(70.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
         paint.line_segment([left, left + vec2(70.0 * share, 0.0)], Stroke::new(5.0, c));
         text(paint, left + vec2(80.0, 0.0), Align2::LEFT_CENTER, 13.0, SOFT, &metres((s.pos - me.pos).length()));
+        let task = ["formation", "attaque", "te couvre", "engage"][doing[i]];
+        text(paint, left + vec2(134.0, 0.0), Align2::LEFT_CENTER, 13.0, if doing[i] == 0 { SOFT.gamma_multiply(0.6) } else { GREEN }, task);
     }
 }
 
