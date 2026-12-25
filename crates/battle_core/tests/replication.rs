@@ -12,7 +12,7 @@ fn random_state(r: &mut Rng) -> NetState {
     let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
     let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
     let class = if r.unit() < 0.5 { Class::Fighter } else { Class::Frigate };
-    let (volleys, salvo, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 7, r.next_u32() as u8, pack_dir(r.in_box(1.0))) } else { (0, 0, [0; 3]) };
+    let (volleys, salvo, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 7, r.next_u32() as u8 & 15, pack_dir(r.in_box(1.0))) } else { (0, 0, [0; 3]) };
     let state = NetState::new(
         &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,

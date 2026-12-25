@@ -8,7 +8,7 @@ use crate::ai::lead;
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE};
 
-pub const HEAVY: usize = 8;
+pub const HEAVY: usize = 4;
 pub const FLAK: usize = 12;
 
 /// Heavy shells are slow but reach far beyond the anti-aircraft guns.
@@ -20,6 +20,9 @@ const SALVO_TICKS: u32 = TICK_RATE / 4;
 
 pub const FLAK_RANGE: f32 = 1500.0;
 pub const FLAK_TICKS: u32 = 6;
+/// Guns on the same fighter, or on the one that the captain aims at.
+const GUNNERS: usize = 3;
+const GUNNERS_WANTED: usize = 6;
 /// Rounds a gun empties before it has to reload.
 const MAGAZINE: u8 = 26;
 
@@ -39,14 +42,10 @@ const fn mount(x: f32, y: f32, z: f32, arc: (f32, f32)) -> Mount {
 /// Each row stands higher than the one ahead, to shoot over it. Those side by
 /// side do not turn towards each other.
 pub const HEAVY_MOUNTS: [Mount; HEAVY] = [
-    mount(-8.0, 13.0, 92.0, (-2.4, 0.35)),
-    mount(8.0, 13.0, 92.0, (-0.35, 2.4)),
-    mount(-9.0, 18.5, 50.0, (-2.4, 0.35)),
-    mount(9.0, 18.5, 50.0, (-0.35, 2.4)),
-    mount(-10.0, 24.0, 6.0, (-2.4, 0.35)),
-    mount(10.0, 24.0, 6.0, (-0.35, 2.4)),
-    mount(0.0, -14.5, 60.0, (-2.6, 2.6)),
-    mount(0.0, -20.5, 10.0, (-2.6, 2.6)),
+    mount(-8.5, 13.8, 84.0, (-2.4, 0.35)),
+    mount(8.5, 13.8, 84.0, (-0.35, 2.4)),
+    mount(-9.5, 19.5, 34.0, (-2.4, 0.35)),
+    mount(9.5, 19.5, 34.0, (-0.35, 2.4)),
 ];
 
 const HALF_TURN: f32 = std::f32::consts::PI;
@@ -56,8 +55,8 @@ pub const FLAK_MOUNTS: [Mount; FLAK] = [
     mount(15.0, 18.0, -112.0, ROUND),
     mount(-5.0, 35.0, -80.0, ROUND),
     mount(5.0, 35.0, -80.0, ROUND),
-    mount(-13.5, 17.0, 28.0, ROUND),
-    mount(13.5, 17.0, 28.0, ROUND),
+    mount(-11.5, 16.0, 59.0, ROUND),
+    mount(11.5, 16.0, 59.0, ROUND),
     mount(-13.0, -18.5, -105.0, ROUND),
     mount(13.0, -18.5, -105.0, ROUND),
     mount(-13.0, -18.0, -40.0, ROUND),
@@ -266,9 +265,12 @@ impl Guns {
                     if !reaches(mount, &FLAK_DRIVE, back.rotate(aim_at(p))) {
                         continue;
                     }
-                    // The guns share the fighters around them.
+                    // The guns share out the fighters around them.
                     let others = (0..FLAK).filter(|&j| j != i && self.flak[j].target == p.id).count();
-                    let mut cost = (p.pos - foot).length() + others as f32 * 120.0;
+                    if others >= if p.id == wanted { GUNNERS_WANTED } else { GUNNERS } {
+                        continue;
+                    }
+                    let mut cost = (p.pos - foot).length() + others as f32 * 1500.0;
                     if p.id == wanted {
                         cost -= 1000.0;
                     } else if p.id == self.flak[i].target {
@@ -327,21 +329,35 @@ mod tests {
         g.aim(&Body::default(), Some(right));
         assert_eq!(g.shoot(1), 0);
         let mut g = settle(right);
-        // The barrels point where they should, above and under the hull.
-        for i in [1, 3, 5, 6, 7] {
+        for i in [1, 3] {
             assert!(g.heavy_muzzle(i, &Body::default()).1.dot(right) > 0.9999, "{i}");
         }
-        assert_eq!(g.shoot(500), 0b1110_1010, "not over the turrets next to them");
+        assert_eq!(g.shoot(500), 0b1010, "not over the turrets next to them");
         assert_eq!(g.shoot(500 + RELOAD_TICKS - 1), 0);
-        assert_eq!(g.shoot(500 + RELOAD_TICKS), 0b1110_1010);
+        assert_eq!(g.shoot(500 + RELOAD_TICKS), 0b1010);
     }
 
     #[test]
     fn heavy_turrets_do_not_shoot_through_their_ship() {
-        assert_eq!(settle(vec3(0.0, 0.8, 0.6)).shoot(1), 0b0011_1111);
-        assert_eq!(settle(vec3(0.0, -0.8, 0.6)).shoot(1), 0b1100_0000);
+        assert_eq!(settle(vec3(0.0, 0.8, 0.6)).shoot(1), 0b1111);
+        assert_eq!(settle(vec3(0.0, -0.8, 0.6)).shoot(1), 0);
         assert_eq!(settle(vec3(0.0, 0.0, -1.0)).shoot(1), 0);
-        assert_eq!(settle(Vec3::FORWARD).shoot(1), 0b1111_1111);
+        assert_eq!(settle(Vec3::FORWARD).shoot(1), 0b1111);
+    }
+
+    #[test]
+    fn small_guns_share_out_the_fighters() {
+        let around = |n: u16| -> Vec<Prey> {
+            let place = |i: u16| { let a = i as f32 * 1.3; vec3(a.cos() * 600.0, 200.0 * (i as f32 % 3.0 - 1.0), a.sin() * 600.0) };
+            (0..n).map(|id| Prey { id, pos: place(id), vel: Vec3::ZERO, exposure: 0.0 }).collect()
+        };
+        for (n, most) in [(1, GUNNERS), (6, 2)] {
+            let (mut g, mut rng) = (Guns::default(), Rng::new(1));
+            (0..200).for_each(|t| g.defend(&Body::default(), t, NO_TARGET, &around(n), &mut rng, |_| {}));
+            let on: Vec<usize> = (0..n).map(|id| g.flak.iter().filter(|f| f.target == id).count()).collect();
+            println!("{n} fighters: {on:?} guns each");
+            assert!(on.iter().all(|&c| (1..=most).contains(&c)));
+        }
     }
 
     #[test]

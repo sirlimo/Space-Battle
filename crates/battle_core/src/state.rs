@@ -2,6 +2,7 @@
 //! the wire, and its encoding as a difference from a state the client has.
 
 use crate::bits::{BitReader, BitWriter};
+use crate::guns::HEAVY;
 use crate::math::{Quat, Vec3, vec3};
 use crate::sim::{Body, Class, TICK_RATE, Team};
 
@@ -278,7 +279,7 @@ impl NetState {
     }
     fn write_salvo(&self, w: &mut BitWriter) {
         w.write(self.volleys as u32, 3);
-        w.write(self.salvo as u32, 8);
+        w.write(self.salvo as u32, HEAVY as u32);
     }
     fn write_misc(&self, w: &mut BitWriter) {
         w.write(self.life as u32, 2);
@@ -295,7 +296,7 @@ fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
     Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
 }
 fn read_salvo(r: &mut BitReader) -> Option<(u8, u8)> {
-    Some((r.read(3)? as u8, r.read(8)? as u8))
+    Some((r.read(3)? as u8, r.read(HEAVY as u32)? as u8))
 }
 fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, Pilot)> {
     let (life, shots, target) = (r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16);

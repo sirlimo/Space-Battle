@@ -50,13 +50,14 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
 - **Q / D** virent, **R / Ctrl** montent et descendent, **Z / S** règlent les gaz
   (`Body::fly_frigate`).
 - La souris vise sans tourner le vaisseau ; **clic droit** zoome.
-- **Clic gauche** tire l'artillerie : huit tourelles doubles, jusqu'à 5 km, 4 s de
+- **Clic gauche** tire l'artillerie : quatre tourelles doubles, jusqu'à 5 km, 4 s de
   rechargement. Elles tournent vers le viseur et chacune ne tire que si elle le peut :
-  les tourelles du dessus ne voient pas sous la coque, celles d'un bord pas de l'autre
+  elles sont toutes sur le dessus et ne voient pas sous la coque, celles d'un bord pas de l'autre
   côté, et aucune droit derrière. Autour du viseur, un arc par tourelle montre son état.
 - Douze canons antiaériens défendent la frégate seuls, par chargeurs entiers, jusqu'à
   1,5 km. Ils visent mal au début, puis de mieux en mieux tant qu'un chasseur reste à
-  portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant.
+  portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant. Ils se partagent les chasseurs
+  proches : trois canons au plus sur le même, six sur la cible du capitaine.
 - **V** passe de la vue extérieure à la passerelle.
 
 Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et les joueurs
@@ -84,6 +85,23 @@ avec ces touches (`crates/game/src/squad.rs`) :
 Les tâches et les cibles voyagent avec les commandes du joueur (`Input::squad`), donc un
 paquet perdu ne les perd pas. S'il ne reste plus de chasseur sans chef, une escouade est
 incomplète.
+
+## Groupes de l'ordinateur
+
+Les chasseurs de l'ordinateur qui ne suivent aucun joueur volent par groupes de cinq au plus
+(`crates/battle_core/src/groups.rs`). Un survivant isolé rejoint le groupe le plus proche.
+Chaque seconde, un groupe reprend son arbre de décision (`decide`), première réponse valable :
+
+1. la DCA a trouvé son réglage : se mettre hors de portée (`BreakOff`) ;
+2. trop peu nombreux ou trop abîmés face aux ennemis : se replier vers une frégate alliée
+   et attendre des renforts, 14 s au plus (`Withdraw`) ;
+3. une frégate ennemie peu défendue : l'attaquer, un groupe à la fois (`Strike`) ;
+4. des chasseurs ennemis à moins de 1,7 km : les engager (`Engage`) ;
+5. le groupe est dispersé : se regrouper (`Regroup`) ;
+6. sinon, avancer en formation vers l'ennemi, chaque groupe de son côté (`Advance`).
+
+Un chasseur choisit d'abord un ennemi que personne ne poursuit. Au plus trois chasseurs de
+l'ordinateur poursuivent le même (`ai::seek`), sauf ordre direct d'un joueur à ses ailiers.
 
 ## Limites connues
 

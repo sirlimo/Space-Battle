@@ -7,6 +7,7 @@
 pub mod ai;
 pub mod bits;
 pub mod client;
+pub mod groups;
 pub mod guns;
 pub mod math;
 pub mod protocol;

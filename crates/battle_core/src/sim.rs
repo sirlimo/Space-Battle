@@ -1,6 +1,7 @@
 //! The battle itself. Only the host runs this; clients see its results.
 
 use crate::ai::{self, Brain};
+use crate::groups::Groups;
 use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED};
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::state::{MAX_SHIPS, NetState, Pilot, WORLD_HALF, unpack_dir};
@@ -14,7 +15,7 @@ pub const RESPAWN_TICKS: u32 = 5 * TICK_RATE;
 
 /// A player who changes ships waits this long before their first shot.
 pub const CHANGE_TICKS: u32 = 2 * TICK_RATE;
-const SHELL_DAMAGE: f32 = 120.0;
+const SHELL_DAMAGE: f32 = 200.0;
 /// A player takes the helm of a friendly frigate this close to them.
 pub const BOARD_RANGE: f32 = 1500.0;
 
@@ -356,6 +357,8 @@ pub struct World {
     /// Ships destroyed by each team.
     pub score: [u32; 2],
     shots: Vec<Shot>,
+    /// Fighters of the computer that follow no player.
+    pub groups: Groups,
     /// Kept between ticks only to reuse its memory.
     prey: Vec<Prey>,
     grid: Grid,
@@ -373,6 +376,7 @@ impl World {
             ships: Vec::with_capacity(total),
             score: [0; 2],
             shots: Vec::new(),
+            groups: Groups::default(),
             prey: Vec::new(),
             grid: Grid::default(),
             rng: Rng::new(seed),
@@ -432,7 +436,7 @@ impl World {
 
     pub fn step(&mut self) {
         self.tick += 1;
-        ai::think(&mut self.ships, &self.shots, self.tick);
+        ai::think(&mut self.ships, &self.shots, &mut self.groups, self.tick);
         for i in 0..self.ships.len() {
             let ship = &mut self.ships[i];
             if ship.hull <= 0.0 {
@@ -710,6 +714,9 @@ pub fn in_flak(class: Class, team: Team, pos: Vec3, frigate_team: Team, frigate:
 fn destroy(ship: &mut Ship, tick: u32) {
     ship.hull = 0.0;
     ship.body.vel = Vec3::ZERO;
+    if !ship.human {
+        ship.input.target = NO_TARGET;
+    }
     ship.respawn_at = tick + RESPAWN_TICKS;
 }
 
@@ -880,7 +887,7 @@ mod tests {
                 w.step();
             }
             println!("{z} m: hull {}", w.ships[1].hull);
-            assert_eq!(w.ships[1].hull < FRIGATE.hull - 6.0 * SHELL_DAMAGE, hits);
+            assert_eq!(w.ships[1].hull < FRIGATE.hull - 4.0 * SHELL_DAMAGE, hits);
         }
     }
 
