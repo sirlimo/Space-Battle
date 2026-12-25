@@ -201,6 +201,9 @@ impl Default for Body {
     }
 }
 
+/// How fast a frigate rises or sinks while it stays level.
+const FRIGATE_LIFT: f32 = 28.0;
+
 /// How many times faster a ship goes at full power.
 pub const BOOST: f32 = 1.65;
 
@@ -279,7 +282,9 @@ impl Body {
         self.spin += (wanted - self.spin) * 0.03;
         let boost = if input.boost { BOOST } else { 1.0 };
         let speed = FRIGATE.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
-        self.vel += (self.forward() * speed - self.vel) * 0.015;
+        // It can rise or sink without leaning, slowly.
+        let lift = vec3(0.0, stick(input.slide[1]) * FRIGATE_LIFT * health(engine_share), 0.0);
+        self.vel += (self.forward() * speed + lift - self.vel) * 0.015;
     }
 
     /// Flies like a plane in air: rolls fast, pulls up well, barely turns with
@@ -329,8 +334,6 @@ pub struct Ship {
     /// Its place in that squad, below `SQUAD`.
     pub slot: u8,
     ready_at: u32,
-    /// For frigates: where they come back.
-    post: Vec3,
     /// How well anti-aircraft gunners know its moves, see `guns::exposure`.
     pub exposure: f32,
     /// In reach of an enemy frigate's anti-aircraft guns during this tick.
@@ -409,7 +412,6 @@ impl World {
                 leader: NO_TARGET,
                 slot: 0,
                 ready_at: 0,
-                post: Vec3::ZERO,
                 exposure: 0.0,
                 hunted: false,
                 guns: Box::default(),
@@ -486,7 +488,7 @@ impl World {
         self.move_shots();
     }
 
-    /// Everyone's place at the start: frigates side by side, and fighters in
+    /// Everyone's place at the start: frigates here and there, and fighters in
     /// groups behind them.
     fn line_up(&mut self) {
         for team in [Team::Blue, Team::Red] {
@@ -495,17 +497,21 @@ impl World {
                 (0..ships.len()).filter(|&i| ships[i].team == team && ships[i].class == class && !ships[i].human).collect()
             };
             let frigates = ids(Class::Frigate, &self.ships);
-            for (k, &i) in frigates.iter().enumerate() {
-                self.ships[i].post = post(team, k, frigates.len());
-                let pos = self.ships[i].post;
+            // Groups start around the frigates, and around other places if
+            // there are few of those.
+            let mut posts: Vec<Vec3> = Vec::new();
+            for _ in 0..frigates.len().max(PLACES) {
+                posts.push(post(team, &posts, &mut self.rng));
+            }
+            for (&i, &pos) in frigates.iter().zip(&posts) {
                 self.ships[i].body = Body { pos, vel: rot.rotate(Vec3::FORWARD) * FRIGATE.speed, rot, ..Body::default() };
             }
-            let lanes = frigates.len().max(1);
+            let places = posts.len();
             for (m, &i) in ids(Class::Fighter, &self.ships).iter().enumerate() {
                 let (group, slot) = (m / (SQUAD + 1), m % (SQUAD + 1));
-                let row = group / lanes;
+                let row = group / places;
                 let aside = vec3([-420.0, 420.0, 0.0][row % 3], 180.0 + (row / 3) as f32 * 260.0, side * (300.0 + (row % 3) as f32 * 160.0));
-                let lead = Body { pos: post(team, group % lanes, lanes) + aside, vel: rot.rotate(Vec3::FORWARD) * FIGHTER.speed * 0.7, rot, ..Body::default() };
+                let lead = Body { pos: posts[group % places] + aside, vel: rot.rotate(Vec3::FORWARD) * FIGHTER.speed * 0.7, rot, ..Body::default() };
                 self.ships[i].body = in_formation(&lead, slot);
             }
         }
@@ -524,14 +530,19 @@ impl World {
     }
 
     fn arrival_near(&mut self, team: Team, was: Vec3) -> Body {
-        let (side, rot) = home(team);
+        let (side, _) = home(team);
         let base = self
             .ships
             .iter()
             .filter(|s| s.class == Class::Frigate && s.team == team && s.hull > 0.0)
             .map(|s| s.body.pos)
             .min_by(|a, b| (*a - was).length().total_cmp(&(*b - was).length()))
-            .unwrap_or(vec3(was.x.clamp(-LANE, LANE), 0.0, side * 1800.0));
+            .unwrap_or(vec3(was.x.clamp(-2500.0, 2500.0), was.y.clamp(-1500.0, 1500.0), side * 1800.0));
+        self.arrive_at(team, base)
+    }
+
+    fn arrive_at(&mut self, team: Team, base: Vec3) -> Body {
+        let (side, rot) = home(team);
         let mut pos = base + vec3(0.0, 260.0, side * 900.0) + self.rng.in_box(220.0);
         pos.z = side * (side * pos.z).max(1800.0);
         Body { pos, vel: rot.rotate(Vec3::FORWARD) * FIGHTER.speed, rot, ..Body::default() }
@@ -541,8 +552,10 @@ impl World {
     fn revive(&mut self, i: usize) {
         let ship = &self.ships[i];
         let body = if ship.class == Class::Frigate {
-            let (_, rot) = home(ship.team);
-            Body { pos: ship.post, vel: rot.rotate(Vec3::FORWARD) * FRIGATE.speed, rot, ..Body::default() }
+            let (team, rot) = (ship.team, home(ship.team).1);
+            let friends = self.ships.iter().filter(|s| s.class == Class::Frigate && s.team == team && s.hull > 0.0);
+            let taken: Vec<Vec3> = friends.map(|s| s.body.pos).collect();
+            Body { pos: post(team, &taken, &mut self.rng), vel: rot.rotate(Vec3::FORWARD) * FRIGATE.speed, rot, ..Body::default() }
         } else {
             self.arrival(i)
         };
@@ -597,18 +610,23 @@ impl World {
             let late = lost.first().is_some_and(|&i| self.tick > self.ships[i].respawn_at + PATIENCE);
             if lost.len() > SQUAD || late {
                 lost.truncate(SQUAD + 1);
-                let near = self.thinnest_lane(team);
-                let lead = self.arrival_near(team, near);
+                let near = self.quietest_place(team);
+                let lead = self.arrive_at(team, near);
                 self.bring(&lost, &lead);
             }
         }
     }
 
-    /// The place of this team's frigate with the fewest friends around.
-    fn thinnest_lane(&self, team: Team) -> Vec3 {
-        let mine = |class: Class| self.ships.iter().filter(move |s| s.team == team && s.class == class && s.hull > 0.0);
-        let friends = |at: Vec3| mine(Class::Fighter).filter(|s| (s.body.pos.x - at.x).abs() < LANE * 0.5).count();
-        mine(Class::Frigate).map(|s| s.body.pos).min_by_key(|&p| friends(p)).unwrap_or(Vec3::ZERO)
+    /// Where help is needed or there is room: the friendly frigate, or the
+    /// free place, with the fewest fighters around.
+    fn quietest_place(&mut self, team: Team) -> Vec3 {
+        let frigates = self.ships.iter().filter(|s| s.team == team && s.class == Class::Frigate && s.hull > 0.0);
+        let mut places: Vec<Vec3> = frigates.map(|s| s.body.pos).collect();
+        while places.len() < PLACES {
+            places.push(post(team, &places, &mut self.rng));
+        }
+        let crowd = |at: Vec3| self.ships.iter().filter(|s| s.class == Class::Fighter && s.hull > 0.0 && (s.body.pos - at).length() < 1500.0).count();
+        places.into_iter().min_by_key(|&p| crowd(p)).unwrap_or(Vec3::ZERO)
     }
 
     fn bring(&mut self, group: &[usize], lead: &Body) {
@@ -902,14 +920,24 @@ fn home(team: Team) -> (f32, Quat) {
     }
 }
 
-/// Distance between the frigates of a team, side by side.
-const LANE: f32 = 2400.0;
+/// The fighters of a team are spread over this many places at least.
+const PLACES: usize = 6;
 
-/// Where the frigate number `k` out of `n` of a team stands at first. Each
-/// faces an enemy one; no two are quite at the same height.
-fn post(team: Team, k: usize, n: usize) -> Vec3 {
-    let height = [0.0, 220.0, -160.0, 120.0, -260.0][(k * 2 + team as usize) % 5];
-    vec3((k as f32 - (n as f32 - 1.0) * 0.5) * LANE, height, home(team).0 * 2300.0)
+/// Friendly frigates start at least this far apart, if there is room.
+const ELBOW_ROOM: f32 = 1300.0;
+
+/// A place for a frigate to come in: anywhere on its team's side, at any
+/// height, but away from those already there.
+fn post(team: Team, taken: &[Vec3], rng: &mut Rng) -> Vec3 {
+    let mut best = (-1.0, Vec3::ZERO);
+    for _ in 0..12 {
+        let p = vec3(rng.range(-2600.0, 2600.0), rng.range(-1700.0, 1700.0), home(team).0 * 2500.0 + rng.range(-1000.0, 1000.0));
+        let room = taken.iter().map(|&t| (t - p).length()).fold(ELBOW_ROOM, f32::min);
+        if room > best.0 {
+            best = (room, p);
+        }
+    }
+    best.1
 }
 
 /// The place of a ship in a formation led from `lead`.
@@ -1147,6 +1175,13 @@ mod tests {
         }
         println!("frigates lean {worst:.1}° at most, badly shared during {shared} s");
         assert!(worst < 12.0 && shared < 5);
+        // At the start and later, they are at all heights.
+        for w in [&World::new(0, 8, 100, 4), &w] {
+            let heights = w.ships[..8].iter().filter(|s| s.hull > 0.0).map(|s| s.body.pos.y);
+            let (low, high) = heights.fold((f32::MAX, f32::MIN), |(l, h), y| (l.min(y), h.max(y)));
+            println!("frigates from {low:.0} to {high:.0} m high");
+            assert!(high - low > 1200.0);
+        }
     }
 
     #[test]

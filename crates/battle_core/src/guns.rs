@@ -76,7 +76,9 @@ impl Mount {
 struct Drive {
     turn: f32,
     raise: f32,
+    /// Straight ahead, and how much lower on the sides, where the deck ends.
     lowest: f32,
+    dip: f32,
     highest: f32,
     /// Where the barrels end, from the foot of the turret.
     height: f32,
@@ -85,12 +87,18 @@ struct Drive {
     slack: f32,
 }
 
+impl Drive {
+    fn lowest(&self, turn: f32) -> f32 {
+        self.lowest - self.dip * turn.sin().abs()
+    }
+}
+
 /// How high the barrels pivot above the foot of the turret.
 pub const HEAVY_PIVOT: f32 = 3.6;
 pub const FLAK_PIVOT: f32 = 1.6;
 
-const HEAVY_DRIVE: Drive = Drive { turn: 0.75, raise: 0.45, lowest: -0.10, highest: 1.35, height: HEAVY_PIVOT, barrel: 22.0, slack: 0.01 };
-const FLAK_DRIVE: Drive = Drive { turn: 2.2, raise: 1.6, lowest: -0.14, highest: 1.5, height: FLAK_PIVOT, barrel: 5.5, slack: 0.05 };
+const HEAVY_DRIVE: Drive = Drive { turn: 0.75, raise: 0.45, lowest: -0.10, dip: 0.45, highest: 1.35, height: HEAVY_PIVOT, barrel: 22.0, slack: 0.01 };
+const FLAK_DRIVE: Drive = Drive { turn: 2.2, raise: 1.6, lowest: -0.14, dip: 0.0, highest: 1.5, height: FLAK_PIVOT, barrel: 5.5, slack: 0.05 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Turret {
@@ -105,7 +113,7 @@ impl Turret {
     fn aim(&mut self, mount: &Mount, drive: &Drive, dir: Option<Vec3>) -> bool {
         let (turn, raise) = dir.map_or((0.0, 0.0), |d| angles(mount, d));
         let round = mount.arc == ROUND;
-        let (to, up) = (turn.clamp(mount.arc.0, mount.arc.1), raise.clamp(drive.lowest, drive.highest));
+        let (to, up) = (turn.clamp(mount.arc.0, mount.arc.1), raise.clamp(drive.lowest(self.turn), drive.highest));
         let mut gap = to - self.turn;
         if round {
             gap = wrap(gap);
@@ -147,7 +155,7 @@ fn wrap(a: f32) -> f32 {
 /// Can this mount point its barrels there?
 fn reaches(mount: &Mount, drive: &Drive, dir: Vec3) -> bool {
     let (turn, raise) = angles(mount, dir);
-    (mount.arc.0..=mount.arc.1).contains(&turn) && (drive.lowest..=drive.highest).contains(&raise)
+    (mount.arc.0..=mount.arc.1).contains(&turn) && (drive.lowest(turn)..=drive.highest).contains(&raise)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +349,9 @@ mod tests {
     fn heavy_turrets_do_not_shoot_through_their_ship() {
         assert_eq!(settle(vec3(0.0, 0.8, 0.6)).shoot(1), 0b1111);
         assert_eq!(settle(vec3(0.0, -0.8, 0.6)).shoot(1), 0);
+        // Over the side, they reach lower.
+        assert_eq!(settle(vec3(0.0, -0.3, 1.0).normalized_or(Vec3::FORWARD)).shoot(1), 0);
+        assert_eq!(settle(vec3(1.0, -0.4, 0.0).normalized_or(Vec3::FORWARD)).shoot(1), 0b1010);
         assert_eq!(settle(vec3(0.0, 0.0, -1.0)).shoot(1), 0);
         assert_eq!(settle(Vec3::FORWARD).shoot(1), 0b1111);
     }

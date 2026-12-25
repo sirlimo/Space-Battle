@@ -187,12 +187,20 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
             let to = t.pos - pos;
             let aside = vec3(to.z, 0.0, -to.x);
             let aside = if aside.dot(me.body.forward()) < 0.0 { -aside } else { aside };
-            (aside + vec3(0.0, to.y, 0.0) + to * 0.25, 130)
+            (aside + to * 0.25, 130)
         }
         None => (me.body.forward(), 60),
     };
     (me.input.pitch, me.input.yaw, me.input.roll) = helm(me.body.rot, dir);
     me.input.throttle = throttle;
+    // Rises or sinks only as far as the guns need: frigates fight at all
+    // heights, not on one plane.
+    let steep = rival.map_or(0.0, |t| {
+        let to = t.pos - pos;
+        let slope = to.y / to.x.hypot(to.z).max(1.0);
+        (slope.abs() - 0.32).max(0.0).copysign(slope) * 6.0
+    });
+    me.input.slide = [0, quantize(steep), 0];
     let gun = rival.filter(|t| (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, t.pos, t.vel, SHELL_SPEED));
     // Gunners are only human: each salvo goes a little aside, so that no two
     // duels are alike.

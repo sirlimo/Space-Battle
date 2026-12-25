@@ -64,9 +64,10 @@ Un bouclier de 4000 points (`SHIELD`) prend les dégâts avant la coque et se re
 6 s sans être touché. Il suit la forme du vaisseau (`mesh::Shield`) et ne se voit qu'aux
 endroits touchés.
 
-Sans commande, une frégate revient à l'horizontale : elles servent de repère au joueur.
-Celles d'une équipe partent côte à côte, à 2,4 km les unes des autres (`post`), et chacune
-prend si possible une adversaire différente (`ai::command`).
+Sans commande, une frégate revient à l'horizontale : elles servent de repère au joueur. Mais
+elles se battent partout : elles apparaissent au hasard du côté de leur équipe, à toutes les
+hauteurs (`post`), et celles de l'ordinateur ne montent ou descendent, à plat, que si leurs
+canons n'ont pas l'angle. Chacune prend si possible une adversaire différente (`ai::command`).
 
 Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et les joueurs
 font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
@@ -111,7 +112,7 @@ Chaque seconde, un groupe reprend son arbre de décision (`decide`), première r
    différent si possible (`Advance`).
 
 Les chasseurs arrivent toujours en formation. Ceux qui sont détruits reviennent par groupes
-entiers, près de la frégate la moins entourée (`World::reinforce`).
+entiers, là où il y a le moins de monde (`World::reinforce`).
 
 Un chasseur choisit d'abord un ennemi que personne ne poursuit. Au plus trois chasseurs de
 l'ordinateur poursuivent le même (`ai::seek`), sauf ordre direct d'un joueur à ses ailiers.
