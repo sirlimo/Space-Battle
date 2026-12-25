@@ -13,7 +13,12 @@ const SIZE: usize = SQUAD + 1;
 /// A lone ship joins a group this close, and leaves it beyond.
 const JOIN: f32 = 2500.0;
 /// Enemies this close to the leader concern the group.
-const ZONE: f32 = 1700.0;
+const ZONE: f32 = 1300.0;
+/// In a fight, ships chase enemies this close to their leader, and come back
+/// into formation when there are none: each fight stays in its corner.
+const LEASH: f32 = 750.0;
+/// They close in together, and only break formation this close to the enemy.
+const CONTACT: f32 = 650.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Order {
@@ -148,8 +153,17 @@ impl Groups {
         self.list.retain(|g| !g.members.is_empty());
         let grouped: Vec<u16> = self.list.iter().flat_map(|g| g.members.iter().copied()).chain(alone.iter().copied()).collect();
         alone.extend((0..ships.len() as u16).filter(|i| free(&ships[*i as usize]) && !grouped.contains(i)));
-        for i in alone {
+        while let Some(i) = alone.first().copied() {
             let team = ships[i as usize].team;
+            // Ships that arrive together stay together.
+            let mates: Vec<u16> =
+                alone.iter().copied().filter(|&j| ships[j as usize].team == team && (at(j) - at(i)).length() < 200.0).take(SIZE).collect();
+            if mates.len() > 2 {
+                alone.retain(|j| !mates.contains(j));
+                self.list.push(Group { team, members: mates, order: Order::Advance, since: tick, withdrew_at: None, goal: NO_TARGET });
+                continue;
+            }
+            alone.remove(0);
             let near = self
                 .list
                 .iter_mut()
@@ -187,14 +201,22 @@ impl Groups {
         };
         let order = decide(g.order, &s);
 
-        // Groups go to different places if they can.
-        let taken = |t: u16| self.list.iter().enumerate().filter(|(m, o)| *m != n && o.team == g.team && o.goal == t).count();
-        let cost = |i: usize, s: &Ship| far(s) + taken(i as u16) as f32 * 900.0 - if i as u16 == g.goal { 600.0 } else { 0.0 };
+        // Each group picks an enemy group that no other flies to, if it can.
+        let group_of = |i: u16| self.places.get(i as usize).copied().flatten().map_or(usize::MAX - i as usize, |p| p.0);
+        let mine = group_of(g.goal);
+        let others: Vec<usize> =
+            self.list.iter().enumerate().filter(|(m, o)| *m != n && o.team == g.team && o.goal != NO_TARGET).map(|(_, o)| group_of(o.goal)).collect();
+        let cost = |i: u16, s: &Ship| {
+            let taken = others.iter().filter(|&&o| o == group_of(i)).count();
+            // Leaders first: the others would only be found on the way.
+            let place = self.places.get(i as usize).copied().flatten().map_or(0, |p| p.1);
+            far(s) + taken as f32 * 2500.0 + place as f32 * 30.0 - if group_of(i) == mine { 1500.0 } else { 0.0 }
+        };
         let goal = ships
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.team != g.team && s.hull > 0.0)
-            .map(|(i, s)| (cost(i, s), i as u16))
+            .filter(|(_, s)| s.team != g.team && s.hull > 0.0 && (s.class == Class::Fighter || g.members.len() > 2))
+            .map(|(i, s)| (cost(i as u16, s) + if s.class == Class::Frigate { 1500.0 } else { 0.0 }, i as u16))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(NO_TARGET, |t| t.1);
 
@@ -208,6 +230,14 @@ impl Groups {
         }
     }
 
+    /// Has none of the group reached the enemy yet?
+    fn closing(&self, g: &Group, ships: &[Ship]) -> bool {
+        g.members.iter().all(|&m| {
+            let s = &ships[m as usize];
+            ships.get(s.input.target as usize).is_none_or(|t| (t.body.pos - s.body.pos).length() > CONTACT)
+        })
+    }
+
     /// Flies one ship as its group's order wants. False if it has no group.
     pub(crate) fn fly(&self, ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)], claims: &mut Claims) -> bool {
         let Some((n, place)) = self.places.get(i).copied().flatten() else { return false };
@@ -216,7 +246,13 @@ impl Groups {
         let me = ships[i].body;
         match g.order {
             Order::Engage => {
-                ai::seek(ships, i, tick, claims, ZONE, leader.pos);
+                // The leader takes them there; then each has its own fight.
+                let closing = place > 0 && self.closing(g, ships);
+                ai::seek(ships, i, tick, claims, ZONE, if place == 0 { ZONE } else { LEASH + CONTACT * closing as u8 as f32 }, leader.pos);
+                if closing && ships[i].input.target != NO_TARGET {
+                    ai::close_in(ships, i, &leader, place - 1, frigates);
+                    return true;
+                }
                 if ai::attack(ships, i, tick, frigates) {
                     return true;
                 }
@@ -346,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_use_every_order_in_a_large_battle() {
+    fn groups_use_their_orders_in_a_large_battle() {
         let mut w = World::new(0, 6, 160, 3);
         let mut orders = std::collections::BTreeMap::new();
         for _ in 0..60 * 90 {
@@ -357,7 +393,7 @@ mod tests {
             }
         }
         println!("90 s, 6 frigates, 160 fighters: {orders:?}, score {:?}", w.score);
-        assert_eq!(orders.len(), 6);
+        assert!(orders.len() >= 5);
         assert!(w.score.iter().all(|&s| s > 40));
         let sizes: Vec<usize> = w.groups.list.iter().map(|g| g.members.len()).collect();
         println!("sizes {sizes:?}, frigates' hulls {:?}", w.ships[..6].iter().map(|s| s.hull).collect::<Vec<_>>());

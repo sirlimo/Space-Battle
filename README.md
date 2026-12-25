@@ -55,10 +55,18 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
   elles sont toutes sur le dessus et ne voient pas sous la coque, celles d'un bord pas de l'autre
   côté, et aucune droit derrière. Autour du viseur, un arc par tourelle montre son état.
 - Douze canons antiaériens défendent la frégate seuls, par chargeurs entiers, jusqu'à
-  1,5 km. Ils visent mal au début, puis de mieux en mieux tant qu'un chasseur reste à
+  900 m. Ils visent mal au début, puis de mieux en mieux tant qu'un chasseur reste à
   portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant. Ils se partagent les chasseurs
   proches : trois canons au plus sur le même, six sur la cible du capitaine.
 - **V** passe de la vue extérieure à la passerelle.
+
+Un bouclier de 4000 points (`SHIELD`) prend les dégâts avant la coque et se recharge après
+6 s sans être touché. Il suit la forme du vaisseau (`mesh::Shield`) et ne se voit qu'aux
+endroits touchés.
+
+Sans commande, une frégate revient à l'horizontale : elles servent de repère au joueur.
+Celles d'une équipe partent côte à côte, à 2,4 km les unes des autres (`post`), et chacune
+prend si possible une adversaire différente (`ai::command`).
 
 Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et les joueurs
 font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
@@ -96,9 +104,14 @@ Chaque seconde, un groupe reprend son arbre de décision (`decide`), première r
 2. trop peu nombreux ou trop abîmés face aux ennemis : se replier vers une frégate alliée
    et attendre des renforts, 14 s au plus (`Withdraw`) ;
 3. une frégate ennemie peu défendue : l'attaquer, un groupe à la fois (`Strike`) ;
-4. des chasseurs ennemis à moins de 1,7 km : les engager (`Engage`) ;
+4. des chasseurs ennemis à moins de 1,3 km : les engager (`Engage`), en formation jusqu'au
+   contact, puis chacun le sien sans s'éloigner du chef de plus de 750 m environ ;
 5. le groupe est dispersé : se regrouper (`Regroup`) ;
-6. sinon, avancer en formation vers l'ennemi, chaque groupe de son côté (`Advance`).
+6. sinon, avancer en formation vers l'ennemi, chaque groupe vers un groupe adverse
+   différent si possible (`Advance`).
+
+Les chasseurs arrivent toujours en formation. Ceux qui sont détruits reviennent par groupes
+entiers, près de la frégate la moins entourée (`World::reinforce`).
 
 Un chasseur choisit d'abord un ennemi que personne ne poursuit. Au plus trois chasseurs de
 l'ordinateur poursuivent le même (`ai::seek`), sauf ordre direct d'un joueur à ses ailiers.

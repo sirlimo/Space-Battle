@@ -18,7 +18,8 @@ fn random_state(r: &mut Rng) -> NetState {
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
         class, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
     );
-    NetState { volleys, salvo, gun, ..state }
+    let shield = if class == Class::Frigate { r.next_u32() as u8 & 15 } else { 0 };
+    NetState { volleys, salvo, gun, shield, ..state }
 }
 
 #[test]
@@ -57,7 +58,7 @@ fn states_round_trip_against_any_base() {
     for i in 0..5000 {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
-        (s.class, s.volleys, s.salvo, s.gun) = (base.class, base.volleys, base.salvo, base.gun); // a ship never changes class
+        (s.class, s.volleys, s.salvo, s.gun, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.shield); // a ship never changes class
         if i % 2 == 0 {
             // A plausible small change.
             s = base;

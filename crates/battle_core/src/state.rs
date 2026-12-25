@@ -48,6 +48,8 @@ pub struct NetState {
     /// took part in the last, and where the captain aims, see `pack_dir`.
     pub volleys: u8,
     pub salvo: u8,
+    /// 0 (down) to 15 (full).
+    pub shield: u8,
     pub gun: [i16; 3],
 }
 
@@ -135,6 +137,7 @@ impl NetState {
             team,
             volleys: 0,
             salvo: 0,
+            shield: 0,
             gun: [0; 3],
         }
     }
@@ -180,6 +183,7 @@ impl NetState {
             if self.class == Class::Frigate {
                 self.write_salvo(w);
                 write_dir(w, self.gun);
+                w.write(self.shield as u32, 4);
             }
             return;
         };
@@ -215,6 +219,10 @@ impl NetState {
             if self.gun != b.gun {
                 write_dir(w, self.gun);
             }
+            w.flag(self.shield != b.shield);
+            if self.shield != b.shield {
+                w.write(self.shield as u32, 4);
+            }
         }
     }
 
@@ -233,8 +241,9 @@ impl NetState {
             let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
-            let ((volleys, salvo), gun) = if class == Class::Frigate { (read_salvo(r)?, read_dir(r)?) } else { ((0, 0), [0; 3]) };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun });
+            let ((volleys, salvo), gun, shield) =
+                if class == Class::Frigate { (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8) } else { ((0, 0), [0; 3], 0) };
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun, shield });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -261,6 +270,9 @@ impl NetState {
             }
             if r.flag()? {
                 s.gun = read_dir(r)?;
+            }
+            if r.flag()? {
+                s.shield = r.read(4)? as u8;
             }
         }
         Some(s)

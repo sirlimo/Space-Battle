@@ -61,6 +61,9 @@ pub struct Frame {
     pub cockpits: Vec<ShipInstance>,
     /// Parts of turrets, in the order of `mesh::turrets`.
     pub turrets: [Vec<ShipInstance>; 4],
+    /// The shield of a frigate where something hits it: `tint` is its colour
+    /// and how fresh the hit is, `state` where it is and how far it spreads.
+    pub shields: Vec<ShipInstance>,
     pub glows: Vec<Glow>,
     /// 0 to 1: how red the edges of the screen are.
     pub hurt: f32,
@@ -130,6 +133,7 @@ pub struct Renderer {
     sky: wgpu::RenderPipeline,
     ships: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
+    shield_glow: wgpu::RenderPipeline,
     first_down: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
@@ -142,6 +146,7 @@ pub struct Renderer {
     frigate_instances: Instances,
     cockpit_instances: Instances,
     turrets: [(Mesh, Instances); 4],
+    shield: (Mesh, Instances),
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
@@ -333,11 +338,20 @@ impl Renderer {
         let ships = pipeline(Look {
             vertex: "ship_vertex",
             fragment: "ship_fragment",
-            buffers: &[Some(mesh_vertex), Some(ship_instance)],
+            buffers: &[Some(mesh_vertex.clone()), Some(ship_instance.clone())],
             format: HDR,
             blend: None,
             strip: false,
             depth: Some(true),
+        });
+        let shield_glow = pipeline(Look {
+            vertex: "ship_vertex",
+            fragment: "shield_fragment",
+            buffers: &[Some(mesh_vertex), Some(ship_instance)],
+            format: HDR,
+            blend: Some(ADD),
+            strip: false,
+            depth: Some(false),
         });
         let glow = pipeline(Look {
             vertex: "glow_vertex",
@@ -373,10 +387,11 @@ impl Renderer {
             fighter_instances: Instances::new(&device),
             frigate_instances: Instances::new(&device),
             cockpit_instances: Instances::new(&device),
+            shield: (make_mesh(mesh::Shield::new().mesh()), Instances::new(&device)),
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scene_buffer, scene_group, effect_buffer, post_layout, sampler,
-            sky, ships, glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
+            sky, ships, glow, shield_glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
         })
     }
 
@@ -438,6 +453,7 @@ impl Renderer {
         for ((_, list), items) in self.turrets.iter_mut().zip(&frame.turrets) {
             list.fill(&self.device, &self.queue, items);
         }
+        self.shield.1.fill(&self.device, &self.queue, &frame.shields);
         self.glow_instances.fill(&self.device, &self.queue, &frame.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -470,6 +486,12 @@ impl Renderer {
             // After the ships, so that hidden sky costs nothing.
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
+            if self.shield.1.len > 0 {
+                pass.set_pipeline(&self.shield_glow);
+                pass.set_vertex_buffer(0, self.shield.0.vertices.slice(..));
+                pass.set_vertex_buffer(1, self.shield.1.buffer.slice(..));
+                pass.draw(0..self.shield.0.count, 0..self.shield.1.len);
+            }
             if self.glow_instances.len > 0 {
                 pass.set_pipeline(&self.glow);
                 pass.set_vertex_buffer(0, self.glow_instances.buffer.slice(..));

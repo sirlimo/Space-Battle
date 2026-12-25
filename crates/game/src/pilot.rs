@@ -115,7 +115,8 @@ impl Pilot {
         const STEEPEST: f32 = 0.6;
         let climb = ship.rotate(Vec3::FORWARD).y;
         let up = between(keys.nose_up, keys.nose_down);
-        let up = if climb * up > STEEPEST { 0.0 } else { up };
+        // Left alone, it comes back to the horizontal.
+        let up = if up == 0.0 { -climb * 2.5 } else if climb * up > STEEPEST { 0.0 } else { up };
         let level = -ship.rotate(vec3(1.0, 0.0, 0.0)).y;
         Input {
             pitch: whole(-up),

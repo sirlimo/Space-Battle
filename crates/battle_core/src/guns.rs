@@ -18,7 +18,7 @@ pub const RELOAD_TICKS: u32 = 4 * TICK_RATE;
 /// Turrets ready within this time of each other shoot together.
 const SALVO_TICKS: u32 = TICK_RATE / 4;
 
-pub const FLAK_RANGE: f32 = 1500.0;
+pub const FLAK_RANGE: f32 = 900.0;
 pub const FLAK_TICKS: u32 = 6;
 /// Guns on the same fighter, or on the one that the captain aims at.
 const GUNNERS: usize = 3;

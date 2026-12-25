@@ -285,9 +285,127 @@ pub fn frigate() -> Vec<Vertex> {
     b.out
 }
 
+const SLICES: usize = 56;
+const SIDES: usize = 40;
+const STERN: f32 = -156.0;
+const BOW: f32 = 170.0;
+
+/// A frigate's shield: a skin that follows its shape from close by.
+pub struct Shield {
+    /// Distance from the ship's axis, for each slice along it and each
+    /// direction around it.
+    reach: Vec<[f32; SIDES]>,
+}
+
+impl Shield {
+    pub fn new() -> Shield {
+        let mut reach = vec![[0.0f32; SIDES]; SLICES];
+        let mut cover = |p: Vec3| {
+            // The mast would only make a spike.
+            if p.y < 37.0 {
+                let (slice, side) = Self::cell(p);
+                let r = &mut reach[slice.round() as usize][side.round() as usize % SIDES];
+                *r = r.max(p.x.hypot(p.y));
+            }
+        };
+        for t in frigate().chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| vec3(t[i].pos[0], t[i].pos[1], t[i].pos[2]));
+            let steps = ((b - a).length().max((c - a).length()).max((c - b).length()) / 2.0).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                for j in 0..=steps - i {
+                    cover(a + (b - a) * (i as f32 / steps as f32) + (c - a) * (j as f32 / steps as f32));
+                }
+            }
+        }
+        // Room for the turrets, wherever they turn.
+        for (mounts, wide, high) in [(&HEAVY_MOUNTS[..], 9.0, 7.0), (&FLAK_MOUNTS[..], 3.0, 3.5)] {
+            for m in mounts {
+                let up = if m.below { -high } else { high };
+                for k in 0..24 {
+                    let a = k as f32 / 24.0 * std::f32::consts::TAU;
+                    cover(m.pos + vec3(a.cos() * wide, up, a.sin() * wide));
+                }
+            }
+        }
+        // Spread the bumps to their neighbours, then smooth them.
+        let near = |r: &Vec<[f32; SIDES]>, i: usize, j: usize| -> [f32; 9] {
+            std::array::from_fn(|k| {
+                let slice = (i + k / 3).saturating_sub(1).min(SLICES - 1);
+                r[slice][(j + SIDES + k % 3 - 1) % SIDES]
+            })
+        };
+        for pass in 0..4 {
+            let old = reach.clone();
+            for (i, slice) in reach.iter_mut().enumerate() {
+                for (j, r) in slice.iter_mut().enumerate() {
+                    let n = near(&old, i, j);
+                    *r = if pass == 0 { n.into_iter().fold(0.0, f32::max) } else { n.iter().sum::<f32>() / 9.0 };
+                }
+            }
+        }
+        reach.iter_mut().flatten().for_each(|r| *r += 2.5);
+        Shield { reach }
+    }
+
+    /// Slice and side of a point, not rounded.
+    fn cell(p: Vec3) -> (f32, f32) {
+        let slice = ((p.z - STERN) / (BOW - STERN)).clamp(0.0, 1.0) * (SLICES - 1) as f32;
+        (slice, (p.y.atan2(p.x) / std::f32::consts::TAU).rem_euclid(1.0) * SIDES as f32)
+    }
+
+    fn point(&self, slice: usize, side: usize) -> Vec3 {
+        let a = (side % SIDES) as f32 / SIDES as f32 * std::f32::consts::TAU;
+        let r = self.reach[slice][side % SIDES];
+        vec3(a.cos() * r, a.sin() * r, STERN + (BOW - STERN) * slice as f32 / (SLICES - 1) as f32)
+    }
+
+    /// The point of the shield nearest to an impact, both in the ship's axes.
+    pub fn touch(&self, p: Vec3) -> Vec3 {
+        let (slice, side) = Self::cell(p);
+        self.point(slice.round() as usize, side.round() as usize)
+    }
+
+    pub fn mesh(&self) -> Vec<Vertex> {
+        let vertex = |i: usize, j: usize| {
+            let along = self.point((i + 1).min(SLICES - 1), j) - self.point(i.saturating_sub(1), j);
+            let around = self.point(i, j + 1) - self.point(i, j + SIDES - 1);
+            let n = around.cross(along).normalized_or(Vec3::FORWARD);
+            let p = self.point(i, j);
+            Vertex { pos: [p.x, p.y, p.z], normal: [n.x, n.y, n.z], color: [1.0; 3], kind: Paint::Team as i32 as f32 }
+        };
+        let mut out = Vec::new();
+        for i in 0..SLICES - 1 {
+            for j in 0..SIDES {
+                let [a, b, c, d] = [vertex(i, j), vertex(i, j + 1), vertex(i + 1, j + 1), vertex(i + 1, j)];
+                out.extend([a, b, c, a, c, d]);
+            }
+        }
+        for (i, z) in [(0, STERN - 3.0), (SLICES - 1, BOW + 6.0)] {
+            let tip = Vertex { pos: [0.0, 0.0, z], normal: [0.0, 0.0, z.signum()], color: [1.0; 3], kind: Paint::Team as i32 as f32 };
+            for j in 0..SIDES {
+                out.extend([vertex(i, j), vertex(i, j + 1), tip]);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shield_follows_the_ship() {
+        let s = Shield::new();
+        let r = |x: f32, y: f32, z: f32| { let p = s.touch(vec3(x, y, z)); p.x.hypot(p.y) };
+        // Thin at the bow, wide over the pods, high over the tower.
+        println!("bow {:.0}, side {:.0}, tower {:.0}, belly {:.0}", r(1.0, 0.0, 160.0), r(1.0, 0.0, -90.0), r(0.0, 1.0, -85.0), r(0.0, -1.0, -20.0));
+        assert!(r(1.0, 0.0, 160.0) < 20.0 && r(1.0, 0.0, -90.0) > 44.0 && r(0.0, 1.0, -85.0) > 36.0 && r(0.0, -1.0, -20.0) < 32.0);
+        // Hardly any of the hull sticks out.
+        let hull = frigate();
+        let out = hull.iter().filter(|v| v.pos[1] < 37.0 && v.pos[0].hypot(v.pos[1]) > r(v.pos[0], v.pos[1], v.pos[2]) + 1.0).count();
+        assert!(out * 100 < hull.len(), "{out} of {}", hull.len());
+    }
 
     #[test]
     fn shapes_fit_the_sizes_used_for_hits() {

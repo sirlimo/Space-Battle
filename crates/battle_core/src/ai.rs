@@ -1,8 +1,8 @@
 //! Pilots for the ships without a human.
 
-use crate::math::{Quat, Vec3, vec3};
+use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::groups::{self, Groups};
-use crate::guns::{SHELL_RANGE, SHELL_SPEED};
+use crate::guns::{RELOAD_TICKS, SHELL_RANGE, SHELL_SPEED};
 use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
 use crate::state::pack_dir;
 
@@ -36,11 +36,11 @@ impl Brain {
         let facing = me.forward().dot(to) / dist;
         // Too close to turn onto the target: draw away, then come back.
         if tick >= self.evade_until && dist < if facing > 0.9 { 90.0 } else { 220.0 } {
-            self.evade_until = tick + TICK_RATE * 5 / 2 + tick * 7 % TICK_RATE;
+            self.evade_until = tick + TICK_RATE * 3 / 2 + tick * 7 % (TICK_RATE / 2);
         }
         if tick < self.evade_until {
             let away = me.rot.rotate(Vec3 { x: 0.25, y: 0.2, z: 1.0 }) - to * (0.5 / dist);
-            return Plan { dir: away.normalized_or(Vec3::FORWARD), throttle: 255, attack: false, boost: true };
+            return Plan { dir: away.normalized_or(Vec3::FORWARD), throttle: 255, attack: false, boost: false };
         }
         Plan {
             dir: lead(me.pos, target, target_vel, SHOT_SPEED),
@@ -75,18 +75,6 @@ fn bank(rot: Quat, dir: Vec3) -> (i8, i8, i8, f32) {
     (quantize(-pull * 0.7), quantize(l.x), quantize(-aside * 1.2), l.z)
 }
 
-/// Stick position that turns a ship towards a direction, and how well it is
-/// aligned already (1 = dead ahead).
-pub fn steer(rot: Quat, dir: Vec3) -> (i8, i8, f32) {
-    let l = rot.conjugate().rotate(dir);
-    let (mut pitch, mut yaw) = (-l.y * 4.0, l.x * 4.0);
-    if l.z < 0.0 {
-        yaw = if l.x < 0.0 { -1.0 } else { 1.0 };
-        pitch = pitch.clamp(-0.5, 0.5);
-    }
-    (quantize(pitch), quantize(yaw), l.z)
-}
-
 /// How many fighters of the computer already hunt each ship.
 pub(crate) struct Claims(Vec<u8>);
 
@@ -114,10 +102,10 @@ impl Claims {
     }
 }
 
-/// Looks for an enemy fighter within `zone` of this ship and not far from
+/// Looks for an enemy fighter within `zone` of this ship and `leash` of
 /// `centre`: one that nobody hunts if possible, and never one that enough
 /// others do.
-pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims, zone: f32, centre: Vec3) {
+pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims, zone: f32, leash: f32, centre: Vec3) {
     let me = &ships[i];
     let (pos, forward, current, team) = (me.body.pos, me.body.forward(), me.input.target, me.team);
     let lost = ships.get(current as usize).is_none_or(|t| t.hull <= 0.0 || t.team == team);
@@ -128,7 +116,7 @@ pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims,
     let best = ships
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.team != team && s.hull > 0.0 && s.class == Class::Fighter && (s.body.pos - centre).length() < zone * 1.5)
+        .filter(|(_, s)| s.team != team && s.hull > 0.0 && s.class == Class::Fighter && (s.body.pos - centre).length() < leash)
         .filter_map(|(j, s)| {
             let to = s.body.pos - pos;
             let dist = to.length();
@@ -160,44 +148,69 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], groups: &mut Groups, tic
                 claims.add(ships[i].input.target, 1);
             } else if !groups.fly(ships, i, tick, &frigates, &mut claims) {
                 // On its own, such as a wingman whose leader is destroyed.
-                seek(ships, i, tick, &mut claims, f32::MAX, Vec3::ZERO);
+                seek(ships, i, tick, &mut claims, f32::MAX, f32::MAX, Vec3::ZERO);
                 if !attack(ships, i, tick, &frigates) {
                     ships[i].input = groups::wander();
                 }
             }
             continue;
         }
-        let current = ships[i].input.target;
-        let lost = ships.get(current as usize).is_none_or(|t| t.hull <= 0.0);
-        // Each ship looks around once a second, in turn.
-        if (tick + i as u32).is_multiple_of(TICK_RATE) || lost && (tick + i as u32).is_multiple_of(10) {
-            ships[i].input.target = nearest_enemy(ships, i);
-        }
-        let Some(pos) = ships.get(ships[i].input.target as usize).map(|t| t.body.pos) else {
-            ships[i].input = groups::wander();
-            continue;
-        };
-        let gun = heavy_target(ships, i);
-        let ship = &mut ships[i];
-        let to = pos - ship.body.pos;
-        let (pitch, yaw, _) = steer(ship.body.rot, to.normalized_or(Vec3::FORWARD));
-        ship.input.pitch = pitch;
-        ship.input.yaw = yaw;
-        ship.input.throttle = if to.length() > 1500.0 { 255 } else { 60 };
-        ship.input.fire = gun.is_some();
-        ship.input.gun = gun.map_or([0; 3], pack_dir);
+        command(ships, i, tick);
     }
 }
 
-/// Where a frigate's heavy guns should shoot: at the nearest enemy frigate.
-fn heavy_target(ships: &[Ship], i: usize) -> Option<Vec3> {
+/// Flies a frigate and aims its artillery. The computer's frigates share out
+/// the enemy ones, and stay level: they are what tells up from down.
+fn command(ships: &mut [Ship], i: usize, tick: u32) {
+    /// They come this close to their opponent, then show their side.
+    const STAND_OFF: f32 = 2200.0;
     let me = &ships[i];
-    let distance = |s: &Ship| (s.body.pos - me.body.pos).length();
-    ships
-        .iter()
-        .filter(|s| s.class == Class::Frigate && s.team != me.team && s.hull > 0.0 && distance(s) < SHELL_RANGE * 0.85)
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-        .map(|t| lead(me.body.pos, t.body.pos, t.body.vel, SHELL_SPEED))
+    let (pos, team) = (me.body.pos, me.team);
+    let far = |s: &Ship| (s.body.pos - pos).length();
+    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0;
+    let lost = !ships.get(me.input.target as usize).is_some_and(rival);
+    if (tick + i as u32 * 7).is_multiple_of(if lost { 10 } else { 2 * TICK_RATE }) {
+        let others = |j: usize| {
+            let aims = |(k, s): (usize, &Ship)| k != i && s.team == team && s.class == Class::Frigate && s.hull > 0.0 && s.input.target == j as u16;
+            ships.iter().enumerate().filter(|s| aims(*s)).count() as f32
+        };
+        let cost = |j: usize, s: &Ship| far(s) + others(j) * 5000.0 - if j == me.input.target as usize { 1200.0 } else { 0.0 };
+        let rivals = ships.iter().enumerate().filter(|(_, s)| rival(s)).map(|(j, s)| (cost(j, s), j as u16));
+        ships[i].input.target = rivals.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(NO_TARGET, |t| t.1);
+    }
+    let rival = ships.get(ships[i].input.target as usize).map(|t| t.body);
+    let me = &mut ships[i];
+    let (dir, throttle) = match rival {
+        Some(t) if (t.pos - pos).length() > STAND_OFF => (t.pos - pos, 220),
+        Some(t) => {
+            // Whichever way needs the smaller turn.
+            let to = t.pos - pos;
+            let aside = vec3(to.z, 0.0, -to.x);
+            let aside = if aside.dot(me.body.forward()) < 0.0 { -aside } else { aside };
+            (aside + vec3(0.0, to.y, 0.0) + to * 0.25, 130)
+        }
+        None => (me.body.forward(), 60),
+    };
+    (me.input.pitch, me.input.yaw, me.input.roll) = helm(me.body.rot, dir);
+    me.input.throttle = throttle;
+    let gun = rival.filter(|t| (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, t.pos, t.vel, SHELL_SPEED));
+    // Gunners are only human: each salvo goes a little aside, so that no two
+    // duels are alike.
+    let error = Rng::new((tick / RELOAD_TICKS) as u64 * 1009 + i as u64 * 31).in_box(0.014);
+    me.input.fire = gun.is_some();
+    me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));
+}
+
+/// Stick position (pitch, yaw, roll) that turns a frigate towards a
+/// direction while it stays level, or nearly so to climb.
+fn helm(rot: Quat, dir: Vec3) -> (i8, i8, i8) {
+    const CLIMB: f32 = 0.10;
+    let (nose, dir) = (rot.rotate(Vec3::FORWARD), dir.normalized_or(Vec3::FORWARD));
+    // The turn around the vertical, positive to the right.
+    let turn = (nose.z * dir.x - nose.x * dir.z).atan2(nose.x * dir.x + nose.z * dir.z);
+    let climb = (dir.y * 0.6).clamp(-CLIMB, CLIMB);
+    let level = -rot.rotate(vec3(1.0, 0.0, 0.0)).y;
+    (quantize((nose.y - climb) * 4.0), quantize(turn * 3.0), quantize(level * 4.0))
 }
 
 /// Fights the ship's current target. False if it has none.
@@ -213,7 +226,7 @@ pub(crate) fn attack(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3,
 
 /// Where each wingman flies, seen from the leader: on both sides and a little
 /// ahead, so that the player sees them without having them in their sights.
-const PLACES: [Vec3; SQUAD] = [vec3(-24.0, 0.0, 20.0), vec3(24.0, 0.0, 20.0), vec3(-42.0, 3.0, 38.0), vec3(42.0, 3.0, 38.0)];
+pub(crate) const PLACES: [Vec3; SQUAD] = [vec3(-24.0, 0.0, 20.0), vec3(24.0, 0.0, 20.0), vec3(-42.0, 3.0, 38.0), vec3(42.0, 3.0, 38.0)];
 /// The same around a frigate, out of the way of its guns.
 const ESCORT: [Vec3; SQUAD] = [vec3(-110.0, 10.0, 90.0), vec3(110.0, 10.0, 90.0), vec3(-130.0, 0.0, -40.0), vec3(130.0, 0.0, -40.0)];
 /// `Task::Cover` is about enemies this close to the leader.
@@ -403,6 +416,19 @@ pub(crate) fn keep_place(me: &Body, leader: &Body, slot: usize, frigates: &[(Vec
     hold_place(me, leader, PLACES[slot % SQUAD], leader.forward(), Vec3::ZERO, frigates)
 }
 
+/// In formation too, but shoots at its target when the guns bear on it.
+pub(crate) fn close_in(ships: &mut [Ship], i: usize, leader: &Body, slot: usize, frigates: &[(Vec3, Vec3)]) {
+    let target = ships[i].input.target;
+    let Some((pos, vel)) = ships.get(target as usize).map(|t| (t.body.pos, t.body.vel)) else { return };
+    let ship = &mut ships[i];
+    let dir = lead(ship.body.pos, pos, vel, SHOT_SPEED);
+    let nose = towards(leader.forward(), dir, LEAN);
+    ship.input = Input { target, ..hold_place(&ship.body, leader, PLACES[slot % SQUAD], nose, Vec3::ZERO, frigates) };
+    if let Some(aim) = aim(ship.body.rot, dir) {
+        (ship.input.aim, ship.input.fire) = (aim, (pos - ship.body.pos).length() < REACH);
+    }
+}
+
 /// Leads a group: turns gently and stays level, so that the others can follow.
 pub(crate) fn cruise(me: &Body, dir: Vec3, throttle: u8, frigates: &[(Vec3, Vec3)]) -> Input {
     let l = me.rot.conjugate().rotate(around(me.pos, dir, frigates));
@@ -436,22 +462,4 @@ fn around(from: Vec3, dir: Vec3, frigates: &[(Vec3, Vec3)]) -> Vec3 {
         }
     }
     out.normalized_or(dir)
-}
-
-/// The nearest enemy, with a preference for those already ahead.
-fn nearest_enemy(ships: &[Ship], i: usize) -> u16 {
-    let me = &ships[i];
-    let forward = me.body.forward();
-    let mut best = (f32::MAX, NO_TARGET);
-    for (j, s) in ships.iter().enumerate() {
-        if s.team != me.team && s.hull > 0.0 {
-            let d = s.body.pos - me.body.pos;
-            let dist = d.length();
-            let cost = dist * 1.6 - d.dot(forward) * 0.6;
-            if cost < best.0 {
-                best = (cost, j as u16);
-            }
-        }
-    }
-    best.1
 }

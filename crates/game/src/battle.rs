@@ -14,6 +14,7 @@ use battle_core::sim::{
 use battle_core::state::{NetState, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
 
+use crate::mesh::Shield;
 use crate::squad::{Enemy, Field, Leader};
 
 pub struct Shown {
@@ -32,7 +33,20 @@ pub struct Shown {
     pub guns: Option<Box<Guns>>,
     /// How well anti-aircraft gunners know its moves, see `guns::exposure`.
     pub exposure: f32,
+    /// Where its shield was hit lately, oldest first.
+    pub impacts: VecDeque<Impact>,
 }
+
+/// Something that a shield has just stopped.
+pub struct Impact {
+    /// In the ship's own axes, on the shield.
+    pub at: Vec3,
+    pub age: f32,
+    pub life: f32,
+    pub size: f32,
+}
+
+const IMPACTS: usize = 10;
 
 const TRAIL_POINTS: usize = 16;
 const TRAIL_STEP: f32 = 0.05;
@@ -129,6 +143,7 @@ pub struct Battle {
     /// Anti-aircraft guns shoot too fast to hear every round.
     next_flak_noise: u32,
     prey: Vec<Prey>,
+    shield: Shield,
     /// The ship flown at the last update.
     ship: Option<usize>,
     pub died_at: Option<u32>,
@@ -161,6 +176,7 @@ impl Battle {
             next_shot: 0,
             next_flak_noise: 0,
             prey: Vec::new(),
+            shield: Shield::new(),
             ship: None,
             died_at: None,
             charge: 0.0,
@@ -440,7 +456,19 @@ impl Battle {
             };
             let known = old.as_ref().filter(|_| same_life);
             let (seen, exposure) = known.map_or((None, 0.0), |o| (Some(o.state.volleys), o.exposure));
-            let mut guns = old.and_then(|o| o.guns);
+            let shield = known.map(|o| o.state.shield);
+            let (mut guns, mut impacts) = old.map_or((None, VecDeque::new()), |o| (o.guns, o.impacts));
+            if !same_life {
+                impacts.clear();
+            }
+            impacts.retain_mut(|i: &mut Impact| {
+                i.age += dt;
+                i.age < i.life
+            });
+            // All of it flickers when it fails and when it comes back.
+            if shield.is_some_and(|s| (s == 0) != (state.shield == 0)) {
+                impacts.push_back(Impact { at: Vec3::ZERO, age: 0.0, life: 1.4, size: 330.0 });
+            }
             if state.class == Class::Frigate {
                 let guns = guns.get_or_insert_default();
                 if state.alive() && id != mine && seen.is_some_and(|v| v != state.volleys) {
@@ -448,7 +476,7 @@ impl Battle {
                     self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
                 }
             }
-            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure };
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
@@ -479,20 +507,21 @@ impl Battle {
     }
 
     fn move_tracers(&mut self, dt: f32) {
-        let targets: Vec<(Vec3, Vec3, f32, Team)> = self
+        let targets: Vec<(Vec3, Vec3, f32, Team, Option<usize>)> = self
             .living()
-            .map(|(_, s)| {
+            .map(|(i, s)| {
                 let sp = s.state.class.specs();
-                (s.pos, s.rot.rotate(Vec3::FORWARD) * sp.half_length, sp.radius, s.state.team)
+                (s.pos, s.rot.rotate(Vec3::FORWARD) * sp.half_length, sp.radius, s.state.team, (s.state.shield > 0).then_some(i))
             })
             .collect();
         let mut i_hit = false;
+        let mut stopped = Vec::new();
         let blasts = &mut self.blasts;
         self.tracers.retain_mut(|t| {
             let from = t.pos;
             t.pos += t.vel * dt;
             t.left -= dt;
-            for &(pos, axis, radius, team) in &targets {
+            for &(pos, axis, radius, team, shielded) in &targets {
                 let near = radius + axis.length() + t.vel.length() * dt;
                 let to = pos - t.pos;
                 if team == t.team || to.dot(to) > near * near {
@@ -500,12 +529,18 @@ impl Battle {
                 }
                 let (gap, along) = segment_gap(from, t.pos, pos - axis, pos + axis);
                 if gap < radius {
+                    let at = from + (t.pos - from) * along;
+                    if let Some(id) = shielded {
+                        stopped.push((id, at, t.kind));
+                        i_hit |= t.mine;
+                        return false;
+                    }
                     let (size, life) = match t.kind {
                         Gun::Fighter => (4.0, 0.22),
                         Gun::Flak => (6.0, 0.22),
                         Gun::Heavy => (42.0, 0.7),
                     };
-                    blasts.push(Blast { pos: from + (t.pos - from) * along, age: 0.0, life, size });
+                    blasts.push(Blast { pos: at, age: 0.0, life, size });
                     i_hit |= t.mine;
                     return false;
                 }
@@ -515,6 +550,19 @@ impl Battle {
             }
             t.left > 0.0
         });
+        for (id, at, kind) in stopped {
+            let Some(s) = self.ships[id].as_mut() else { continue };
+            let at = self.shield.touch(s.rot.conjugate().rotate(at - s.pos));
+            let (size, life) = if kind == Gun::Heavy { (70.0, 1.3) } else { (24.0, 0.7) };
+            // Two barrels, one mark.
+            if s.impacts.iter().any(|i| i.age < 0.05 && i.size == size && (i.at - at).length() < size * 0.3) {
+                continue;
+            }
+            if s.impacts.len() >= IMPACTS {
+                s.impacts.pop_front();
+            }
+            s.impacts.push_back(Impact { at, age: 0.0, life, size });
+        }
         if i_hit {
             self.since_i_hit = 0.0;
             self.noises.push(Noise::IHit);

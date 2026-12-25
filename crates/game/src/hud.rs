@@ -298,6 +298,9 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         let y = area.bottom() - 92.0 + i as f32 * 26.0;
         bar(&paint, pos2(24.0, y), name, hp as f32 / 15.0);
     }
+    if me.state.class == Class::Frigate {
+        bar(&paint, pos2(24.0, area.bottom() - 118.0), "Bouclier", me.state.shield as f32 / 15.0);
+    }
     let x = area.right() - 24.0;
     text(&paint, pos2(x, area.bottom() - 92.0), Align2::RIGHT_CENTER, 24.0, Color32::WHITE, &format!("{:.0} m/s", me.vel.length()));
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
@@ -425,6 +428,10 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
         let left = p + vec2(-24.0, half + 24.0);
         paint.line_segment([left, left + vec2(48.0, 0.0)], Stroke::new(3.0, Color32::from_black_alpha(140)));
         paint.line_segment([left, left + vec2(48.0 * hull, 0.0)], Stroke::new(3.0, c));
+        if t.state.shield > 0 {
+            let above = left - vec2(0.0, 5.0);
+            paint.line_segment([above, above + vec2(48.0 * t.state.shield as f32 / 15.0, 0.0)], Stroke::new(3.0, BLUE));
+        }
         // Aim here to hit a moving target.
         let (range, speed) = if f.pilot.helm { (SHELL_RANGE, SHELL_SPEED) } else { (Class::Fighter.specs().range, SHOT_SPEED) };
         if dist < range {

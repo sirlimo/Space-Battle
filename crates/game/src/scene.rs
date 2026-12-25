@@ -105,6 +105,17 @@ impl Scene {
             let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST) * (0.25 + 0.75 * engines);
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
             add_ship(&mut frame, s.pos - eye, s.rot, s.state.class, s.state.team, power, damage, hit);
+            if (s.pos - eye).length() < 6000.0 {
+                frame.shields.extend(s.impacts.iter().map(|i| {
+                    let light = team_light(s.state.team);
+                    ShipInstance {
+                        place: arr(s.pos - eye, 1.0),
+                        rot: [s.rot.x, s.rot.y, s.rot.z, s.rot.w],
+                        tint: [light[0], light[1], light[2], 1.0 - i.age / i.life],
+                        state: arr(i.at, i.size),
+                    }
+                }));
+            }
             if let Some(guns) = &s.guns {
                 add_guns(&mut frame, guns, s.pos - eye, s.rot, s.state.team, battle.ticks(), [damage, hit]);
             }

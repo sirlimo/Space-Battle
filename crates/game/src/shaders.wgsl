@@ -104,6 +104,30 @@ fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     return vec4f(c, 1.0);
 }
 
+// How near a point is to the edge of a honeycomb cell, 0 to 1.
+fn honeycomb(p: vec2f) -> f32 {
+    let s = vec2f(1.0, 1.7320508);
+    let a = (fract(p / s) - 0.5) * s;
+    let b = (fract(p / s + 0.5) - 0.5) * s;
+    let q = abs(select(b, a, dot(a, a) < dot(b, b)));
+    return smoothstep(0.36, 0.5, max(q.x, dot(q, s * 0.5)));
+}
+
+// A shield is only seen where something has just hit it.
+@fragment
+fn shield_fragment(i: ShipOut) -> @location(0) vec4f {
+    let fresh = i.power;
+    let d = distance(i.local, i.state.xyz) / i.state.w;
+    if d > 1.0 { discard; }
+    let age = 1.0 - fresh;
+    let fade = (1.0 - d) * (1.0 - d);
+    let wave = exp(-pow((d - age * 0.95) * 7.0, 2.0)) * (1.0 - d);
+    let rim = 1.0 - abs(dot(normalize(i.normal), normalize(i.at)));
+    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0) / 5.5);
+    let light = fresh * fresh * (fade * (0.28 + 1.1 * cells) + wave * (0.35 + 0.9 * cells)) * (0.55 + 0.9 * rim);
+    return vec4f(mix(i.color, vec3f(0.75, 0.9, 1.0), 0.3 + 0.4 * fade) * light * 1.5, 0.0);
+}
+
 // ---- Sky
 
 struct SkyOut {
