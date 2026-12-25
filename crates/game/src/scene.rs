@@ -5,6 +5,7 @@ use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Gun, Shown};
+use crate::mesh::concepts::{Concept, facing};
 use crate::mesh::{Core, FIGHTER_CORE, FRIGATE_CORE, FRIGATE_RINGS};
 use crate::render::{Camera, Frame, Glow, Hole, ShipInstance};
 
@@ -26,6 +27,8 @@ pub struct Scene {
     seconds: f32,
     /// The view before it trembles.
     steady: Quat,
+    /// Shown by `show_frigate` in place of the real frigate.
+    pub sketch: Option<Concept>,
 }
 
 pub fn team_light(team: Team) -> [f32; 3] {
@@ -53,20 +56,25 @@ impl Scene {
             dust: (0..DUST).map(|_| rng.in_box(DUST_BOX)).collect(),
             seconds: 0.0,
             steady: Quat::IDENTITY,
+            sketch: None,
         }
     }
 
     /// Looks at a frigate alone, to judge its shape: how far around it and above
     /// it the camera is, in degrees, how far away, and how hard the black hole
     /// works.
-    pub fn show_frigate(&mut self, view: [f32; 4], dt: f32) -> Frame {
+    pub fn show_frigate(&mut self, view: [f32; 5], dt: f32) -> Frame {
         self.seconds += dt;
-        let [around, above, far, work] = view;
+        let [around, above, far, work, _] = view;
         let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), around.to_radians()) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), above.to_radians());
         self.camera = Camera { pos: Vec3::ZERO, rot: from, fov: 0.7 };
         let at = from.rotate(Vec3::FORWARD) * far;
         let mut frame = Frame { seconds: self.seconds, ..Frame::default() };
         let rot = Quat::IDENTITY;
+        if let Some(sketch) = &self.sketch {
+            add_sketch(&mut frame, sketch, at, self.seconds * 0.3);
+            return frame;
+        }
         add_ship(&mut frame, at, rot, Class::Frigate, Team::Blue, 0.8, [0.0; 2], WHOLE);
         add_core(&mut frame, at, rot, Class::Frigate, Team::Blue, 0.8, work);
         add_rings(&mut frame, at, rot, Team::Blue, self.seconds * (0.3 + 2.0 * work), work, [0.0; 2], WHOLE);
@@ -369,6 +377,47 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
 /// The turrets of a frigate at `at`, seen from the camera, with their recoil
 /// and the flames of the small ones.
 #[allow(clippy::too_many_arguments)]
+/// A frigate that is only a sketch, see `mesh::concepts`.
+fn add_sketch(frame: &mut Frame, sketch: &Concept, at: Vec3, turn: f32) {
+    let light = team_light(Team::Blue);
+    let part = |pos: Vec3, r: Quat, size: f32| ShipInstance {
+        place: arr(at + pos, size),
+        rot: [r.x, r.y, r.z, r.w],
+        tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.12],
+        state: [0.0; 4],
+    };
+    let mut hull = part(Vec3::ZERO, Quat::IDENTITY, 1.0);
+    hull.tint[3] = 0.8;
+    hull.state[2] = 0.12;
+    frame.frigates.push(hull);
+    let Core { at: place, radius } = sketch.core;
+    let tilt = Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), -0.12);
+    frame.holes.push(Hole {
+        at: at + place,
+        radius,
+        axis: tilt.rotate(vec3(0.0, 1.0, 0.0)),
+        side: tilt.rotate(vec3(1.0, 0.0, 0.0)),
+        disc: 0.45,
+        ring: 1.5,
+        reach: radius * 8.0,
+        color: light.map(|c| c * 0.9 + 0.1),
+    });
+    for (i, &(size, faces, around)) in sketch.rings.iter().enumerate() {
+        let spin = Quat::from_axis_angle(around, turn * (0.7 + 0.5 * i as f32) + 0.9 * i as f32);
+        frame.rings.push(part(place, spin * facing(faces), size));
+    }
+    for &(from, size) in &sketch.engines {
+        let c = light.map(|c| (c + 0.1) * 1.8);
+        frame.glows.push(Glow { from: arr(at + from, size * 0.9), to: arr(at + from - Vec3::FORWARD * (size * 4.0), 0.0), color: [c[0], c[1], c[2], 0.0] });
+    }
+    for (list, first, pivot) in [(&sketch.heavy, 0, HEAVY_PIVOT), (&sketch.flak, 2, FLAK_PIVOT)] {
+        for &p in list {
+            frame.turrets[first].push(part(p, Quat::IDENTITY, 1.0));
+            frame.turrets[first + 1].push(part(p + vec3(0.0, pivot, 0.0), Quat::IDENTITY, 1.0));
+        }
+    }
+}
+
 fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2], pull: Pull) {
     let light = team_light(team);
     let part = |pos: Vec3, turn: Quat| {

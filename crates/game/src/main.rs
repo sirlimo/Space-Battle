@@ -40,13 +40,13 @@ const FRIGATE_SHARE: usize = 30;
 
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
 /// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
-/// shows a frigate alone.
+/// shows a frigate alone; a fifth number shows a sketch from `mesh::concepts`.
 #[derive(Default)]
 struct Arguments {
     start: Option<Start>,
     autopilot: bool,
     /// Shows only a frigate, see `Scene::show_frigate`.
-    model: Option<[f32; 4]>,
+    model: Option<[f32; 5]>,
 }
 
 enum Start {
@@ -66,7 +66,7 @@ fn arguments() -> Arguments {
             "--model" => {
                 let list = args.next().unwrap_or_default();
                 let mut numbers = list.split(',').filter_map(|n| n.parse().ok());
-                out.model = Some([40.0, 20.0, 420.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
+                out.model = Some([40.0, 20.0, 420.0, 0.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
             }
             "--autopilot" => out.autopilot = true,
             _ => {}
@@ -530,7 +530,10 @@ impl ApplicationHandler for App {
             .with_title("Space Battle")
             .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("no window"));
-        let renderer = match Renderer::new(window.clone()) {
+        let sketch = self.arguments.model.and_then(|v| mesh::concepts::concept(v[4] as usize));
+        let frigate = sketch.as_ref().map_or_else(mesh::frigate, |s| s.hull.clone());
+        self.scene.sketch = sketch;
+        let renderer = match Renderer::new(window.clone(), frigate) {
             Ok(r) => r,
             Err(why) => fail(&format!("Le jeu ne peut pas utiliser la carte graphique : {why}")),
         };

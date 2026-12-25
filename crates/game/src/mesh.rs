@@ -4,6 +4,8 @@ use battle_core::math::{Rng, Vec3, vec3};
 use battle_core::guns::{FLAK_MOUNTS, FLAK_PIVOT, HEAVY_MOUNTS};
 use bytemuck::{Pod, Zeroable};
 
+pub mod concepts;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Vertex {

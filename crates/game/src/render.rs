@@ -243,7 +243,7 @@ impl Gpu {
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>) -> Result<Renderer, String> {
+    pub fn new(window: Arc<Window>, frigate: Vec<mesh::Vertex>) -> Result<Renderer, String> {
         let size = window.inner_size();
         let Gpu { surface, adapter, device, queue } = Gpu::open(&window)?;
         let info = adapter.get_info();
@@ -416,7 +416,7 @@ impl Renderer {
             }),
             count: v.len() as u32,
         };
-        let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(mesh::frigate()), make_mesh(mesh::cockpit()));
+        let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(frigate), make_mesh(mesh::cockpit()));
         let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
