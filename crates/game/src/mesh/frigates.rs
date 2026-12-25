@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use super::*;
 use battle_core::math::Quat;
-use battle_core::sim::Team;
+use battle_core::sim::{Class, Team};
 
 pub struct Frigate {
     pub hull: Vec<Vertex>,
@@ -22,7 +22,13 @@ const Y: Vec3 = vec3(0.0, 1.0, 0.0);
 const Z: Vec3 = vec3(0.0, 0.0, 1.0);
 
 pub fn frigate(team: Team) -> &'static Frigate {
-    static ALL: LazyLock<[Frigate; 2]> = LazyLock::new(|| [slim(), fork()]);
+    static ALL: LazyLock<[Frigate; 2]> = LazyLock::new(|| {
+        let mut all = [slim(), fork()];
+        for (f, team) in all.iter_mut().zip([Team::Blue, Team::Red]) {
+            mark_parts(&mut f.hull, Class::Frigate, team);
+        }
+        all
+    });
     &ALL[team as usize]
 }
 

@@ -191,7 +191,7 @@ impl Groups {
         let attacked = |id: u16| self.list.iter().enumerate().any(|(m, o)| m != n && o.order == Order::Strike(id));
         let s = Situation {
             age: (tick - g.since) as f32 / TICK_RATE as f32,
-            strength: members().map(|s| s.hull / Class::Fighter.specs().hull).sum(),
+            strength: members().filter(|s| s.armed()).map(|s| s.hull / Class::Fighter.specs().hull).sum(),
             foes: around(false),
             friends: around(true),
             exposure: members().map(|s| s.exposure).fold(0.0, f32::max),

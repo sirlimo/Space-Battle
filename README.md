@@ -73,6 +73,18 @@ Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et
 font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
 visée du capitaine et les salves passent par le réseau.
 
+## Pièces destructibles
+
+`parts.rs` donne à chaque vaisseau ses pièces, avec leur place, leur taille et leur vie :
+
+- frégate : chaque moteur, chaque tourelle d'artillerie, chaque canon DCA, la passerelle et le trou noir ;
+- chasseur : deux moteurs, deux canons et le trou noir.
+
+Un tir touche la première chose sur son chemin, pièce ou coque (`parts::strike`). Le bouclier d'une frégate
+prend tout tant qu'il tient ; ensuite la pièce prend les dégâts et la coque la moitié. Une pièce détruite le reste
+jusqu'au prochain vaisseau. Sans passerelle une frégate ne tourne plus, sans moteurs elle dérive, sans trou noir
+elle ne saute plus. L'ordinateur vise lui aussi les pièces (`ai::weak_spot`).
+
 ## Trous noirs
 
 Chaque équipe a sa frégate (`mesh/frigates.rs`) : les bleus une coque fine percée d'un tunnel, les rouges

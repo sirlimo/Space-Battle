@@ -10,6 +10,7 @@ pub mod client;
 pub mod groups;
 pub mod guns;
 pub mod math;
+pub mod parts;
 pub mod protocol;
 pub mod server;
 pub mod sim;

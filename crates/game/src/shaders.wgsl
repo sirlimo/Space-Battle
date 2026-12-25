@@ -56,7 +56,7 @@ struct Ship {
     @location(4) place: vec4f, // position, scale
     @location(5) rot: vec4f,
     @location(6) tint: vec4f,  // team colour, engine power
-    @location(7) state: vec4f, // damage, recent hit, light of its black hole
+    @location(7) state: vec4f, // damage, recent hit, light of its black hole, parts destroyed
 }
 struct ShipOut {
     @builtin(position) clip: vec4f,
@@ -69,11 +69,18 @@ struct ShipOut {
     @location(6) @interpolate(flat) state: vec4f,
     @location(7) to_core: vec3f,
     @location(8) @interpolate(flat) lit: vec3f,
+    @location(9) @interpolate(flat) wrecked: f32,
 }
 
 @vertex
-fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32, s: Ship) -> ShipOut {
+fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) paint: f32, s: Ship) -> ShipOut {
     var o: ShipOut;
+    // The number of the part comes with the paint, see `mark_parts`. A negative
+    // state means that all of this is destroyed.
+    let part = floor(paint / 8.0);
+    let kind = paint - part * 8.0;
+    let bits = u32(max(s.state.w, 0.0));
+    o.wrecked = select(0.0, 1.0, s.state.w < 0.0 || (part > 0.0 && ((bits >> u32(max(part - 1.0, 0.0))) & 1u) == 1u));
     o.at = turn(s.rot, pos * s.place.w) + s.place.xyz;
     // Frigates carry their black hole in their middle.
     o.to_core = turn(s.rot, -pos);
@@ -93,10 +100,10 @@ fn nearness(at: vec3f) -> f32 { return 1.0 / max(length(at), 0.01); }
 
 @fragment
 fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
-    if i.kind == 2.0 {
+    if i.kind == 2.0 && i.wrecked == 0.0 {
         return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), nearness(i.at));
     }
-    if i.kind == 3.0 {
+    if i.kind == 3.0 && i.wrecked == 0.0 {
         return vec4f(i.color * 2.2, nearness(i.at));
     }
     let n = normalize(i.normal);
@@ -106,9 +113,15 @@ fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     let rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0);
     // Burns spread as the hull is damaged.
     let burnt = smoothstep(0.62, 0.42, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - i.state.x)) * i.state.x;
-    let base = mix(i.color, vec3f(0.02), burnt * 0.85);
+    let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
+    let base = mix(mix(i.color, vec3f(0.02), burnt * 0.85), vec3f(0.035) * ash, i.wrecked * 0.94);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
-    c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - burnt);
+    c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - max(burnt, i.wrecked));
+    if i.wrecked > 0.0 {
+        // Embers.
+        let glow = smoothstep(0.60, 0.72, clouds(i.local * 0.9 + 7.0, 3));
+        c += vec3f(2.4, 0.6, 0.12) * glow * (0.7 + 0.3 * sin(scene.lens.w * 3.0 + i.local.x + i.local.z));
+    }
     c += vec3f(0.25, 0.4, 0.7) * rim * 0.18;
     c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.8;
     if i.state.z > 0.0 {

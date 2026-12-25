@@ -2,7 +2,8 @@
 
 use battle_core::math::{Rng, Vec3, vec3};
 use battle_core::guns::{FLAK_PIVOT, mounts};
-use battle_core::sim::Team;
+use battle_core::parts::{Kind, parts};
+use battle_core::sim::{Class, Team};
 use bytemuck::{Pod, Zeroable};
 
 pub mod frigates;
@@ -64,6 +65,28 @@ const HULL: [f32; 3] = [0.42, 0.44, 0.48];
 const DARK: [f32; 3] = [0.10, 0.11, 0.13];
 const PALE: [f32; 3] = [0.62, 0.64, 0.67];
 const GLASS: [f32; 3] = [0.03, 0.05, 0.08];
+
+/// Writes on each triangle which part of the ship it belongs to, so that it goes
+/// dark when that is destroyed. Turrets are drawn apart.
+fn mark_parts(mesh: &mut [Vertex], class: Class, team: Team) {
+    for t in mesh.chunks_mut(3) {
+        let middle = t.iter().map(|v| vec3(v.pos[0], v.pos[1], v.pos[2])).fold(Vec3::ZERO, |a, p| a + p) * (1.0 / 3.0);
+        let lamp = t[0].kind == Paint::Engine as i32 as f32;
+        let near = parts(class, team).iter().position(|p| {
+            let reach = match p.kind {
+                Kind::Heavy | Kind::Flak => return false,
+                // The lamps around the hole.
+                Kind::Drive if class == Class::Frigate && lamp => 1.8,
+                Kind::Drive => return false,
+                _ => 1.25,
+            };
+            (middle - p.pos).length() < p.radius * reach
+        });
+        if let Some(i) = near {
+            t.iter_mut().for_each(|v| v.kind += 8.0 * (i + 1) as f32);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Builder {
@@ -228,6 +251,7 @@ pub fn fighter() -> Vec<Vertex> {
             Paint::Team,
         );
     });
+    mark_parts(&mut b.out, Class::Fighter, Team::Blue);
     b.out
 }
 

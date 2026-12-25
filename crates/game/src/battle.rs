@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 
 use battle_core::ai::lead;
 use battle_core::client::ClientView;
-use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure};
+use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure, focus};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
+use battle_core::parts::{Kind, Part, broken_guns, parts, strike};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
     AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RESPAWN_TICKS, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
 };
-use battle_core::state::{Fold, NetState, Pilot, unpack_dir};
+use battle_core::state::{Fold, NetState, PART_LEVELS, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
 
 use crate::mesh::Shield;
@@ -70,7 +71,29 @@ const TRAIL_STEP: f32 = 0.05;
 /// Farther than this from the player, trails could not be seen.
 const TRAIL_REACH: f32 = 1500.0;
 
+/// Which of a fighter's two guns still work.
+fn guns_left(state: &NetState) -> [bool; 2] {
+    [0, 1].map(|i| state.parts[i] > 0)
+}
+
 impl Shown {
+    pub fn guns_left(&self) -> [bool; 2] {
+        guns_left(&self.state)
+    }
+    /// The parts of one kind and how much is left of each, 0 to 1.
+    pub fn parts_of(&self, kind: Kind) -> impl Iterator<Item = f32> {
+        let all = parts(self.state.class, self.state.team).iter().zip(self.state.parts);
+        all.filter(move |(p, _)| p.kind == kind).map(|(_, left)| left as f32 / PART_LEVELS as f32)
+    }
+    /// The parts that are destroyed, one bit each.
+    pub fn broken(&self) -> u32 {
+        (0..parts(self.state.class, self.state.team).len()).filter(|i| self.state.parts[*i] == 0).fold(0, |all, i| all | 1 << i)
+    }
+    /// Is there any part of this kind left?
+    pub fn works(&self, kind: Kind) -> bool {
+        self.parts_of(kind).any(|left| left > 0.0)
+    }
+
     pub fn wing_tips(&self) -> [Vec3; 2] {
         [-6.6, 6.6].map(|x| self.pos + self.rot.rotate(vec3(x, -0.65, -4.0)))
     }
@@ -176,8 +199,13 @@ pub struct Battle {
     pub warp: f32,
     pub squeeze: f32,
     pub since_i_hit: f32,
+    /// The ship that the player hit last.
+    last_hit: usize,
     pub since_im_hit: f32,
     pub since_kill: f32,
+    /// The last part that the player destroyed, or lost if true.
+    pub last_lost: Option<(Kind, bool)>,
+    pub since_lost: f32,
     kills: Option<u32>,
     rng: Rng,
 }
@@ -210,8 +238,11 @@ impl Battle {
             warp: 0.0,
             squeeze: 0.0,
             since_i_hit: NOT_YET,
+            last_hit: usize::MAX,
             since_im_hit: NOT_YET,
             since_kill: NOT_YET,
+            last_lost: None,
+            since_lost: NOT_YET,
             kills: None,
             rng: Rng::new(9),
         }
@@ -327,7 +358,7 @@ impl Battle {
             b.age += dt;
             b.age < b.life
         });
-        for t in [&mut self.since_i_hit, &mut self.since_im_hit, &mut self.since_kill] {
+        for t in [&mut self.since_i_hit, &mut self.since_im_hit, &mut self.since_kill, &mut self.since_lost] {
             *t += dt;
         }
         let kills = self.view.own().map(|o| o.kills);
@@ -342,14 +373,15 @@ impl Battle {
 
     fn my_shots(&mut self, input: Input) {
         let Some(me) = self.me() else { return };
-        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || me.state.hp[2] == 0 || self.warp > 0.0 {
+        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || !me.works(Kind::Gun) || self.warp > 0.0 {
             return;
         }
         let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
-        let team = me.state.team;
+        let (team, me_guns) = (me.state.team, me.guns_left());
         self.next_shot = self.ticks + Class::Fighter.specs().fire_ticks;
         self.noises.push(Noise::MyShot);
-        self.fire_fighter(body.pos, body.rot, body.shot_direction(&input), team, true);
+        let guns = me_guns;
+        self.fire_fighter(body.pos, body.rot, body.shot_direction(&input), team, true, guns);
     }
 
     /// Turns the guns of every frigate for one tick, as the host does, and
@@ -365,17 +397,21 @@ impl Battle {
         }
         let tick = self.ticks;
         for (id, pos, team) in frigates {
+            let own = Some(id) == mine;
+            let Some(gun) = self.ships[id].as_ref().map(|s| if own { input.gun } else { s.state.gun }) else { continue };
+            let dir = unpack_dir(gun);
+            let far = self.focus(team, pos, dir);
             let Some(s) = self.ships[id].as_mut() else { continue };
             let Some(mut guns) = s.guns.take() else { continue };
-            let (own, armed, state) = (Some(id) == mine, s.state.hp[2] > 0, s.state);
+            let state = s.state;
+            guns.broken = broken_guns(|p| state.parts[p] > 0);
             let body = Body { pos, vel: s.vel, rot: s.rot, ..Body::default() };
-            let dir = unpack_dir(if own { input.gun } else { state.gun });
-            guns.aim(&body, dir);
-            if own && armed && input.fire {
+            guns.aim(&body, dir, far);
+            if own && input.fire {
                 let salvo = guns.shoot(tick);
                 self.show_salvo(&guns, salvo, &body, None, team, true);
             }
-            if armed {
+            {
                 let mut prey = std::mem::take(&mut self.prey);
                 prey.clear();
                 prey.extend(
@@ -407,6 +443,12 @@ impl Battle {
         }
     }
 
+    /// See `guns::focus`.
+    fn focus(&self, team: Team, from: Vec3, dir: Option<Vec3>) -> f32 {
+        let enemies = self.living().filter(|(_, s)| s.state.team != team);
+        focus(dir, enemies.map(|(_, s)| (s.pos - from, s.state.class == Class::Frigate)))
+    }
+
     /// The player's heavy turrets: whether each points where they aim, and how
     /// far it is with loading, 0 to 1.
     pub fn my_turrets(&self) -> Option<[(bool, f32); HEAVY]> {
@@ -419,14 +461,14 @@ impl Battle {
     }
 
     /// Shells of these turrets, along the barrels or in the given direction.
-    fn show_salvo(&mut self, guns: &Guns, which: u8, body: &Body, dir: Option<Vec3>, team: Team, mine: bool) {
+    fn show_salvo(&mut self, guns: &Guns, which: u8, body: &Body, aim: Option<(Vec3, f32)>, team: Team, mine: bool) {
         if which == 0 {
             return;
         }
         self.noises.push(Noise::Volley(body.pos, mine));
         for i in (0..HEAVY).filter(|i| which & 1 << i != 0) {
             let (from, along) = guns.heavy_muzzle(i, body);
-            let dir = dir.unwrap_or(along);
+            let dir = aim.map_or(along, |(dir, far)| guns.bearing(i, body, dir, far));
             let aside = body.rot.rotate(vec3(0.0, 1.0, 0.0)).cross(dir).normalized_or(vec3(1.0, 0.0, 0.0));
             // The host counts one shell; it is drawn as two, one per barrel.
             for side in [-2.2, 2.2] {
@@ -438,9 +480,10 @@ impl Battle {
         }
     }
 
-    /// The host counts one shot from the nose; it is drawn as two, one per wing.
-    fn fire_fighter(&mut self, pos: Vec3, rot: Quat, dir: Vec3, team: Team, mine: bool) {
-        for side in [-4.2, 4.2] {
+    /// The host counts one shot from the nose; it is drawn as two, one per wing
+    /// whose gun still works.
+    fn fire_fighter(&mut self, pos: Vec3, rot: Quat, dir: Vec3, team: Team, mine: bool, guns: [bool; 2]) {
+        for (side, _) in [-4.2, 4.2].into_iter().zip(guns).filter(|g| g.1) {
             self.tracers.push(Tracer {
                 pos: pos + rot.rotate(vec3(side, -0.6, 6.0)),
                 vel: dir * SHOT_SPEED,
@@ -458,6 +501,7 @@ impl Battle {
         let Some(predicted) = self.view.predict() else { return };
         let mine = own.ship as usize;
         self.ships.resize_with(self.view.ship_slots(), || None);
+        let mut lost: Vec<(&Part, usize, Vec3)> = Vec::new();
         for id in 0..self.ships.len() {
             let Some((known_at, _)) = self.view.known(id) else { continue };
             // Past half a second without news, stop guessing any further.
@@ -484,7 +528,12 @@ impl Battle {
                         }
                         rot = blend(o.rot, rot, k);
                     }
-                    if state.hp.iter().zip(o.state.hp).any(|(new, old)| *new < old) {
+                    for (i, p) in parts(state.class, state.team).iter().enumerate() {
+                        if state.parts[i] == 0 && o.state.parts[i] > 0 {
+                            lost.push((p, id, pos + rot.rotate(p.pos)));
+                        }
+                    }
+                    if state.hull < o.state.hull || state.parts.iter().zip(o.state.parts).any(|(new, old)| *new < old) {
                         since_hit = 0.0;
                         if id == mine {
                             self.since_im_hit = 0.0;
@@ -558,13 +607,23 @@ impl Battle {
                 let guns = guns.get_or_insert_with(|| Box::new(Guns::new(state.team)));
                 if state.alive() && id != mine && seen.is_some_and(|v| v != state.volleys) {
                     guns.fired(state.salvo, self.ticks);
-                    self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
+                    let dir = unpack_dir(state.gun);
+                    let aim = dir.map(|d| (d, self.focus(state.team, pos, dir)));
+                    self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, aim, state.team, false);
                 }
             }
             let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, spin, rushing };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
+        }
+        for (part, id, at) in lost {
+            self.explode(at, part.radius * 3.0);
+            // Those the player had a hand in.
+            if id == mine || id == self.last_hit && self.since_i_hit < 0.8 {
+                self.last_lost = Some((part.kind, id == mine));
+                self.since_lost = 0.0;
+            }
         }
     }
 
@@ -575,7 +634,7 @@ impl Battle {
         let nose = rot.rotate(Vec3::FORWARD);
         let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.pilot != Pilot::Computer);
         let dir = target.map(|t| lead(pos, t.pos, t.vel, SHOT_SPEED)).filter(|d| d.dot(nose) > AIM_CONE.cos());
-        self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false);
+        self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false, guns_left(state));
     }
 
     fn explode(&mut self, pos: Vec3, size: f32) {
@@ -592,32 +651,42 @@ impl Battle {
     }
 
     fn move_tracers(&mut self, dt: f32) {
-        let targets: Vec<(Vec3, Vec3, f32, Team, Option<usize>)> = self
-            .living()
-            .map(|(i, s)| {
-                let sp = s.state.class.specs();
-                (s.pos, s.rot.rotate(Vec3::FORWARD) * sp.half_length, sp.radius, s.state.team, (s.state.shield > 0).then_some(i))
-            })
+        let targets: Vec<(usize, &Shown)> = self
+            .ships
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.as_ref()?)))
+            .filter(|(_, s)| s.state.alive())
             .collect();
-        let mut i_hit = false;
+        let mut i_hit = None;
         let mut stopped = Vec::new();
         let blasts = &mut self.blasts;
         self.tracers.retain_mut(|t| {
             let from = t.pos;
             t.pos += t.vel * dt;
             t.left -= dt;
-            for &(pos, axis, radius, team, shielded) in &targets {
-                let near = radius + axis.length() + t.vel.length() * dt;
+            for &(id, s) in &targets {
+                let (pos, rot, class, team) = (s.pos, s.rot, s.state.class, s.state.team);
+                let radius = if class == Class::Frigate { 185.0 } else { class.specs().radius };
+                let near = radius + t.vel.length() * dt;
                 let to = pos - t.pos;
                 if team == t.team || to.dot(to) > near * near {
                     continue;
                 }
-                let (gap, along) = segment_gap(from, t.pos, pos - axis, pos + axis);
-                if gap < radius {
+                let along = if class == Class::Frigate {
+                    let local = |p: Vec3| rot.conjugate().rotate(p - pos);
+                    strike(team, local(from), local(t.pos)).map(|s| s.0)
+                } else {
+                    let (gap, along) = segment_gap(from, t.pos, pos, pos);
+                    (gap < radius).then_some(along)
+                };
+                if let Some(along) = along {
                     let at = from + (t.pos - from) * along;
-                    if let Some(id) = shielded {
+                    if t.mine {
+                        i_hit = Some(id);
+                    }
+                    if s.state.shield > 0 {
                         stopped.push((id, at, t.kind));
-                        i_hit |= t.mine;
                         return false;
                     }
                     let (size, life) = match t.kind {
@@ -626,7 +695,6 @@ impl Battle {
                         Gun::Heavy => (42.0, 0.7),
                     };
                     blasts.push(Blast { pos: at, age: 0.0, life, size });
-                    i_hit |= t.mine;
                     return false;
                 }
             }
@@ -648,7 +716,8 @@ impl Battle {
             }
             s.impacts.push_back(Impact { at, age: 0.0, life, size });
         }
-        if i_hit {
+        if let Some(id) = i_hit {
+            self.last_hit = id;
             self.since_i_hit = 0.0;
             self.noises.push(Noise::IHit);
         }
@@ -745,6 +814,28 @@ impl Battle {
                 (dist < range * 1.3).then_some((s.pos, facing && dist < range))
             })
             .collect()
+    }
+
+    /// The parts of a frigate that the player could hit from where they are: the
+    /// number and place of each that still works and that no hull hides.
+    pub fn open_parts<'a>(&'a self, prey: &'a Shown) -> impl Iterator<Item = (usize, Vec3)> + 'a {
+        let team = prey.state.team;
+        let from = self.me().map_or(Vec3::ZERO, |m| prey.rot.conjugate().rotate(m.pos - prey.pos));
+        let all = if prey.state.class == Class::Frigate { parts(Class::Frigate, team) } else { &[] };
+        all.iter()
+            .enumerate()
+            .filter(move |(i, p)| prey.state.parts[*i] > 0 && strike(team, from, p.pos).is_some_and(|s| s.1 == Some(*i)))
+            .map(|(i, p)| (i, prey.pos + prey.rot.rotate(p.pos)))
+    }
+
+    /// The one the player aims at.
+    pub fn aimed_part(&self, prey: &Shown, sight: Vec3, speed: f32) -> Option<(usize, Vec3)> {
+        let me = self.me()?;
+        // Seen through the lead that the shots need.
+        let angle = |at: Vec3| lead(me.pos, at, prey.vel, speed).dot(sight).clamp(-1.0, 1.0).acos();
+        let near = self.open_parts(prey).map(|(i, at)| (angle(at), i, at)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let size = parts(prey.state.class, prey.state.team)[near.1].radius / (near.2 - me.pos).length().max(1.0);
+        (near.0 < 0.03 + size).then_some((near.1, near.2))
     }
 
     pub fn alive_target(&self, id: u16) -> Option<&Shown> {

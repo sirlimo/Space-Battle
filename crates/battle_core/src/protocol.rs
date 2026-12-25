@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
+use crate::parts::Able;
 use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
 use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/12";
+pub const VERSION: &[u8] = b"space-battle/13";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -183,7 +184,7 @@ pub struct Own {
     /// Last of the player's inputs used in this state.
     pub input_done: u32,
     pub body: Body,
-    pub engine_share: f32,
+    pub able: Able,
     pub kills: u32,
     pub score: [u32; 2],
     /// The player's wingmen; `NO_TARGET` marks an empty place.
@@ -199,7 +200,7 @@ impl Own {
             ship: ship as u16,
             input_done,
             body: s.body,
-            engine_share: s.engine_share(),
+            able: s.able(),
             kills: s.kills,
             score: world.score,
             squad: world.squad(ship),
@@ -211,7 +212,7 @@ impl Own {
         w.write(self.ship as u32, ID_BITS);
         w.write(self.input_done, 32);
         let b = &self.body;
-        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.engine_share, b.charge)] {
+        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.able.engines, b.charge)] {
             for c in [v.x, v.y, v.z] {
                 w.write(c.to_bits(), 32);
             }
@@ -220,6 +221,8 @@ impl Own {
         if b.warp != 0.0 {
             [b.warp, b.rush.x, b.rush.y, b.rush.z].iter().for_each(|c| w.write(c.to_bits(), 32));
         }
+        w.flag(self.able.steers);
+        w.flag(self.able.drive);
         for n in [self.kills, self.score[0], self.score[1]] {
             w.write(n.min(0xFFFF), 16);
         }
@@ -254,7 +257,7 @@ impl Own {
             ship,
             input_done,
             body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z, warp: rush[0], rush: vec3(rush[1], rush[2], rush[3]) },
-            engine_share: v[4].y,
+            able: Able { engines: v[4].y, steers: r.flag()?, drive: r.flag()? },
             kills: r.read(16)?,
             score: [r.read(16)?, r.read(16)?],
             squad: {

@@ -4,6 +4,7 @@
 use crate::bits::{BitReader, BitWriter};
 use crate::guns::HEAVY;
 use crate::math::{Quat, Vec3, vec3};
+use crate::parts::{PARTS, parts};
 use crate::sim::{Body, Class, TICK_RATE, Team};
 
 pub const MAX_SHIPS: usize = 1 << ID_BITS;
@@ -80,8 +81,10 @@ pub struct NetState {
     pub vel: [i32; 3],
     /// Index of the largest quaternion component, then the three others.
     pub rot: [u32; 4],
-    /// Hull, engines, weapons: 0 (destroyed) to 15 (intact).
-    pub hp: [u8; 3],
+    /// 0 (destroyed) to 15 (intact).
+    pub hull: u8,
+    /// Each part, see `parts`: 0 (destroyed) to `PART_LEVELS` (intact).
+    pub parts: [u8; PARTS],
     /// Changes at each respawn, so a client never glides a ship to its new spot.
     pub life: u8,
     /// Counts shots, modulo 16. Clients draw the shots from this and the target.
@@ -100,6 +103,9 @@ pub struct NetState {
     /// Also while it is destroyed, to come back.
     pub fold: Option<Fold>,
 }
+
+const PART_BITS: u32 = 3;
+pub const PART_LEVELS: u8 = 7;
 
 const DIR_BITS: u32 = 10;
 const DIR_MAX: f32 = 511.0;
@@ -170,13 +176,14 @@ fn unpack_rot(r: [u32; 4]) -> Quat {
 impl NetState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        body: &Body, hp: [u8; 3], life: u8, shots: u8, target: u16, class: Class, team: Team, pilot: Pilot,
+        body: &Body, hull: u8, parts: [u8; PARTS], life: u8, shots: u8, target: u16, class: Class, team: Team, pilot: Pilot,
     ) -> NetState {
         NetState {
             pos: quantize(body.pos, POS_PER_M, POS_LIMIT),
             vel: quantize(body.velocity(), VEL_PER_MS, VEL_LIMIT),
             rot: pack_rot(body.rot),
-            hp,
+            hull,
+            parts,
             life: life & 3,
             shots: shots & 15,
             target,
@@ -191,7 +198,7 @@ impl NetState {
         }
     }
     pub fn alive(&self) -> bool {
-        self.hp[0] > 0
+        self.hull > 0
     }
     pub fn position(&self) -> Vec3 {
         dequantize(self.pos, POS_PER_M)
@@ -225,10 +232,11 @@ impl NetState {
                 w.write((v + VEL_LIMIT) as u32, VEL_BITS);
             }
             self.write_rot(w);
-            self.write_hp(w);
+            w.write(self.hull as u32, 4);
             self.write_misc(w);
             w.write(self.class as u32, 1);
             w.write(self.team as u32, 1);
+            self.write_parts(w, None);
             if self.class == Class::Frigate {
                 self.write_salvo(w);
                 write_dir(w, self.gun);
@@ -250,9 +258,13 @@ impl NetState {
                 self.write_rot(w);
             }
         }
-        w.flag(self.hp != b.hp);
-        if self.hp != b.hp {
-            self.write_hp(w);
+        w.flag(self.hull != b.hull);
+        if self.hull != b.hull {
+            w.write(self.hull as u32, 4);
+        }
+        w.flag(self.parts != b.parts);
+        if self.parts != b.parts {
+            self.write_parts(w, Some(b));
         }
         let misc = (self.life, self.shots, self.target, self.pilot) != (b.life, b.shots, b.target, b.pilot);
         w.flag(misc);
@@ -291,16 +303,17 @@ impl NetState {
                 *v = r.read(VEL_BITS)? as i32 - VEL_LIMIT;
             }
             let rot = read_rot(r)?;
-            let hp = read_hp(r)?;
+            let hull = r.read(4)? as u8;
             let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
+            let parts = read_parts(r, class, team, None)?;
             let ((volleys, salvo), gun, shield, fold) = if class == Class::Frigate {
                 (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8, read_fold(r)?)
             } else {
                 ((0, 0), [0; 3], 0, None)
             };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
+            return Some(NetState { pos, vel, rot, hull, parts, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -316,7 +329,10 @@ impl NetState {
             }
         }
         if r.flag()? {
-            s.hp = read_hp(r)?;
+            s.hull = r.read(4)? as u8;
+        }
+        if r.flag()? {
+            s.parts = read_parts(r, s.class, s.team, Some(&b.parts))?;
         }
         if r.flag()? {
             (s.life, s.shots, s.target, s.pilot) = read_misc(r)?;
@@ -344,9 +360,14 @@ impl NetState {
             w.write(*c, ROT_BITS);
         }
     }
-    fn write_hp(&self, w: &mut BitWriter) {
-        for h in self.hp {
-            w.write(h as u32, 4);
+    /// Only those that changed.
+    fn write_parts(&self, w: &mut BitWriter, base: Option<&NetState>) {
+        for i in 0..parts(self.class, self.team).len() {
+            let changed = self.parts[i] != base.map_or(PART_LEVELS, |b| b.parts[i]);
+            w.flag(changed);
+            if changed {
+                w.write(self.parts[i] as u32, PART_BITS);
+            }
         }
     }
     fn write_salvo(&self, w: &mut BitWriter) {
@@ -371,8 +392,17 @@ impl NetState {
 fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
     Some([r.read(2)?, r.read(ROT_BITS)?, r.read(ROT_BITS)?, r.read(ROT_BITS)?])
 }
-fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
-    Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
+fn read_parts(r: &mut BitReader, class: Class, team: Team, base: Option<&[u8; PARTS]>) -> Option<[u8; PARTS]> {
+    let count = parts(class, team).len();
+    let mut all = base.copied().unwrap_or([0; PARTS]);
+    for left in &mut all[..count] {
+        if r.flag()? {
+            *left = r.read(PART_BITS)? as u8;
+        } else if base.is_none() {
+            *left = PART_LEVELS;
+        }
+    }
+    Some(all)
 }
 fn read_salvo(r: &mut BitReader) -> Option<(u8, u8)> {
     Some((r.read(3)? as u8, r.read(HEAVY as u32)? as u8))

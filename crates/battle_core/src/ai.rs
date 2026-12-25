@@ -3,6 +3,7 @@
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::groups::{self, Groups};
 use crate::guns::{RELOAD_TICKS, SHELL_RANGE, SHELL_SPEED};
+use crate::parts::parts;
 use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
 use crate::state::{pack_dir, pack_place};
 
@@ -180,7 +181,14 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         let rivals = ships.iter().enumerate().filter(|(_, s)| rival(s)).map(|(j, s)| (cost(j, s), j as u16));
         ships[i].input.target = rivals.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(NO_TARGET, |t| t.1);
     }
-    let rival = ships.get(ships[i].input.target as usize).map(|t| t.body);
+    let prey = ships.get(ships[i].input.target as usize);
+    let rival = prey.map(|t| t.body);
+    // Gunners are only human: each salvo goes a little aside. They keep at the
+    // same part for a while, then choose another.
+    let salvo = (tick / RELOAD_TICKS) as u64;
+    let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(0.006);
+    let mut taste = Rng::new(salvo / 5 * 1013 + i as u64 * 37);
+    let mark = prey.map(|t| weak_spot(t, |_| taste.unit()));
     let me = &mut ships[i];
     let (dir, throttle) = match rival {
         Some(t) if (t.pos - pos).length() > STAND_OFF => (t.pos - pos, 220),
@@ -212,10 +220,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         (slope.abs() - 0.32).max(0.0).copysign(slope) * 6.0
     });
     me.input.slide = [0, quantize(steep), 0];
-    let gun = rival.filter(|t| (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, t.pos, t.vel, SHELL_SPEED));
-    // Gunners are only human: each salvo goes a little aside, so that no two
-    // duels are alike.
-    let error = Rng::new((tick / RELOAD_TICKS) as u64 * 1009 + i as u64 * 31).in_box(0.014);
+    let gun = rival.filter(|t| (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, mark.unwrap_or(t.pos), t.vel, SHELL_SPEED));
     me.input.fire = gun.is_some();
     me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));
 }
@@ -257,10 +262,32 @@ fn helm(rot: Quat, dir: Vec3) -> (i8, i8, i8) {
     (quantize((nose.y - climb) * 4.0), quantize(turn * 3.0), quantize(level * 4.0))
 }
 
+/// Where a part of a frigate that still works is, the one that costs least by its
+/// number and place, or the middle of the ship if all are destroyed.
+fn weak_spot(prey: &Ship, mut cost: impl FnMut((usize, Vec3)) -> f32) -> Vec3 {
+    let place = |p: Vec3| prey.body.pos + prey.body.rot.rotate(p);
+    parts(prey.class, prey.team)
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| prey.parts[*n] > 0.0)
+        .map(|(n, p)| (cost((n, place(p.pos))), place(p.pos)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(prey.body.pos, |b| b.1)
+}
+
 /// Fights the ship's current target. False if it has none.
 pub(crate) fn attack(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)]) -> bool {
     let target = ships[i].input.target;
-    let Some((pos, vel)) = ships.get(target as usize).map(|t| (t.body.pos, t.body.vel)) else { return false };
+    let Some((mut pos, vel)) = ships.get(target as usize).map(|t| (t.body.pos, t.body.vel)) else { return false };
+    if ships[target as usize].class == Class::Frigate {
+        // Each fighter has its own idea of which part to destroy, among those
+        // on its side.
+        let from = ships[i].body.pos;
+        pos = weak_spot(&ships[target as usize], |p| {
+            let taste = ((p.0 * 37 + i * 101) % 97) as f32;
+            (p.1 - from).length() + taste
+        });
+    }
     let ship = &mut ships[i];
     let mut plan = ship.brain.dogfight(&ship.body, pos, vel, tick);
     plan.dir = around(ship.body.pos, plan.dir, frigates);

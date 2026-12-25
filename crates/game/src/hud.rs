@@ -3,6 +3,7 @@
 use battle_core::ai::lead;
 use battle_core::math::Vec3;
 use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
+use battle_core::parts::{Kind, parts};
 use battle_core::sim::{Class, SHOT_SPEED, SQUAD, Task, Team};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
@@ -276,6 +277,12 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         }
         hunters(&paint, f, p);
         flak_warning(&paint, me, p);
+        if f.battle.since_lost < 2.2
+            && let Some((kind, mine)) = f.battle.last_lost
+        {
+            let (c, what) = if mine { (RED, loss(kind, f.pilot.helm).to_owned()) } else { (AMBER, format!("{} !", destroyed(kind))) };
+            text(&paint, p - vec2(0.0, 104.0), Align2::CENTER_CENTER, 18.0, c, &what);
+        }
         if f.battle.since_kill < 1.6 {
             text(&paint, p + vec2(0.0, 56.0), Align2::CENTER_CENTER, 20.0, AMBER, "Ennemi détruit !");
         }
@@ -303,13 +310,8 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     }
 
     // Ship's state, bottom left.
-    for (i, (name, hp)) in ["Coque", "Moteurs", "Armes"].iter().zip(me.state.hp).enumerate() {
-        let y = area.bottom() - 92.0 + i as f32 * 26.0;
-        bar(&paint, pos2(24.0, y), name, hp as f32 / 15.0);
-    }
-    if me.state.class == Class::Frigate {
-        bar(&paint, pos2(24.0, area.bottom() - 118.0), "Bouclier", me.state.shield as f32 / 15.0);
-    }
+    let rows = rows(me).count() + if me.state.class == Class::Frigate { 1 } else { 0 };
+    ship_state(&paint, pos2(24.0, area.bottom() - 40.0 - rows as f32 * 22.0), me);
     let x = area.right() - 24.0;
     text(&paint, pos2(x, area.bottom() - 92.0), Align2::RIGHT_CENTER, 24.0, Color32::WHITE, &format!("{:.0} m/s", me.vel.length()));
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
@@ -348,6 +350,10 @@ fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<P
         text(paint, p + vec2(0.0, -28.0), Align2::CENTER_BOTTOM, 15.0, GREEN, &format!("Arrivée à {}  (relâche G)", metres(reach)));
     }
     let corner = |c, what: &str| text(paint, pos2(area.right() - 24.0, area.bottom() - 124.0), Align2::RIGHT_CENTER, 15.0, c, what);
+    if !me.works(Kind::Drive) {
+        corner(RED, "Trou noir détruit");
+        return;
+    }
     if f.pilot.helm {
         let rest = f.battle.fold_rest();
         let (c, what) = match me.state.fold {
@@ -460,7 +466,7 @@ fn squad_panel(paint: &Painter, f: &Flight, me: &Shown) {
             continue;
         }
         text(paint, at, Align2::LEFT_CENTER, 13.0, SOFT, &format!("Ailier {}", i + 1));
-        let share = s.state.hp[0] as f32 / 15.0;
+        let share = s.state.hull as f32 / 15.0;
         let c = if share > 0.5 { GREEN } else if share > 0.25 { AMBER } else { RED };
         let left = at + vec2(58.0, 0.0);
         paint.line_segment([left, left + vec2(70.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
@@ -475,6 +481,32 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
     let area = paint.clip_rect();
     let c = color(t.state.team);
     let dist = (t.pos - me.pos).length();
+    if t.state.class == Class::Frigate {
+        // Its parts one by one, on the right.
+        let corner = pos2(area.right() - 284.0, 60.0);
+        text(paint, corner, Align2::LEFT_CENTER, 14.0, c, &format!("FRÉGATE ENNEMIE  {}", metres(dist)));
+        ship_state(paint, corner + vec2(0.0, 24.0), t);
+    }
+    let speed = if f.pilot.helm { SHELL_SPEED } else { SHOT_SPEED };
+    let aimed = f.battle.aimed_part(t, f.pilot.sight(me.rot), speed);
+    if dist < PARTS_SEEN {
+        for (i, place) in f.battle.open_parts(t) {
+            let Some(p) = at(place).filter(|p| area.contains(*p)) else { continue };
+            let part = &parts(t.state.class, t.state.team)[i];
+            let left = t.state.parts[i] as f32 / state::PART_LEVELS as f32;
+            let mine = aimed.is_some_and(|a| a.0 == i);
+            // Only once they look big enough, or bars would cover the ship.
+            let size = part.radius / dist.max(1.0) / f.camera.fov * area.height();
+            if !mine && size < 7.0 {
+                continue;
+            }
+            let wide = if mine { 22.0 } else { size.min(14.0) };
+            pip(paint, p - vec2(wide, 0.0), 2.0 * wide, if mine { 4.0 } else { 3.0 }, left);
+            if mine {
+                text(paint, p - vec2(0.0, 8.0), Align2::CENTER_BOTTOM, 13.0, AMBER, single(part.kind));
+            }
+        }
+    }
     if let Some(p) = at(t.pos).filter(|p| area.contains(*p)) {
         let sp = t.state.class.specs();
         let half = ((sp.radius + sp.half_length) / dist.max(1.0) * area.height()).clamp(14.0, 260.0);
@@ -484,7 +516,7 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
             paint.line_segment([corner, corner - vec2(0.0, y * 9.0)], Stroke::new(2.0, c));
         }
         text(paint, p + vec2(0.0, half + 6.0), Align2::CENTER_TOP, 13.0, c, &metres(dist));
-        let hull = t.state.hp[0] as f32 / 15.0;
+        let hull = t.state.hull as f32 / 15.0;
         let left = p + vec2(-24.0, half + 24.0);
         paint.line_segment([left, left + vec2(48.0, 0.0)], Stroke::new(3.0, Color32::from_black_alpha(140)));
         paint.line_segment([left, left + vec2(48.0 * hull, 0.0)], Stroke::new(3.0, c));
@@ -493,9 +525,9 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
             paint.line_segment([above, above + vec2(48.0 * t.state.shield as f32 / 15.0, 0.0)], Stroke::new(3.0, BLUE));
         }
         // Aim here to hit a moving target.
-        let (range, speed) = if f.pilot.helm { (SHELL_RANGE, SHELL_SPEED) } else { (Class::Fighter.specs().range, SHOT_SPEED) };
+        let range = if f.pilot.helm { SHELL_RANGE } else { Class::Fighter.specs().range };
         if dist < range {
-            let aim = lead(me.pos, t.pos, t.vel, speed);
+            let aim = lead(me.pos, aimed.map_or(t.pos, |a| a.1), t.vel, speed);
             if let Some(a) = at(me.pos + aim * dist) {
                 paint.circle_stroke(a, 9.0, Stroke::new(2.0, AMBER));
                 paint.circle_filled(a, 2.0, AMBER);
@@ -532,6 +564,86 @@ fn text(paint: &Painter, at: Pos2, align: Align2, size: f32, c: Color32, what: &
     let font = FontId::proportional(size);
     paint.text(at + vec2(1.0, 1.0), align, what, font.clone(), Color32::from_black_alpha(170));
     paint.text(at, align, what, font, c);
+}
+
+/// From this close, the parts of a frigate show their own bars.
+const PARTS_SEEN: f32 = 3500.0;
+
+/// What to call the parts of each kind.
+const NAMES: [(Kind, &str); 6] =
+    [(Kind::Engine, "Moteurs"), (Kind::Gun, "Canons"), (Kind::Heavy, "Artillerie"), (Kind::Flak, "DCA"), (Kind::Bridge, "Passerelle"), (Kind::Drive, "Trou noir")];
+
+fn single(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Engine => "Moteur",
+        Kind::Gun => "Canon",
+        Kind::Heavy => "Tourelle d'artillerie",
+        Kind::Flak => "Canon DCA",
+        Kind::Bridge => "Passerelle",
+        Kind::Drive => "Trou noir",
+    }
+}
+
+fn destroyed(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Engine => "Moteur détruit",
+        Kind::Gun => "Canon détruit",
+        Kind::Heavy => "Tourelle d'artillerie détruite",
+        Kind::Flak => "Canon DCA détruit",
+        Kind::Bridge => "Passerelle détruite",
+        Kind::Drive => "Trou noir détruit",
+    }
+}
+
+/// What the player reads when they lose one.
+fn loss(kind: Kind, helm: bool) -> &'static str {
+    match kind {
+        Kind::Engine => "Tu as perdu un moteur",
+        Kind::Gun => "Tu as perdu un canon",
+        Kind::Heavy => "Tu as perdu une tourelle d'artillerie",
+        Kind::Flak => "Tu as perdu un canon DCA",
+        Kind::Bridge => "Passerelle détruite : la frégate ne tourne plus",
+        Kind::Drive if helm => "Trou noir détruit : plus de saut",
+        Kind::Drive => "Trou noir détruit : tu ne peux plus foncer",
+    }
+}
+
+/// The kinds of parts that this ship has.
+fn rows(s: &Shown) -> impl Iterator<Item = (Kind, &'static str)> + '_ {
+    NAMES.into_iter().filter(|(k, _)| s.parts_of(*k).next().is_some())
+}
+
+/// The shield and the hull, then a row for each kind of part with one bar for
+/// each part.
+fn ship_state(paint: &Painter, at: Pos2, s: &Shown) {
+    let mut y = at.y;
+    if s.state.class == Class::Frigate {
+        bar(paint, at, "Bouclier", s.state.shield as f32 / 15.0);
+        y += 22.0;
+    }
+    bar(paint, pos2(at.x, y), "Coque", s.state.hull as f32 / 15.0);
+    for (kind, name) in rows(s) {
+        y += 22.0;
+        let count = s.parts_of(kind).count() as f32;
+        let gap = if count > 8.0 { 3.0 } else { 5.0 };
+        let wide = (180.0 - gap * (count - 1.0)) / count;
+        text(paint, pos2(at.x, y), Align2::LEFT_CENTER, 14.0, SOFT, name);
+        for (i, left) in s.parts_of(kind).enumerate() {
+            pip(paint, pos2(at.x + 76.0 + i as f32 * (wide + gap), y), wide, 7.0, left);
+        }
+    }
+}
+
+/// The bar of one part: only a red line once it is destroyed.
+fn pip(paint: &Painter, left: Pos2, wide: f32, high: f32, share: f32) {
+    let end = left + vec2(wide, 0.0);
+    paint.line_segment([left, end], Stroke::new(high, Color32::from_black_alpha(170)));
+    if share <= 0.0 {
+        paint.line_segment([left, end], Stroke::new(1.5, RED));
+        return;
+    }
+    let c = if share > 0.6 { GREEN } else if share > 0.3 { AMBER } else { RED };
+    paint.line_segment([left, left + vec2(wide * share, 0.0)], Stroke::new(high, c));
 }
 
 fn bar(paint: &Painter, at: Pos2, name: &str, share: f32) {

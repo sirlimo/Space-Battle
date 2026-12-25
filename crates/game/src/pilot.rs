@@ -70,6 +70,11 @@ impl Pilot {
         }
     }
 
+    /// The next target is another one, however near the last.
+    pub fn forget_target(&mut self) {
+        self.last_target = None;
+    }
+
     /// In a new ship, look straight ahead again.
     pub fn restart(&mut self, helm: bool) {
         self.stick = [0.0; 2];
@@ -229,6 +234,7 @@ fn arc(from: Vec3, to: Vec3) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use battle_core::parts::ABLE;
     use battle_core::ai::lead;
     use battle_core::math::Rng;
     use battle_core::sim::{Body, Class, DT, SHOT_SPEED};
@@ -244,7 +250,7 @@ mod tests {
             let mut last = Input::default();
             for _ in 0..seconds * 60 {
                 last = p.steer(DT, b.rot, &keys);
-                b.fly(Class::Frigate, 1.0, &last);
+                b.fly(Class::Frigate, ABLE, &last);
             }
             p.mouse(0.0, 0.0, &keys);
             (b, last)
@@ -271,7 +277,7 @@ mod tests {
                 for _ in 0..ticks {
                     p.mouse(right, 0.0, &keys);
                     let i = p.fly(DT, b.rot, &keys, None);
-                    b.fly(Class::Fighter, 1.0, &i);
+                    b.fly(Class::Fighter, ABLE, &i);
                 }
             };
             fly(&mut b, &mut p, Keys { brake: true, ..Keys::default() }, 22.0, 45);
@@ -290,7 +296,7 @@ mod tests {
         let up = b.rot.rotate(vec3(0.0, 1.0, 0.0));
         for _ in 0..600 {
             let i = p.fly(DT, b.rot, &Keys::default(), None);
-            b.fly(Class::Fighter, 1.0, &i);
+            b.fly(Class::Fighter, ABLE, &i);
         }
         assert!(b.rot.rotate(vec3(0.0, 1.0, 0.0)).dot(up) > 0.999);
     }
@@ -312,7 +318,7 @@ mod tests {
                 if n % 90 == 0 {
                     (roll, pitch) = (rng.range(-50.0, 50.0) as i8, rng.range(-55.0, 10.0) as i8);
                 }
-                prey.fly(Class::Fighter, 1.0, &Input { roll, pitch, throttle: 180, ..Input::default() });
+                prey.fly(Class::Fighter, ABLE, &Input { roll, pitch, throttle: 180, ..Input::default() });
                 let dir = lead(me.pos, prey.pos, prey.vel, SHOT_SPEED);
                 let dist = (prey.pos - me.pos).length();
                 // Offset from the sight to the target, on the player's screen.
@@ -334,7 +340,7 @@ mod tests {
                 }
                 let mut input = p.fly(DT, me.rot, &keys, help.then_some(dir));
                 input.fire = true;
-                me.fly(Class::Fighter, 1.0, &input);
+                me.fly(Class::Fighter, ABLE, &input);
                 if n > 180 {
                     count += 1;
                     hits += (me.shot_direction(&input).dot(dir).clamp(-1.0, 1.0).acos() < 8.0 / dist) as u32;

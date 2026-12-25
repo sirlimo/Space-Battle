@@ -4,7 +4,8 @@ use crate::ai::{self, Brain};
 use crate::groups::Groups;
 use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED};
 use crate::math::{Quat, Rng, Vec3, vec3};
-use crate::state::{Fold, MAX_SHIPS, NetState, Pilot, WORLD_HALF, unpack_dir, unpack_place};
+use crate::parts::{self, Able, Kind, PARTS, parts};
+use crate::state::{Fold, MAX_SHIPS, NetState, PART_LEVELS, Pilot, WORLD_HALF, unpack_dir, unpack_place};
 
 pub const TICK_RATE: u32 = 60;
 pub const DT: f32 = 1.0 / TICK_RATE as f32;
@@ -21,6 +22,8 @@ pub const SHIELD: f32 = 4000.0;
 const SHIELD_GAIN: f32 = 200.0;
 const SHIELD_REST: u32 = 6 * TICK_RATE;
 const SHELL_DAMAGE: f32 = 200.0;
+/// Share of the damage to a frigate's part that its hull takes as well.
+const PART_SHARE: f32 = 0.5;
 /// A frigate folds space to travel. It is seen where it goes this long before it
 /// comes out there. The rest after that is long: folds are for great distances,
 /// not for every move.
@@ -67,8 +70,6 @@ pub struct Specs {
     pub speed: f32,
     pub turn_rate: f32,
     pub hull: f32,
-    pub engines: f32,
-    pub weapons: f32,
     pub damage: f32,
     pub fire_ticks: u32,
     pub range: f32,
@@ -80,8 +81,6 @@ const FIGHTER: Specs = Specs {
     speed: 180.0,
     turn_rate: 1.4,
     hull: 100.0,
-    engines: 50.0,
-    weapons: 50.0,
     damage: 12.0,
     fire_ticks: 12,
     range: 1500.0,
@@ -92,8 +91,6 @@ const FRIGATE: Specs = Specs {
     speed: 60.0,
     turn_rate: 0.14,
     hull: 6000.0,
-    engines: 1500.0,
-    weapons: 1500.0,
     // Of each anti-aircraft gun; see `SHELL_DAMAGE` for the heavy ones.
     damage: 8.0,
     fire_ticks: FLAK_TICKS,
@@ -246,9 +243,10 @@ fn stick(v: i8) -> f32 {
     v as f32 / 127.0
 }
 
-/// Share of its speed that a ship keeps with damaged engines.
+/// Share of its speed that a fighter keeps with damaged engines. Without any it
+/// still limps along, where a frigate only drifts.
 fn health(engine_share: f32) -> f32 {
-    0.35 + 0.65 * engine_share.clamp(0.0, 1.0)
+    0.3 + 0.7 * engine_share.clamp(0.0, 1.0)
 }
 
 /// Turn rate of an agile fighter, in radians per second.
@@ -288,14 +286,15 @@ impl Body {
 
     /// One tick of flight. The host runs this for every ship, and a player's
     /// machine for their own, so that the controls answer at once.
-    pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
+    pub fn fly(&mut self, class: Class, able: Able, input: &Input) {
         match (class, input.flight) {
-            (Class::Frigate, _) => self.fly_frigate(engine_share, input),
-            (Class::Fighter, Flight::Plane) => self.fly_plane(engine_share, input),
-            (Class::Fighter, Flight::Agile) => self.fly_agile(engine_share, input),
+            (Class::Frigate, _) => self.fly_frigate(able, input),
+            (Class::Fighter, Flight::Plane) => self.fly_plane(able.engines, input),
+            (Class::Fighter, Flight::Agile) => self.fly_agile(able.engines, input),
         }
-        if class == Class::Fighter && (input.warp || self.warp != 0.0) {
-            self.work_warp(input.warp);
+        let warp = input.warp && able.drive;
+        if class == Class::Fighter && (warp || self.warp != 0.0) {
+            self.work_warp(warp);
         }
         // Hard to turn while space itself is moving.
         let spin = self.spin * (1.0 - 0.8 * self.squeeze());
@@ -342,13 +341,14 @@ impl Body {
         self.vel += self.slide_push(input) * (170.0 * health(engine_share) * DT);
     }
 
-    fn fly_frigate(&mut self, engine_share: f32, input: &Input) {
-        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll)) * FRIGATE.turn_rate;
+    fn fly_frigate(&mut self, able: Able, input: &Input) {
+        let turn = if able.steers { FRIGATE.turn_rate } else { 0.0 };
+        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll)) * turn;
         self.spin += (wanted - self.spin) * 0.03;
         let boost = if input.boost { BOOST } else { 1.0 };
-        let speed = FRIGATE.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
+        let speed = FRIGATE.speed * able.engines * boost * input.throttle as f32 / 255.0;
         // It can rise or sink without leaning, slowly.
-        let lift = vec3(0.0, stick(input.slide[1]) * FRIGATE_LIFT * health(engine_share), 0.0);
+        let lift = vec3(0.0, stick(input.slide[1]) * FRIGATE_LIFT * able.engines, 0.0);
         self.vel += (self.forward() * speed + lift - self.vel) * 0.015;
     }
 
@@ -387,8 +387,8 @@ pub struct Ship {
     pub human: bool,
     pub body: Body,
     pub hull: f32,
-    pub engines: f32,
-    pub weapons: f32,
+    /// What each of its parts can still take, see `parts`.
+    pub parts: [f32; PARTS],
     pub input: Input,
     pub life: u8,
     pub shots: u8,
@@ -419,8 +419,13 @@ pub struct Ship {
 }
 
 impl Ship {
-    pub fn engine_share(&self) -> f32 {
-        self.engines / self.class.specs().engines
+    pub fn able(&self) -> Able {
+        parts::able(self.class, self.team, |i| self.parts[i] > 0.0)
+    }
+    /// Has it any gun left?
+    pub fn armed(&self) -> bool {
+        let gun = |k: Kind| matches!(k, Kind::Gun | Kind::Heavy | Kind::Flak);
+        parts(self.class, self.team).iter().zip(self.parts).any(|(p, left)| gun(p.kind) && left > 0.0)
     }
 }
 
@@ -472,8 +477,7 @@ impl World {
                 human: i < humans,
                 body: Body::default(),
                 hull: 0.0,
-                engines: 0.0,
-                weapons: 0.0,
+                parts: [0.0; PARTS],
                 input: Input::default(),
                 life: 0,
                 shots: 0,
@@ -513,15 +517,18 @@ impl World {
         out.extend(self.ships.iter().map(|s| {
             let sp = s.class.specs();
             // Anything not destroyed shows at least 1.
-            let level = |v: f32, max: f32| if v <= 0.0 { 0 } else { ((v / max * 15.0).ceil() as u8).clamp(1, 15) };
-            let hp = [level(s.hull, sp.hull), level(s.engines, sp.engines), level(s.weapons, sp.weapons)];
+            let level = |v: f32, max: f32, steps: u8| if v <= 0.0 { 0 } else { ((v / max * steps as f32).ceil() as u8).clamp(1, steps) };
+            let mut left = [0; PARTS];
+            for ((l, p), h) in left.iter_mut().zip(parts(s.class, s.team)).zip(s.parts) {
+                *l = level(h, p.health, PART_LEVELS);
+            }
             let pilot = match (s.human, s.input.flight) {
                 (true, _) => Pilot::Human,
                 (false, Flight::Plane) => Pilot::Computer,
                 (false, _) => Pilot::Wingman,
             };
-            let state = NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, pilot);
-            if s.class == Class::Frigate { NetState { volleys: s.volleys, salvo: s.salvo, gun: s.input.gun, shield: level(s.shield, SHIELD), fold: s.fold.map(|(to, at)| Fold::new(to, at)), ..state } } else { state }
+            let state = NetState::new(&s.body, level(s.hull, sp.hull, 15), left, s.life, s.shots, s.input.target, s.class, s.team, pilot);
+            if s.class == Class::Frigate { NetState { volleys: s.volleys, salvo: s.salvo, gun: s.input.gun, shield: level(s.shield, SHIELD, 15), fold: s.fold.map(|(to, at)| Fold::new(to, at)), ..state } } else { state }
         }));
     }
 
@@ -545,8 +552,8 @@ impl World {
             if self.tick > ship.shield_hit_at + SHIELD_REST {
                 ship.shield = (ship.shield + SHIELD_GAIN * DT).min(SHIELD);
             }
-            let engines = ship.engine_share();
-            ship.body.fly(ship.class, engines, &ship.input);
+            let able = ship.able();
+            ship.body.fly(ship.class, able, &ship.input);
             if self.ships[i].class == Class::Frigate {
                 self.work_guns(i);
             } else {
@@ -591,7 +598,7 @@ impl World {
             Some((to, at)) if alive && self.tick >= at => self.unfold(i, to),
             Some(_) => {}
             None if alive => {
-                let Some(place) = ship.input.fold.filter(|_| self.tick >= ship.fold_ready) else { return };
+                let Some(place) = ship.input.fold.filter(|_| self.tick >= ship.fold_ready && ship.able().drive) else { return };
                 let trip = unpack_place(place) - ship.body.pos;
                 let far = trip.length().clamp(FOLD_REACH.0, FOLD_REACH.1);
                 let to = in_bounds(ship.body.pos + trip.normalized_or(ship.body.forward()) * far);
@@ -938,14 +945,16 @@ impl World {
 
     fn shoot(&mut self, i: usize) {
         let ship = &mut self.ships[i];
-        if !ship.input.fire || self.tick < ship.ready_at || ship.weapons <= 0.0 || ship.body.warp > 0.0 {
+        // The two guns shoot as one, for half the damage each.
+        let guns = parts(ship.class, ship.team).iter().zip(ship.parts).filter(|(p, left)| p.kind == Kind::Gun && *left > 0.0).count();
+        if !ship.input.fire || self.tick < ship.ready_at || guns == 0 || ship.body.warp > 0.0 {
             return;
         }
         let dir = ship.body.shot_direction(&ship.input);
         let from = ship.body.pos + dir * (FIGHTER.radius + 5.0);
         ship.ready_at = self.tick + FIGHTER.fire_ticks;
         ship.shots = (ship.shots + 1) & 15;
-        self.add_shot(i, from, dir, SHOT_SPEED, FIGHTER.range, FIGHTER.damage);
+        self.add_shot(i, from, dir, SHOT_SPEED, FIGHTER.range, FIGHTER.damage * guns as f32 / 2.0);
     }
 
     fn add_shot(&mut self, owner: usize, pos: Vec3, dir: Vec3, speed: f32, range: f32, damage: f32) {
@@ -956,13 +965,13 @@ impl World {
     /// Turns and shoots the guns of a frigate.
     fn work_guns(&mut self, i: usize) {
         let mut guns = std::mem::take(&mut self.ships[i].guns);
+        let (me, team) = (self.ships[i].body.pos, self.ships[i].team);
+        let enemies = self.ships.iter().filter(|s| s.team != team && s.hull > 0.0);
+        let far = guns::focus(unpack_dir(self.ships[i].input.gun), enemies.map(|s| (s.body.pos - me, s.class == Class::Frigate)));
         let ship = &mut self.ships[i];
         let (body, tick) = (ship.body, self.tick);
-        guns.aim(&body, unpack_dir(ship.input.gun));
-        if ship.weapons <= 0.0 {
-            self.ships[i].guns = guns;
-            return;
-        }
+        guns.broken = parts::broken_guns(|p| ship.parts[p] > 0.0);
+        guns.aim(&body, unpack_dir(ship.input.gun), far);
         let salvo = if ship.input.fire { guns.shoot(tick) } else { 0 };
         if salvo != 0 {
             ship.volleys = (ship.volleys + 1) & 7;
@@ -997,9 +1006,9 @@ impl World {
             let to = from + shot.vel * DT;
             shot.pos = to;
             let hit = self.grid.first_hit(&self.ships, from, to, shot.team);
-            if let Some((target, at)) = hit {
+            if let Some((target, _, part)) = hit {
                 let (owner, damage) = (shot.owner as usize, shot.damage);
-                if damage_ship(&mut self.ships[target], at, damage, tick) {
+                if damage_ship(&mut self.ships[target], part, damage, tick) {
                     self.ships[owner].kills += 1;
                     self.score[self.ships[owner].team as usize] += 1;
                 }
@@ -1013,9 +1022,9 @@ impl World {
     }
 }
 
-/// Hits at the back hurt the engines, hits on the sides the weapons, and
-/// every hit hurts the hull. Returns true if the ship is destroyed.
-fn damage_ship(ship: &mut Ship, at: Vec3, damage: f32, tick: u32) -> bool {
+/// The shield takes it all first, then the part that is hit and the hull.
+/// Returns true if the ship is destroyed.
+fn damage_ship(ship: &mut Ship, part: Option<usize>, damage: f32, tick: u32) -> bool {
     let mut damage = damage;
     if ship.class == Class::Frigate {
         let taken = damage.min(ship.shield);
@@ -1026,15 +1035,17 @@ fn damage_ship(ship: &mut Ship, at: Vec3, damage: f32, tick: u32) -> bool {
             return false;
         }
     }
-    let sp = ship.class.specs();
-    let local = ship.body.rot.conjugate().rotate(at - ship.body.pos);
-    let length = sp.half_length + sp.radius;
-    if local.z < -0.4 * length {
-        ship.engines = (ship.engines - damage).max(0.0);
-    } else if local.x.abs() > 0.5 * sp.radius {
-        ship.weapons = (ship.weapons - damage).max(0.0);
+    if let Some(left) = part.map(|p| &mut ship.parts[p]).filter(|left| **left > 0.0) {
+        *left = (*left - damage).max(0.0);
+        // The parts of a frigate are big enough to spare its hull.
+        if ship.class == Class::Frigate {
+            damage *= PART_SHARE;
+        }
     }
     ship.hull -= damage;
+    if ship.fold.is_some() && !ship.able().drive {
+        ship.fold = None;
+    }
     if ship.hull > 0.0 {
         return false;
     }
@@ -1062,7 +1073,10 @@ fn renew(ship: &mut Ship, body: Body) {
     let sp = ship.class.specs();
     ship.body = body;
     (ship.exposure, ship.shield, ship.fold) = (0.0, SHIELD, None);
-    (ship.hull, ship.engines, ship.weapons) = (sp.hull, sp.engines, sp.weapons);
+    ship.hull = sp.hull;
+    for (left, p) in ship.parts.iter_mut().zip(parts(ship.class, ship.team)) {
+        *left = p.health;
+    }
 }
 
 fn in_bounds(p: Vec3) -> Vec3 {
@@ -1112,6 +1126,9 @@ struct Grid {
     big: Vec<u16>,
 }
 
+/// No part of a frigate is farther than this from its axis.
+pub const FRIGATE_REACH: f32 = 52.0;
+
 const CELL: f32 = 200.0;
 const BUCKETS: usize = 4096;
 
@@ -1149,8 +1166,8 @@ impl Grid {
         }
     }
 
-    fn first_hit(&self, ships: &[Ship], from: Vec3, to: Vec3, team: Team) -> Option<(usize, Vec3)> {
-        let mut best: Option<(f32, usize, Vec3)> = None;
+    fn first_hit(&self, ships: &[Ship], from: Vec3, to: Vec3, team: Team) -> Option<(usize, Vec3, Option<usize>)> {
+        let mut best: Option<(f32, usize, Option<usize>)> = None;
         let mut test = |i: u16| {
             let s = &ships[i as usize];
             if s.team == team || s.hull <= 0.0 {
@@ -1159,8 +1176,21 @@ impl Grid {
             let sp = s.class.specs();
             let axis = s.body.forward() * sp.half_length;
             let (dist, t) = segment_gap(from, to, s.body.pos - axis, s.body.pos + axis);
-            if dist <= sp.radius && best.is_none_or(|b| t < b.0) {
-                best = Some((t, i as usize, from + (to - from) * t));
+            let back = s.body.rot.conjugate();
+            let hit = match s.class {
+                Class::Fighter if dist <= sp.radius => {
+                    let at = back.rotate(from + (to - from) * t - s.body.pos);
+                    let dir = (to - from).normalized_or(Vec3::FORWARD);
+                    // From where it entered the ship, or nearly.
+                    let dir = back.rotate(dir);
+                    Some((t, parts::fighter_part(at - dir * sp.radius, dir)))
+                }
+                // Near enough to look closer.
+                Class::Frigate if dist <= FRIGATE_REACH => parts::strike(s.team, back.rotate(from - s.body.pos), back.rotate(to - s.body.pos)),
+                _ => None,
+            };
+            if let Some((t, part)) = hit.filter(|h| best.is_none_or(|b| h.0 < b.0)) {
+                best = Some((t, i as usize, part));
             }
         };
         self.big.iter().for_each(|&i| test(i));
@@ -1175,7 +1205,7 @@ impl Grid {
                 }
             }
         }
-        best.map(|(_, i, at)| (i, at))
+        best.map(|(t, i, part)| (i, from + (to - from) * t, part))
     }
 }
 
@@ -1207,10 +1237,19 @@ pub fn segment_gap(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parts::ABLE;
+
+    fn disarm(s: &mut Ship) {
+        for (left, p) in s.parts.iter_mut().zip(parts(s.class, s.team)) {
+            if matches!(p.kind, Kind::Gun | Kind::Heavy | Kind::Flak) {
+                *left = 0.0;
+            }
+        }
+    }
 
     #[test]
     fn a_fighter_flies_like_a_plane() {
-        let fly = |b: &mut Body, input: Input, ticks: u32| (0..ticks).for_each(|_| b.fly(Class::Fighter, 1.0, &input));
+        let fly = |b: &mut Body, input: Input, ticks: u32| (0..ticks).for_each(|_| b.fly(Class::Fighter, ABLE, &input));
         let right_wing = |b: &Body| b.rot.rotate(vec3(1.0, 0.0, 0.0));
         let cruise = Input { throttle: 200, ..Input::default() };
         let mut b = Body::default();
@@ -1252,7 +1291,7 @@ mod tests {
             for _ in 0..60 * 10 {
                 w.ships[0].body = Body::default();
                 w.ships[1].body = Body { pos: vec3(0.0, 0.0, z), ..Body::default() };
-                w.ships[1].weapons = 0.0;
+                disarm(&mut w.ships[1]);
                 w.step();
             }
             println!("{z} m: shield {}, hull {}", w.ships[1].shield, w.ships[1].hull);
@@ -1304,8 +1343,8 @@ mod tests {
         let mut w = frigate_world(9000.0);
         (w.ships[1].hull, w.ships[1].respawn_at) = (0.0, u32::MAX);
         let hit = |w: &mut World, damage: f32| {
-            let (at, tick) = (w.ships[0].body.pos, w.tick);
-            damage_ship(&mut w.ships[0], at, damage, tick);
+            let tick = w.tick;
+            damage_ship(&mut w.ships[0], None, damage, tick);
             (w.ships[0].shield, w.ships[0].hull)
         };
         assert_eq!(hit(&mut w, 1000.0), (SHIELD - 1000.0, FRIGATE.hull));
@@ -1499,11 +1538,91 @@ mod tests {
         w.ships[1].body.pos = vec3(0.0, 0.0, 500.0);
         w.ships[1].body.rot = Quat::IDENTITY; // seen from behind by ship 0
         w.grid.build(&w.ships);
-        let hit = w.grid.first_hit(&w.ships, vec3(0.0, 0.0, 480.0), vec3(0.0, 0.0, 500.0), Team::Blue);
-        let (i, _) = hit.expect("shot passes through the ship");
+        let hit = w.grid.first_hit(&w.ships, vec3(1.9, 0.0, 480.0), vec3(1.9, 0.0, 500.0), Team::Blue);
+        let (i, _, part) = hit.expect("shot passes through the ship");
         assert_eq!(i, 1);
-        damage_ship(&mut w.ships[1], vec3(0.0, 0.0, 493.0), 12.0, 0);
-        assert_eq!((w.ships[1].hull, w.ships[1].engines, w.ships[1].weapons), (88.0, 38.0, 50.0));
+        assert_eq!(parts(Class::Fighter, Team::Red)[part.expect("an engine")].kind, Kind::Engine);
+        for _ in 0..3 {
+            damage_ship(&mut w.ships[1], part, 12.0, 0);
+        }
+        assert_eq!(w.ships[1].hull, 64.0);
+        assert_eq!(w.ships[1].able(), Able { engines: 0.5, steers: true, drive: true });
+    }
+
+    /// The numbers of a frigate's parts of one kind.
+    fn of_kind(team: Team, kind: Kind) -> impl Iterator<Item = usize> {
+        parts(Class::Frigate, team).iter().enumerate().filter(move |(_, p)| p.kind == kind).map(|(i, _)| i)
+    }
+
+    #[test]
+    fn a_frigate_loses_what_its_parts_did() {
+        for team in [Team::Blue, Team::Red] {
+            let sail = |lost: Option<Kind>| {
+                let mut s = World::new(0, 2, 0, 4).ships.swap_remove(0);
+                (s.team, s.body) = (team, Body::default());
+                renew(&mut s, Body::default());
+                lost.into_iter().flat_map(|k| of_kind(team, k)).for_each(|p| s.parts[p] = 0.0);
+                let input = Input { yaw: 127, throttle: 255, ..Input::default() };
+                (0..600).for_each(|_| s.body.fly(s.class, s.able(), &input));
+                (s.body.vel.length(), s.body.forward().z)
+            };
+            let (whole, still, blind) = (sail(None), sail(Some(Kind::Engine)), sail(Some(Kind::Bridge)));
+            assert!(whole.0 > 50.0 && whole.1 < 0.5, "{whole:?}");
+            assert!(still.0 < 0.1 && still.1 < 0.5, "{still:?}");
+            assert!(blind.0 > 50.0 && blind.1 > 0.999, "{blind:?}");
+        }
+
+        // Its black hole breaks while it folds space: it stays where it is.
+        let mut w = World::new(0, 2, 0, 4);
+        w.ships[0].fold = Some((Vec3::ZERO, 200));
+        let drive = of_kind(Team::Blue, Kind::Drive).next();
+        let (shield, tick) = (w.ships[0].shield, w.tick);
+        damage_ship(&mut w.ships[0], drive, shield, tick);
+        assert!(w.ships[0].fold.is_some());
+        damage_ship(&mut w.ships[0], drive, 600.0, tick);
+        assert!(w.ships[0].fold.is_none() && w.ships[0].hull == FRIGATE.hull - 300.0);
+        w.ships[0].input.fold = Some([0, 0, 4000]);
+        w.ships[0].fold_ready = 0;
+        w.work_fold(0);
+        assert!(w.ships[0].fold.is_none());
+    }
+
+    #[test]
+    fn a_destroyed_turret_no_longer_shoots() {
+        let mut w = frigate_world(3000.0);
+        w.ships[0].parts[..HEAVY - 1].fill(0.0);
+        let mut salvos = 0;
+        for _ in 0..1200 {
+            w.step();
+            salvos |= w.ships[0].salvo;
+            w.ships[0].parts[..HEAVY - 1].fill(0.0);
+        }
+        assert!(salvos & 0b0111 == 0, "{salvos:b}");
+    }
+
+    #[test]
+    fn frigates_lose_parts_before_they_go_down() {
+        let (mut deaths, mut hurt) = (0, [0; 6]);
+        let mut before: Vec<(f32, [f32; PARTS])> = Vec::new();
+        for seed in 0..4 {
+            let mut w = World::new(0, 6, 60, seed);
+            for _ in 0..60 * 60 * 5 {
+                before.clear();
+                before.extend(w.ships[..6].iter().map(|s| (s.hull, s.parts)));
+                w.step();
+                for (s, (hull, left)) in w.ships[..6].iter().zip(&before) {
+                    if s.hull <= 0.0 && *hull > 0.0 {
+                        deaths += 1;
+                        for (p, _) in parts(s.class, s.team).iter().zip(left).filter(|(_, l)| **l <= 0.0) {
+                            hurt[p.kind as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let each = hurt.map(|h| h as f32 / deaths as f32);
+        println!("{deaths} frigates down in 20 minutes; each had lost {each:.1?} (fighter gun, heavy, flak, engines, bridge, drive)");
+        assert!(each[1..].iter().sum::<f32>() > 2.0);
     }
 
     /// A player in blue with their squad, and one unarmed red fighter far away.
@@ -1517,7 +1636,8 @@ mod tests {
             }
         }
         let red = &mut w.ships[1];
-        (red.hull, red.weapons) = (100.0, 0.0);
+        red.hull = 100.0;
+        disarm(red);
         red.body.pos = vec3(0.0, 0.0, 9000.0);
         assert!(w.squad(0).iter().all(|&i| w.ships[i as usize].team == Team::Blue && i != 0));
         w
@@ -1585,7 +1705,8 @@ mod tests {
     fn pin(w: &mut World, reds: &[(usize, Vec3)]) {
         let leader = w.ships[0].body;
         for &(i, at) in reds {
-            (w.ships[i].hull, w.ships[i].weapons) = (1000.0, 0.0);
+            w.ships[i].hull = 1000.0;
+            disarm(&mut w.ships[i]);
             w.ships[i].body = Body { pos: leader.pos + leader.rot.rotate(at), vel: leader.vel, ..Body::default() };
         }
     }

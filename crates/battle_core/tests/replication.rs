@@ -1,6 +1,7 @@
 use battle_core::bits::{BitReader, BitWriter};
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
+use battle_core::parts::{PARTS, parts};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
 use battle_core::sim::{Body, Class, Flight, Input, Squad, Task, Team, World};
@@ -8,13 +9,18 @@ use battle_core::state::{Fold, NetState, Pilot, pack_dir};
 
 const TICKS_PER_SEND: u32 = 3;
 
+fn some_parts(r: &mut Rng, class: Class) -> [u8; PARTS] {
+    let count = parts(class, Team::Red).len();
+    std::array::from_fn(|i| if i < count { r.next_u32() as u8 & 7 } else { 0 })
+}
+
 fn random_state(r: &mut Rng) -> NetState {
     let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
-    let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
+    let hull = r.next_u32() as u8 & 15;
     let class = if r.unit() < 0.5 { Class::Fighter } else { Class::Frigate };
     let (volleys, salvo, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 7, r.next_u32() as u8 & 15, pack_dir(r.in_box(1.0))) } else { (0, 0, [0; 3]) };
     let state = NetState::new(
-        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), ..Body::default() }, hp,
+        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), ..Body::default() }, hull, some_parts(r, class),
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
         class, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
     );
@@ -47,7 +53,7 @@ fn rotation_survives_packing() {
     let mut r = Rng::new(2);
     for _ in 0..2000 {
         let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) }.normalized();
-        let s = NetState::new(&Body { rot: q, ..Body::default() }, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue, Pilot::Computer);
+        let s = NetState::new(&Body { rot: q, ..Body::default() }, 15, [7; PARTS], 0, 0, 0, Class::Fighter, Team::Blue, Pilot::Computer);
         let gap = q.rotate(Vec3::FORWARD) - s.rotation().rotate(Vec3::FORWARD);
         assert!(gap.length() < 0.005, "{q:?} became {:?}", s.rotation());
     }
@@ -60,12 +66,14 @@ fn states_round_trip_against_any_base() {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
         (s.class, s.volleys, s.salvo, s.gun, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.shield); // a ship never changes class
+        s.parts = some_parts(&mut r, base.class);
         s.fold = (base.class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
         if i % 2 == 0 {
             // A plausible small change.
             s = base;
             s.pos[0] = (s.pos[0] + 7).min(500_000);
             s.vel[1] = (s.vel[1] - 100).max(-8000);
+            s.parts[1] = (s.parts[1] + 1) & 7;
             s.rot[2] = (s.rot[2] + 3).min(1023);
         }
         for b in [None, Some(&base)] {

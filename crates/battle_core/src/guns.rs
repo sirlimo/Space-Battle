@@ -180,6 +180,24 @@ fn wrap(a: f32) -> f32 {
     (a + HALF_TURN).rem_euclid(2.0 * HALF_TURN) - HALF_TURN
 }
 
+/// The way from a heavy turret to a point, in the ship's axes: they all shoot at
+/// the same place, though they stand far apart.
+fn from_mount(mount: &Mount, at: Vec3) -> Vec3 {
+    (at - mount.pos - vec3(0.0, HEAVY_PIVOT, 0.0)).normalized_or(Vec3::FORWARD)
+}
+
+/// How far the captain of a frigate aims in this direction: as far as the enemy
+/// there, frigates first. `enemies` gives the way to each, and whether it is one.
+pub fn focus(dir: Option<Vec3>, enemies: impl Iterator<Item = (Vec3, bool)>) -> f32 {
+    let Some(dir) = dir else { return 2500.0 };
+    let off = |to: Vec3, big: bool| {
+        let angle = (to.dot(dir) / to.length().max(1.0)).clamp(-1.0, 1.0).acos();
+        (angle < 0.12).then_some((angle - if big { 0.08 } else { 0.0 }, to.length()))
+    };
+    let best = enemies.filter_map(|(to, big)| off(to, big)).min_by(|a, b| a.0.total_cmp(&b.0));
+    best.map_or(2500.0, |b| b.1.clamp(400.0, SHELL_RANGE))
+}
+
 /// Can this mount point its barrels there?
 fn reaches(mount: &Mount, drive: &Drive, dir: Vec3) -> bool {
     let (turn, raise) = angles(mount, dir);
@@ -228,6 +246,8 @@ pub struct Guns {
     team: Team,
     pub heavy: [Heavy; HEAVY],
     pub flak: [Flak; FLAK],
+    /// Those destroyed, one bit each: heavy, then anti-aircraft.
+    pub broken: (u32, u32),
     salvo_at: u32,
 }
 
@@ -243,6 +263,7 @@ impl Guns {
             team,
             heavy: [Heavy { turret: Turret::default(), aligned: false, ready_at: 0, fired_at: None }; HEAVY],
             flak: [Flak { turret: Turret::default(), target: NO_TARGET, rounds: MAGAZINE, ready_at: 0, fired_at: None }; FLAK],
+            broken: (0, 0),
             salvo_at: 0,
         }
     }
@@ -252,12 +273,20 @@ impl Guns {
         self.heavy.iter_mut().for_each(|g| g.ready_at = g.ready_at.max(until));
     }
 
-    /// Turns the heavy turrets for one tick towards a direction in the world.
-    pub fn aim(&mut self, body: &Body, dir: Option<Vec3>) {
-        let local = dir.map(|d| body.rot.conjugate().rotate(d));
-        for (g, m) in self.heavy.iter_mut().zip(&mounts(self.team).heavy) {
-            g.aligned = g.turret.aim(m, &HEAVY_DRIVE, local);
+    /// Turns the heavy turrets for one tick towards what is this far from the
+    /// middle of the ship, in a direction of the world.
+    pub fn aim(&mut self, body: &Body, dir: Option<Vec3>, far: f32) {
+        let local = dir.map(|d| body.rot.conjugate().rotate(d) * far);
+        for (i, (g, m)) in self.heavy.iter_mut().zip(&mounts(self.team).heavy).enumerate() {
+            // A destroyed one stays as it was.
+            g.aligned = self.broken.0 & 1 << i == 0 && g.turret.aim(m, &HEAVY_DRIVE, local.map(|at| from_mount(m, at)));
         }
+    }
+
+    /// Where a heavy turret points once it is turned that way, in world axes.
+    pub fn bearing(&self, i: usize, body: &Body, dir: Vec3, far: f32) -> Vec3 {
+        let at = body.rot.conjugate().rotate(dir) * far;
+        body.rot.rotate(from_mount(&mounts(self.team).heavy[i], at))
     }
 
     /// Shoots every heavy turret that is loaded and points the right way.
@@ -296,6 +325,10 @@ impl Guns {
     pub fn defend(&mut self, body: &Body, tick: u32, wanted: u16, prey: &[Prey], rng: &mut Rng, mut fire: impl FnMut(Round)) {
         let back = body.rot.conjugate();
         for i in 0..FLAK {
+            if self.broken.1 & 1 << i != 0 {
+                self.flak[i].target = NO_TARGET;
+                continue;
+            }
             let mount = &mounts(self.team).flak[i];
             let foot = body.pos + body.rot.rotate(mount.pos);
             let aim_at = |p: &Prey| lead(foot, p.pos, p.vel, SHOT_SPEED);
@@ -360,7 +393,7 @@ mod tests {
 
     fn settle(team: Team, dir: Vec3) -> Guns {
         let mut g = Guns::new(team);
-        (0..60 * 8).for_each(|_| g.aim(&Body::default(), Some(dir)));
+        (0..60 * 8).for_each(|_| g.aim(&Body::default(), Some(dir), 1e6));
         g
     }
 
@@ -369,7 +402,7 @@ mod tests {
         for team in [Team::Blue, Team::Red] {
             let right = vec3(1.0, 0.05, 0.0).normalized_or(Vec3::FORWARD);
             let mut g = Guns::new(team);
-            g.aim(&Body::default(), Some(right));
+            g.aim(&Body::default(), Some(right), 1e6);
             assert_eq!(g.shoot(1), 0);
             let mut g = settle(team, right);
             for i in [1, 3] {

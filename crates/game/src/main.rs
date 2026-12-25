@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
+use battle_core::parts::Kind;
 use battle_core::sim::{Body, Class, FOLD_REACH, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
 use battle_core::state::pack_place;
 use session::host::{self, Host};
@@ -41,13 +42,14 @@ const FRIGATE_SHARE: usize = 30;
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
 /// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
 /// shows a frigate alone; the fourth number goes to 1 as it folds space and to 2 as
-/// it comes out, and the fifth is its team.
+/// it comes out, the fifth is its team, and the sixth tells which parts are
+/// destroyed, one bit each.
 #[derive(Default)]
 struct Arguments {
     start: Option<Start>,
     autopilot: bool,
     /// Shows only a frigate, see `Scene::show_frigate`.
-    model: Option<[f32; 5]>,
+    model: Option<[f32; 6]>,
 }
 
 enum Start {
@@ -67,7 +69,7 @@ fn arguments() -> Arguments {
             "--model" => {
                 let list = args.next().unwrap_or_default();
                 let mut numbers = list.split(',').filter_map(|n| n.parse().ok());
-                out.model = Some([40.0, 20.0, 420.0, 0.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
+                out.model = Some([40.0, 20.0, 420.0, 0.0, 0.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
             }
             "--autopilot" => out.autopilot = true,
             _ => {}
@@ -101,6 +103,8 @@ struct Controls {
     reach: Option<f32>,
     fold: Option<([i16; 3], f32)>,
     rush: Option<Rush>,
+    /// The part of a frigate that the player aims at.
+    part: Option<usize>,
     /// Used by the autopilot only.
     brain: Brain,
 }
@@ -133,6 +137,7 @@ impl Controls {
             reach: None,
             fold: None,
             rush: None,
+            part: None,
             brain: Brain::default(),
         }
     }
@@ -286,7 +291,14 @@ impl App {
         let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
         });
-        let lead = near.map(|t| lead(me.pos, t.pos, t.vel, SHOT_SPEED));
+        // Of a frigate, the part that the player aims at.
+        let part = near.and_then(|t| game.battle.aimed_part(t, sight, SHOT_SPEED));
+        if part.map(|p| p.0) != c.part {
+            c.part = part.map(|p| p.0);
+            c.pilot.forget_target();
+        }
+        let near = near.filter(|t| t.state.class == Class::Fighter || part.is_some());
+        let lead = near.map(|t| lead(me.pos, part.map_or(t.pos, |p| p.1), t.vel, SHOT_SPEED));
         let keys = if game.paused { Keys::default() } else { c.keys };
         let flown = if aboard { c.pilot.steer(dt, me.rot, &keys) } else { c.pilot.fly(dt, me.rot, &keys, lead) };
         Input { target, squad, helm: c.helm, warp, fold, ..flown }
@@ -330,6 +342,10 @@ impl App {
         }
         let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
         if code == KeyCode::KeyG {
+            if !me.works(Kind::Drive) {
+                c.leader.say(if c.pilot.helm { "Le trou noir est détruit : plus de saut" } else { "Le trou noir est détruit : impossible de foncer" });
+                return;
+            }
             if c.pilot.helm {
                 let rest = game.battle.fold_rest();
                 if me.state.fold.is_some() {

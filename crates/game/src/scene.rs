@@ -2,6 +2,7 @@
 
 use battle_core::guns::{FLAK_PIVOT, Guns, HEAVY_PIVOT, Mount, Turret, mounts};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
+use battle_core::parts::{Kind, broken_guns, parts};
 use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Gun, Mouth, Shown};
@@ -60,16 +61,18 @@ impl Scene {
     /// Looks at a frigate alone, to judge its shape: how far around it and above
     /// it the camera is, in degrees, how far away, how far it is with a trip, and
     /// its team, or 2 for a fighter.
-    pub fn show_frigate(&mut self, view: [f32; 5], dt: f32) -> Frame {
+    pub fn show_frigate(&mut self, view: [f32; 6], dt: f32) -> Frame {
         self.seconds += dt;
-        let [around, above, far, stage, team] = view;
+        let [around, above, far, stage, team, broken] = view;
+        let broken = broken as u32;
         let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), around.to_radians()) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), above.to_radians());
         self.camera = Camera { pos: Vec3::ZERO, rot: from, fov: 0.7 };
         let at = from.rotate(Vec3::FORWARD) * far;
         let mut frame = Frame { seconds: self.seconds, ..Frame::default() };
         if team > 1.5 {
-            add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, 0.8, [0.0; 2]);
-            add_core(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, self.seconds, stage, [0.0; 2]);
+            add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, 0.8, [0.0; 2], broken);
+            add_damage(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, broken, Vec3::FORWARD * 100.0);
+            add_core(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, self.seconds, stage, [0.0; 2], broken);
             return frame;
         }
         let team = if team > 0.5 { Team::Red } else { Team::Blue };
@@ -78,9 +81,12 @@ impl Scene {
             s if s <= 1.0 => Some(Trip::Going(s, 4.0 * (1.0 - s))),
             s => Some(Trip::Out(s - 1.0)),
         };
-        add_ship(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, 0.8, [0.0; 2]);
-        add_core(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, self.seconds * 0.3, work_of(trip), [0.0; 2]);
-        add_guns(&mut frame, &Guns::new(team), at, Quat::IDENTITY, team, 0.0, [0.0; 2]);
+        add_ship(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, 0.8, [0.0; 2], broken);
+        add_damage(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, broken, Vec3::FORWARD * 30.0);
+        add_core(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, self.seconds * 0.3, work_of(trip), [0.0; 2], broken);
+        let mut guns = Guns::new(team);
+        guns.broken = broken_guns(|p| broken & 1 << p == 0);
+        add_guns(&mut frame, &guns, at, Quat::IDENTITY, team, 0.0, [0.0; 2]);
         if let Some(trip) = trip {
             add_trip(&mut frame, at, team, trip, false);
         }
@@ -96,8 +102,8 @@ impl Scene {
         let inv = |p: Vec3| turn.rotate(p);
         let mut show = |p: Vec3, class, team| {
             let rot = turn * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 2.3);
-            add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2]);
-            add_core(&mut frame, inv(p), rot, class, team, self.seconds * 0.3, 0.0, [0.0; 2]);
+            add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2], 0);
+            add_core(&mut frame, inv(p), rot, class, team, self.seconds * 0.3, 0.0, [0.0; 2], 0);
             if class == Class::Frigate {
                 add_guns(&mut frame, &Guns::new(team), inv(p), rot, team, 0.0, [0.0; 2]);
             }
@@ -134,12 +140,15 @@ impl Scene {
                 });
                 continue;
             }
-            let damage = 1.0 - s.state.hp[0] as f32 / 15.0;
-            let engines = s.state.hp[1] as f32 / 15.0;
-            let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST) * (0.25 + 0.75 * engines);
+            let damage = 1.0 - s.state.hull as f32 / 15.0;
+            let broken = s.broken();
+            let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST);
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
             let at = s.pos - eye;
-            add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit]);
+            add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit], broken);
+            if at.length() < if s.state.class == Class::Frigate { 5000.0 } else { 900.0 } {
+                add_damage(&mut frame, at, s.rot, s.state.class, s.state.team, broken, s.vel);
+            }
             let rushing = ((s.vel.length() - 500.0) / 1500.0).clamp(0.0, 1.0);
             let squeeze = if own { battle.squeeze.max(battle.warp.clamp(0.0, 1.0) * 0.5) } else { rushing };
             if s.state.class == Class::Frigate {
@@ -147,12 +156,12 @@ impl Scene {
                     Some(f) => Some(Trip::Going(battle.opened(&f), battle.fold_left(&f))),
                     None => Some(Trip::Out(s.emerged)).filter(|_| s.emerged < 1.5),
                 };
-                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, s.spin, work_of(trip), [damage, hit]);
+                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, s.spin, work_of(trip), [damage, hit], broken);
                 if let Some(trip) = trip {
                     add_trip(&mut frame, at, s.state.team, trip, own);
                 }
             } else if at.length() < 150.0 + 1500.0 * rushing {
-                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, self.seconds, squeeze, [damage, hit]);
+                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, self.seconds, squeeze, [damage, hit], broken);
             }
             if rushing > 0.0 {
                 let light = team_light(s.state.team).map(|c| (c + 0.5) * 1.6 * rushing);
@@ -270,13 +279,17 @@ impl Scene {
 /// The black hole that a ship carries, and its rings. `turn` is how far those
 /// have gone, in radians, and `work` how hard the hole bends space.
 #[allow(clippy::too_many_arguments)]
-fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, turn: f32, work: f32, state: [f32; 2]) {
+fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, turn: f32, work: f32, state: [f32; 2], broken: u32) {
+    let dead = parts(class, team).iter().enumerate().any(|(i, p)| p.kind == Kind::Drive && broken & 1 << i != 0);
+    // The rings stop, askew.
+    let (turn, work) = if dead { (0.6, 0.0) } else { (turn, work) };
     let light = team_light(team);
     let big = class == Class::Frigate;
     let (at, radius) = if big { (at, frigate(team).core * (1.0 + 1.1 * work)) } else { (at + rot.rotate(FIGHTER_CORE.at), FIGHTER_CORE.radius * (1.0 + 0.5 * work)) };
     // Tilted, so that it is seldom seen edge on.
     let tilt = rot * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), if big { -0.12 } else { -0.5 });
-    frame.holes.push(Hole {
+    if !dead {
+        frame.holes.push(Hole {
         at,
         radius,
         axis: tilt.rotate(vec3(0.0, 1.0, 0.0)),
@@ -286,13 +299,14 @@ fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, tu
         reach: radius * (8.0 + 4.0 * work),
         color: light.map(|c| c * 0.9 + 0.1),
     });
+    }
     let mut ring = |size: f32, turned: Quat| {
         let r = rot * turned;
         frame.rings.push(ShipInstance {
             place: arr(at, size),
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.12 + 0.9 * work],
-            state: [state[0], state[1], 0.0, 0.0],
+            state: [state[0], state[1], 0.0, if dead { -1.0 } else { 0.0 }],
         });
     };
     if !big {
@@ -302,6 +316,9 @@ fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, tu
     for (i, (size, faces, around)) in frigate(team).rings.into_iter().enumerate() {
         let i = i as f32;
         ring(size, Quat::from_axis_angle(around, turn * (0.7 + 0.5 * i) + 0.9 * i) * facing(faces));
+    }
+    if dead {
+        return;
     }
     let c = light.map(|c| (c + 0.1) * (0.08 + 0.35 * work));
     frame.glows.push(Glow { from: arr(at, 46.0), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
@@ -401,34 +418,35 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
 #[allow(clippy::too_many_arguments)]
 fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2]) {
     let light = team_light(team);
-    let part = |pos: Vec3, turn: Quat| {
+    let part = |pos: Vec3, turn: Quat, broken: bool| {
         let r = rot * turn;
         ShipInstance {
             place: arr(at + rot.rotate(pos), 1.0),
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.0],
-            state: [state[0], state[1], 0.0, 0.0],
+            state: [state[0], state[1], 0.0, if broken { -1.0 } else { 0.0 }],
         }
     };
     // 1 when the gun shoots, back to 0 after that many ticks.
     let kick = |fired: Option<u32>, ticks: f32| fired.map_or(0.0, |f| (1.0 - (tick - f as f32).max(0.0) / ticks).max(0.0));
-    let place = |m: &Mount, t: &Turret, pivot: f32, back: f32| {
-        let [house, barrels] = t.rotations(m);
+    let place = |m: &Mount, t: &Turret, pivot: f32, back: f32, broken: bool| {
+        // The barrels of a destroyed one hang down.
+        let [house, barrels] = if broken { Turret { raise: -0.16, ..*t } } else { *t }.rotations(m);
         let to = barrels.rotate(Vec3::FORWARD);
-        (part(m.pos, house), part(m.pos + house.rotate(vec3(0.0, pivot, 0.0)) - to * back, barrels), to)
+        (part(m.pos, house, broken), part(m.pos + house.rotate(vec3(0.0, pivot, 0.0)) - to * back, barrels, broken), to)
     };
     let far = at.length();
     if far < 9000.0 {
-        for (g, m) in guns.heavy.iter().zip(&mounts(team).heavy) {
-            let (house, barrels, _) = place(m, &g.turret, HEAVY_PIVOT, kick(g.fired_at, 70.0).powi(2) * 4.0);
+        for (i, (g, m)) in guns.heavy.iter().zip(&mounts(team).heavy).enumerate() {
+            let (house, barrels, _) = place(m, &g.turret, HEAVY_PIVOT, kick(g.fired_at, 70.0).powi(2) * 4.0, guns.broken.0 & 1 << i != 0);
             frame.turrets[0].push(house);
             frame.turrets[1].push(barrels);
         }
     }
     if far < 3500.0 {
-        for (g, m) in guns.flak.iter().zip(&mounts(team).flak) {
+        for (i, (g, m)) in guns.flak.iter().zip(&mounts(team).flak).enumerate() {
             let heat = kick(g.fired_at, 5.0);
-            let (house, barrels, to) = place(m, &g.turret, FLAK_PIVOT, heat * 0.9);
+            let (house, barrels, to) = place(m, &g.turret, FLAK_PIVOT, heat * 0.9, guns.broken.1 & 1 << i != 0);
             if heat > 0.0 {
                 let end = vec3(barrels.place[0], barrels.place[1], barrels.place[2]) + rot.rotate(to) * 5.8;
                 let c = [5.0, 3.2, 1.4].map(|c| c * heat);
@@ -440,17 +458,40 @@ fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tic
     }
 }
 
+/// Fire and glowing smoke where parts are destroyed, left behind by the ship.
+fn add_damage(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, broken: u32, vel: Vec3) {
+    const PUFFS: usize = 5;
+    let wind = -vel * (1.0 / vel.length().max(20.0));
+    for (i, p) in parts(class, team).iter().enumerate().filter(|(i, _)| broken & 1 << i != 0) {
+        // The place of a black hole is empty.
+        let size = p.radius * if p.kind == Kind::Drive { 0.6 } else { 1.0 };
+        let foot = at + rot.rotate(p.pos);
+        for k in 0..PUFFS {
+            let age = (frame.seconds * 0.7 + k as f32 / PUFFS as f32 + i as f32 * 0.37).fract();
+            let sway = vec3((i * 7 + k * 3) as f32, (i * 5 + k * 11) as f32, (i * 3 + k * 5) as f32) * 1.7;
+            let sway = vec3(sway.x.sin(), sway.y.sin(), sway.z.sin()) * (size * 0.5);
+            let from = foot + sway + wind * (size * 6.0 * age);
+            let heat = (1.0 - age).powi(2);
+            let color = [2.2 * heat + 0.10 * (1.0 - age), 0.8 * heat + 0.09 * (1.0 - age), 0.2 * heat * heat + 0.09 * (1.0 - age), from.x + size];
+            frame.glows.push(Glow { from: arr(from, size * (0.45 + 1.1 * age)), to: arr(from, 1.0), color });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, state: [f32; 2]) {
+fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, state: [f32; 2], broken: u32) {
     let light = team_light(team);
+    let all = || parts(class, team).iter().enumerate();
+    let works = |i: usize| broken & 1 << i == 0;
+    let lit = class == Class::Frigate && all().any(|(i, p)| p.kind == Kind::Drive && works(i));
     let ship = ShipInstance {
         place: arr(at, 1.0),
         rot: [rot.x, rot.y, rot.z, rot.w],
         tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, power],
-        state: [state[0], state[1], if class == Class::Frigate { 0.12 } else { 0.0 }, 0.0],
+        state: [state[0], state[1], if lit { 0.12 } else { 0.0 }, broken as f32],
     };
     let engines: &[(Vec3, f32)] = match class {
-        Class::Fighter => &[(vec3(1.9, 0.15, -6.0), 1.0), (vec3(-1.9, 0.15, -6.0), 1.0)],
+        Class::Fighter => &[(vec3(-1.9, 0.15, -6.0), 1.0), (vec3(1.9, 0.15, -6.0), 1.0)],
         Class::Frigate => &frigate(team).engines,
     };
     match class {
@@ -458,7 +499,9 @@ fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, po
         Class::Frigate => frame.frigates[team as usize].push(ship),
     }
     let back = rot.rotate(vec3(0.0, 0.0, -1.0));
-    for &(p, size) in engines {
+    // In the same order as the parts.
+    let running = all().filter(|(_, p)| p.kind == Kind::Engine).map(|(i, _)| works(i));
+    for (&(p, size), _) in engines.iter().zip(running).filter(|e| e.1) {
         let from = at + rot.rotate(p);
         let c = light.map(|c| (c + 0.1) * (0.2 + 2.2 * power));
         frame.glows.push(Glow {
