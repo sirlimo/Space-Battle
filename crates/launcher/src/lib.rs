@@ -130,7 +130,8 @@ impl Launcher {
     fn last_version(&self) -> Result<Version, String> {
         let offline = |e| match e {
             ureq::Error::StatusCode(code) => format!("GitHub ne donne pas la dernière version (erreur {code})."),
-            _ => "Impossible de joindre GitHub. Vérifie ta connexion internet.".to_string(),
+            // The cause tells a missing connection from a refused certificate.
+            e => format!("Impossible de joindre GitHub. Vérifie ta connexion internet. ({e})"),
         };
         let mut answer = agent(Duration::from_secs(10)).get(&self.last).call().map_err(offline)?;
         let text = answer.body_mut().with_config().limit(10_000).read_to_string().map_err(offline)?;

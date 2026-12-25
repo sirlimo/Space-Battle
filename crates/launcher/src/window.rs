@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: i32 = 480;
-const HEIGHT: i32 = 210;
+const HEIGHT: i32 = 240;
 
 const NIGHT: COLORREF = rgb(9, 13, 26);
 const TROUGH: COLORREF = rgb(30, 40, 66);
@@ -165,13 +165,15 @@ unsafe fn paint(window: HWND) {
         let view = VIEW.lock().unwrap();
         let line = |top, bottom| RECT { left, top: px(top), right, bottom: px(bottom) };
         write(canvas, "SPACE BATTLE", line(26, 70), px(34), true, WHITE);
-        write(canvas, &view.text, line(84, 128), px(17), false, WHITE);
+        // An error can be long; it takes the place of the bar.
+        let bottom = if view.failed { 198 } else { 128 };
+        write(canvas, &view.text, line(84, bottom), px(17), false, WHITE);
         if !view.failed {
             fill(canvas, line(134, 142), TROUGH);
             let end = left + ((right - left) as f32 * view.progress.clamp(0.0, 1.0)) as i32;
             fill(canvas, RECT { right: end, ..line(134, 142) }, CYAN);
         }
-        write(canvas, &view.detail, line(152, 200), px(15), false, if view.failed { CYAN } else { GREY });
+        write(canvas, &view.detail, if view.failed { line(204, 230) } else { line(152, 230) }, px(15), false, if view.failed { CYAN } else { GREY });
 
         BitBlt(screen, 0, 0, area.right, area.bottom, canvas, 0, 0, SRCCOPY);
         SelectObject(canvas, before);
