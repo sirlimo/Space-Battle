@@ -5,7 +5,7 @@ use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Gun, Shown};
-use crate::mesh::{Core, FIGHTER_CORE, FRIGATE_CORE};
+use crate::mesh::{Core, FIGHTER_CORE, FRIGATE_CORE, FRIGATE_RINGS};
 use crate::render::{Camera, Frame, Glow, Hole, ShipInstance};
 
 const DUST: usize = 260;
@@ -56,6 +56,24 @@ impl Scene {
         }
     }
 
+    /// Looks at a frigate alone, to judge its shape: how far around it and above
+    /// it the camera is, in degrees, how far away, and how hard the black hole
+    /// works.
+    pub fn show_frigate(&mut self, view: [f32; 4], dt: f32) -> Frame {
+        self.seconds += dt;
+        let [around, above, far, work] = view;
+        let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), around.to_radians()) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), above.to_radians());
+        self.camera = Camera { pos: Vec3::ZERO, rot: from, fov: 0.7 };
+        let at = from.rotate(Vec3::FORWARD) * far;
+        let mut frame = Frame { seconds: self.seconds, ..Frame::default() };
+        let rot = Quat::IDENTITY;
+        add_ship(&mut frame, at, rot, Class::Frigate, Team::Blue, 0.8, [0.0; 2], WHOLE);
+        add_core(&mut frame, at, rot, Class::Frigate, Team::Blue, 0.8, work);
+        add_rings(&mut frame, at, rot, Team::Blue, self.seconds * (0.3 + 2.0 * work), work, [0.0; 2], WHOLE);
+        add_guns(&mut frame, &Guns::default(), at, rot, Team::Blue, 0.0, [0.0; 2], WHOLE);
+        frame
+    }
+
     /// With no battle, looks slowly around: the background of the menu.
     pub fn drift(&mut self, dt: f32) -> Frame {
         self.seconds += dt;
@@ -68,6 +86,7 @@ impl Scene {
             add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2], WHOLE);
             add_core(&mut frame, inv(p), rot, class, team, 1.0, 0.0);
             if class == Class::Frigate {
+                add_rings(&mut frame, inv(p), rot, team, self.seconds * 0.3, 0.0, [0.0; 2], WHOLE);
                 add_guns(&mut frame, &Guns::default(), inv(p), rot, team, 0.0, [0.0; 2], WHOLE);
             }
         };
@@ -114,6 +133,9 @@ impl Scene {
             if pull.size > 0.9 && (s.state.class == Class::Frigate || at.length() < 150.0 + 1500.0 * rushing) {
                 let folding = s.state.fold.map_or(0.0, |f| battle.opened(&f));
                 add_core(&mut frame, at, s.rot, s.state.class, s.state.team, power, squeeze.max(folding));
+            }
+            if s.state.class == Class::Frigate {
+                add_rings(&mut frame, at, s.rot, s.state.team, s.spin, s.state.fold.map_or(0.0, |f| battle.opened(&f)), [damage, hit], pull);
             }
             if rushing > 0.0 {
                 let light = team_light(s.state.team).map(|c| (c + 0.5) * 1.6 * rushing);
@@ -208,7 +230,7 @@ impl Scene {
         let (offset, k) = match (self.helm, self.cockpit) {
             (true, false) => (vec3(0.0, 85.0, -330.0), 1.0),
             // On the bridge.
-            (true, true) => (vec3(0.0, 38.0, -46.0), 1.0),
+            (true, true) => (vec3(0.0, 38.0, -72.0), 1.0),
             (false, true) => (vec3(0.0, 1.7, 2.0), 1.0),
             (false, false) => (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-14.0 * dt).exp()),
         };
@@ -268,7 +290,8 @@ const WHOLE: Pull = Pull { size: 1.0, stretch: 0.0 };
 /// The black hole that a ship carries; `work` is how hard it bends space.
 fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, work: f32) {
     let Core { at: place, radius } = if class == Class::Frigate { FRIGATE_CORE } else { FIGHTER_CORE };
-    let radius = radius * (1.0 + 0.5 * work);
+    // A frigate's sleeps until it is needed.
+    let radius = radius * (1.0 + if class == Class::Frigate { 1.1 } else { 0.5 } * work);
     let at = at + rot.rotate(place);
     let light = team_light(team);
     // Tilted, so that it is seldom seen edge on.
@@ -278,14 +301,36 @@ fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, po
         radius,
         axis: tilt.rotate(vec3(0.0, 1.0, 0.0)),
         side: tilt.rotate(vec3(1.0, 0.0, 0.0)),
-        disc: 0.28 + 0.2 * power.min(1.5) + 0.6 * work,
+        disc: if class == Class::Frigate { 0.4 + 0.5 * work } else { 0.28 + 0.2 * power.min(1.5) + 0.6 * work },
         ring: 1.5 + 2.0 * work,
         reach: radius * (8.0 + 4.0 * work),
         color: light.map(|c| c * 0.9 + 0.1),
     });
     if class == Class::Frigate {
-        let c = light.map(|c| (c + 0.1) * (0.05 + 0.10 * power + 0.3 * work));
+        let c = light.map(|c| (c + 0.1) * (0.08 + 0.35 * work));
         frame.glows.push(Glow { from: arr(at, 46.0), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
+    }
+}
+
+/// The rings that hold a frigate's black hole, each turning its own way. `turn`
+/// is how far they have gone, in radians.
+fn add_rings(frame: &mut Frame, at: Vec3, rot: Quat, team: Team, turn: f32, work: f32, state: [f32; 2], pull: Pull) {
+    let light = team_light(team);
+    let axis = |x: f32, y: f32, z: f32| vec3(x, y, z).normalized_or(Vec3::FORWARD);
+    // At rest they are flat across the ship, a little apart from each other.
+    let turns = [
+        Quat::from_axis_angle(axis(0.0, 1.0, 0.0), 0.0) * Quat::from_axis_angle(Vec3::FORWARD, turn * 0.6),
+        Quat::from_axis_angle(axis(1.0, 0.0, 0.0), turn + 0.9),
+        Quat::from_axis_angle(axis(0.3, 1.0, 0.0), -turn * 1.4 + 0.7) * Quat::from_axis_angle(axis(1.0, 0.0, 0.0), 0.5),
+    ];
+    for (size, t) in FRIGATE_RINGS.into_iter().zip(turns) {
+        let r = rot * t;
+        frame.rings.push(ShipInstance {
+            place: arr(at + rot.rotate(FRIGATE_CORE.at) * pull.size, size * pull.size),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.12 + 0.9 * work],
+            state: [state[0], state[1], 0.0, 0.0],
+        });
     }
 }
 
@@ -373,12 +418,18 @@ fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, po
         place: arr(at, pull.size),
         rot: [rot.x, rot.y, rot.z, rot.w],
         tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, power],
-        state: [state[0], state[1], if class == Class::Frigate { 0.15 + 0.2 * power } else { 0.0 }, pull.stretch],
+        state: [state[0], state[1], if class == Class::Frigate { 0.12 } else { 0.0 }, pull.stretch],
     };
     let engines: &[(Vec3, f32)] = match class {
         Class::Fighter => &[(vec3(1.9, 0.15, -6.0), 1.0), (vec3(-1.9, 0.15, -6.0), 1.0)],
-        // Its black hole drives it, see `add_core`.
-        Class::Frigate => &[],
+        Class::Frigate => &[
+            (vec3(10.0, 5.0, -149.0), 9.0),
+            (vec3(-10.0, 5.0, -149.0), 9.0),
+            (vec3(10.0, -7.0, -149.0), 9.0),
+            (vec3(-10.0, -7.0, -149.0), 9.0),
+            (vec3(36.0, -1.0, -126.0), 8.0),
+            (vec3(-36.0, -1.0, -126.0), 8.0),
+        ],
     };
     match class {
         Class::Fighter => frame.fighters.push(ship),

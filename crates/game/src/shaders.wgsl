@@ -72,7 +72,7 @@ struct ShipOut {
 }
 
 // Where a frigate carries its black hole, see `FRIGATE_CORE`.
-const CORE = vec3f(0.0, 0.0, -128.0);
+const CORE = vec3f(0.0, 0.0, 0.0);
 
 @vertex
 fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32, s: Ship) -> ShipOut {

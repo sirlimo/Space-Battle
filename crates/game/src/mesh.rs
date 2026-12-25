@@ -29,8 +29,12 @@ pub struct Core {
     /// Of its shadow: what looks black.
     pub radius: f32,
 }
-/// Drives a frigate, in place of engines. Also in `ship_vertex`.
-pub const FRIGATE_CORE: Core = Core { at: vec3(0.0, 0.0, -128.0), radius: 10.0 };
+/// In the middle of a frigate, for its long trips. Also in `ship_vertex`.
+pub const FRIGATE_CORE: Core = Core { at: vec3(0.0, 0.0, 0.0), radius: 5.0 };
+/// Half the length of the gap in the hull around it.
+const FRIGATE_WELL: f32 = 37.0;
+/// The rings that turn around it, from the outer one: their size.
+pub const FRIGATE_RINGS: [f32; 3] = [34.0, 28.0, 22.5];
 /// On the back of a fighter, for its rushes.
 pub const FIGHTER_CORE: Core = Core { at: vec3(0.0, 1.72, -3.3), radius: 0.19 };
 
@@ -272,43 +276,62 @@ pub fn frigate() -> Vec<Vertex> {
     let hull = |w: f32, h: f32, z: f32| {
         vec![vec3(-w, 0.0, z), vec3(-w * 0.55, -h, z), vec3(w * 0.55, -h, z), vec3(w, 0.0, z), vec3(w * 0.6, h, z), vec3(-w * 0.6, h, z)]
     };
-    b.loft(
-        &[hull(17.0, 12.0, -98.0), hull(25.0, 17.0, -90.0), hull(32.0, 19.0, -72.0), hull(30.0, 18.0, -20.0), hull(21.0, 14.0, 70.0), hull(12.0, 9.0, 130.0), hull(4.0, 4.0, 164.0)],
-        HULL,
-        Paint::Plain,
-    );
-    // The black hole's cage: a socket at the stern, and branches around it.
-    b.loft(&[ring(0.0, 0.0, 15.0, 11.0, -97.0, 14), ring(0.0, 0.0, 19.0, 15.0, -103.0, 14)], DARK, Paint::Plain);
-    b.loft(&[ring(0.0, 0.0, 9.0, 7.5, -103.0, 14), ring(0.0, 0.0, 8.0, 6.5, -104.2, 14)], DARK, Paint::Engine);
-    b.branches(
-        FRIGATE_CORE.at,
-        vec3(0.0, 0.0, -1.0),
-        (6, 0.0),
-        &[(-42.0, 20.0, 5.6), (-24.0, 34.0, 5.2), (-4.0, 39.0, 4.4), (15.0, 34.0, 3.6), (29.0, 23.0, 2.6), (37.0, 13.0, 1.2)],
-    );
-    // Tower and bridge.
-    b.loft(&[rect(0.0, 22.0, 12.0, 6.0, -86.0), rect(0.0, 22.0, 11.0, 6.0, -42.0), rect(0.0, 19.0, 7.0, 3.0, -20.0)], PALE, Paint::Plain);
-    b.loft(&[rect(0.0, 31.0, 9.0, 4.0, -80.0), rect(0.0, 31.0, 8.0, 3.5, -56.0)], HULL, Paint::Plain);
-    b.block(vec3(0.0, 31.5, -55.6), vec3(7.0, 1.0, 0.4), [1.0, 0.86, 0.6], Paint::Light);
-    b.block(vec3(0.0, 40.0, -74.0), vec3(0.5, 6.0, 0.5), DARK, Paint::Plain);
+    // Two halves, with a gap between them for the black hole.
+    let well = FRIGATE_WELL;
+    b.loft(&[hull(22.0, 15.0, -140.0), hull(32.0, 19.0, -98.0), hull(31.0, 18.5, -well - 14.0), hull(25.0, 15.0, -well)], HULL, Paint::Plain);
+    b.loft(&[hull(23.0, 14.0, well), hull(27.0, 17.0, well + 13.0), hull(21.0, 14.0, 84.0), hull(12.0, 9.0, 134.0), hull(4.0, 4.0, 164.0)], HULL, Paint::Plain);
+    // Each half ends in a socket, turned to the hole.
+    for s in [-1.0, 1.0] {
+        let z = |d: f32| s * (well + d);
+        b.loft(&[ring(0.0, 0.0, 17.0, 11.5, z(2.0), 16), ring(0.0, 0.0, 14.0, 10.0, z(-2.5), 16)], DARK, Paint::Plain);
+        b.loft(&[ring(0.0, 0.0, 8.5, 6.0, z(1.0), 16), ring(0.0, 0.0, 7.0, 5.0, z(-3.2), 16)], DARK, Paint::Engine);
+        // Claws above and below, which hold the outer ring.
+        for y in [-1.0, 1.0] {
+            b.both_sides(|b, x| {
+                let c = |dy: f32, d: f32, w: f32, h: f32| rect(x * 11.0, y * dy, w, h, z(d));
+                b.loft(&[c(13.0, 9.0, 3.4, 3.0), c(19.5, 0.0, 2.8, 2.4), c(24.0, -7.0, 1.8, 1.5)], PALE, Paint::Plain);
+                b.loft(&[c(24.0, -7.0, 1.8, 1.5), c(26.0, -9.5, 1.3, 1.0)], HULL, Paint::Team);
+            });
+        }
+    }
+    // Tower and bridge, looking over the gap.
+    b.loft(&[rect(0.0, 22.0, 12.0, 6.0, -112.0), rect(0.0, 22.0, 11.0, 6.0, -64.0), rect(0.0, 19.0, 7.0, 3.0, -48.0)], PALE, Paint::Plain);
+    b.loft(&[rect(0.0, 31.0, 9.0, 4.0, -106.0), rect(0.0, 31.0, 8.0, 3.5, -82.0)], HULL, Paint::Plain);
+    b.block(vec3(0.0, 31.5, -81.6), vec3(7.0, 1.0, 0.4), [1.0, 0.86, 0.6], Paint::Light);
+    b.block(vec3(0.0, 40.0, -98.0), vec3(0.5, 6.0, 0.5), DARK, Paint::Plain);
     // Coloured bands across the top.
-    for z in [-85.0, 20.0, 34.0] {
-        b.block(vec3(0.0, if z < 0.0 { 15.5 } else { 15.0 }, z), vec3(13.0, 1.4, 4.0), HULL, Paint::Team);
+    for z in [-128.0, 82.0] {
+        b.block(vec3(0.0, if z < 0.0 { 15.5 } else { 13.2 }, z), vec3(12.0, 1.4, 4.0), HULL, Paint::Team);
     }
     b.both_sides(|b, s| {
-        // Side pods, with a team stripe.
+        // Side beams join the two halves, around the hole.
+        let beam = |x: f32, w: f32, h: f32, z: f32| ring(s * x, -1.0, w, h, z, 8);
         b.loft(
-            &[ring(s * 34.0, -2.0, 4.0, 5.0, -92.0, 8), ring(s * 37.0, -2.0, 8.0, 9.0, -74.0, 8), ring(s * 34.0, -2.0, 5.0, 6.0, -6.0, 8)],
+            &[beam(36.0, 6.0, 7.0, -124.0), beam(37.0, 8.0, 9.0, -94.0), beam(37.0, 7.0, 8.0, -48.0), beam(43.5, 4.5, 6.5, -20.0), beam(44.5, 4.0, 6.0, 0.0), beam(42.5, 4.5, 6.5, 22.0), beam(30.0, 6.0, 7.5, 52.0), beam(22.0, 4.0, 5.0, 82.0)],
             HULL,
             Paint::Plain,
         );
-        b.block(vec3(s * 43.5, -2.0, -66.0), vec3(1.4, 2.4, 16.0), HULL, Paint::Team);
+        b.block(vec3(s * 44.0, -1.0, -84.0), vec3(1.4, 2.4, 20.0), HULL, Paint::Team);
+        // Clamps on the beams.
+        for z in [-17.0, 0.0, 17.0] {
+            b.block(vec3(s * 43.8, -1.0, z), vec3(4.8, 7.4, 2.2), DARK, Paint::Plain);
+            b.block(vec3(s * 40.0, -1.0, z), vec3(0.6, 2.4, 1.0), DARK, Paint::Engine);
+        }
+        b.loft(&[ring(s * 36.0, -1.0, 4.6, 5.4, -125.0, 8), ring(s * 36.0, -1.0, 4.6, 5.4, -123.0, 8)], DARK, Paint::Engine);
+        // Main engines.
+        for (x, y) in [(10.0, 5.0), (10.0, -7.0)] {
+            b.loft(&[ring(s * x, y, 6.6, 5.4, -148.0, 10), ring(s * x, y, 5.6, 4.6, -136.0, 10)], DARK, Paint::Plain);
+            b.loft(&[ring(s * x, y, 5.2, 4.2, -148.6, 10), ring(s * x, y, 5.2, 4.2, -147.0, 10)], DARK, Paint::Engine);
+        }
         // Rows of windows, following the hull inwards towards the bow.
-        for row in 0..3 {
+        for row in 0..2 {
             for i in 0..34 {
-                let z = -70.0 + i as f32 * 4.6;
-                let w = if z < -20.0 { 30.0 + (-20.0 - z) * 0.027 } else { 30.0 - (z + 20.0) * 0.1 };
-                let y = 2.5 + row as f32 * 3.6;
+                let z = -128.0 + i as f32 * 7.0;
+                if z.abs() < well + 14.0 {
+                    continue;
+                }
+                let w = if z < 0.0 { 31.5 - (-z - 98.0).max(0.0) * 0.24 } else { 27.0 - (z - 50.0) * 0.18 };
+                let y = 7.5 + row as f32 * 3.2;
                 let slope = y / 17.0 * 0.42;
                 if (i * 7 + row * 5) % 4 != 0 {
                     b.block(vec3(s * w * (1.0 - slope), y, z), vec3(0.35, 0.5, 1.1), [1.0, 0.86, 0.6], Paint::Light);
@@ -325,20 +348,50 @@ pub fn frigate() -> Vec<Vertex> {
     }
     // Machinery scattered over the hull breaks up the large flat faces.
     for _ in 0..130 {
-        let z = rng.range(-84.0, 100.0);
-        let w = if z < 0.0 { 15.0 } else { 15.0 - z * 0.08 };
+        let z = rng.range(-125.0, 105.0);
         let top = rng.unit() < 0.5;
-        let y = if z < -20.0 { 18.0 } else { 18.0 - (z + 20.0) * 0.05 };
+        let half_wide = if z < 0.0 { 15.0 } else { 13.0 - (z - 50.0).max(0.0) * 0.08 };
+        let across = rng.range(-half_wide, half_wide);
+        if z.abs() < well + 8.0 {
+            continue;
+        }
+        let y = if z < 0.0 { 18.0 - (-z - 98.0).max(0.0) * 0.08 } else { 16.6 - (z - 50.0).max(0.0) * 0.09 };
         let half = vec3(rng.range(0.8, 3.5), rng.range(0.4, 1.3), rng.range(1.0, 6.0));
         let shade = rng.range(0.6, 1.15);
-        b.block(vec3(rng.range(-w, w), if top { y } else { -y }, z), half, HULL.map(|c| c * shade), Paint::Plain);
+        b.block(vec3(across, if top { y } else { -y }, z), half, HULL.map(|c| c * shade), Paint::Plain);
+    }
+    b.out
+}
+
+/// A ring around a frigate's black hole, 1 metre in radius, flat across the
+/// ship's axis.
+pub fn core_ring() -> Vec<Vertex> {
+    const PARTS: usize = 48;
+    let mut b = Builder::default();
+    let place = |k: f32, r: f32, z: f32| {
+        let a = k / PARTS as f32 * std::f32::consts::TAU;
+        vec3(a.cos() * r, a.sin() * r, z)
+    };
+    let slice = |k: f32, inner: f32, outer: f32, half: f32| vec![place(k, inner, -half), place(k, outer, -half * 0.7), place(k, outer, half * 0.7), place(k, inner, half)];
+    for i in 0..PARTS {
+        let k = i as f32;
+        // Plates with a groove between them, on a thinner hoop.
+        let paint = if i % 12 < 2 { Paint::Team } else { Paint::Plain };
+        let color = if i % 2 == 0 { PALE } else { HULL };
+        b.loft(&[slice(k + 0.08, 0.93, 1.0, 0.055), slice(k + 0.92, 0.93, 1.0, 0.055)], color, paint);
+        b.loft(&[slice(k, 0.945, 0.985, 0.035), slice(k + 1.0, 0.945, 0.985, 0.035)], DARK, Paint::Plain);
+        // A bright thread on the inside.
+        b.loft(&[slice(k, 0.92, 0.935, 0.012), slice(k + 1.0, 0.92, 0.935, 0.012)], DARK, Paint::Engine);
+        if i % 12 == 6 {
+            b.loft(&[slice(k - 0.6, 0.90, 1.035, 0.085), slice(k + 1.6, 0.90, 1.035, 0.085)], DARK, Paint::Plain);
+        }
     }
     b.out
 }
 
 const SLICES: usize = 56;
 const SIDES: usize = 40;
-const STERN: f32 = -166.0;
+const STERN: f32 = -156.0;
 const BOW: f32 = 170.0;
 
 /// A frigate's shield: a skin that follows its shape from close by.
@@ -376,6 +429,14 @@ impl Shield {
                     let a = k as f32 / 24.0 * std::f32::consts::TAU;
                     cover(m.pos + vec3(a.cos() * wide, up, a.sin() * wide));
                 }
+            }
+        }
+        // And around the rings.
+        for i in 0..=36 {
+            for k in 0..80 {
+                let (z, a) = ((i as f32 / 18.0 - 1.0) * 35.0, k as f32 / 80.0 * std::f32::consts::TAU);
+                let r = (36.0f32 * 36.0 - z * z).sqrt();
+                cover(vec3(a.cos() * r, a.sin() * r, z));
             }
         }
         // Spread the bumps to their neighbours, then smooth them.
@@ -450,8 +511,8 @@ mod tests {
         let s = Shield::new();
         let r = |x: f32, y: f32, z: f32| { let p = s.touch(vec3(x, y, z)); p.x.hypot(p.y) };
         // Thin at the bow, wide over the pods, high over the tower.
-        println!("bow {:.0}, side {:.0}, tower {:.0}, belly {:.0}", r(1.0, 0.0, 160.0), r(1.0, 0.0, -66.0), r(0.0, 1.0, -68.0), r(0.0, -1.0, -20.0));
-        assert!(r(1.0, 0.0, 160.0) < 20.0 && r(1.0, 0.0, -66.0) > 44.0 && r(0.0, 1.0, -68.0) > 36.0 && r(0.0, -1.0, -20.0) < 32.0);
+        println!("bow {:.0}, side {:.0}, tower {:.0}, belly {:.0}", r(1.0, 0.0, 160.0), r(1.0, 0.0, -90.0), r(0.0, 1.0, -92.0), r(0.0, -1.0, -80.0));
+        assert!(r(1.0, 0.0, 160.0) < 20.0 && r(1.0, 0.0, -90.0) > 44.0 && r(0.0, 1.0, -92.0) > 36.0 && r(0.0, -1.0, -80.0) < 32.0);
         // Hardly any of the hull sticks out.
         let hull = frigate();
         let out = hull.iter().filter(|v| v.pos[1] < 37.0 && v.pos[0].hypot(v.pos[1]) > r(v.pos[0], v.pos[1], v.pos[2]) + 1.0).count();

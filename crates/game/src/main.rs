@@ -39,11 +39,14 @@ const MAX_PLAYERS: usize = 40;
 const FRIGATE_SHARE: usize = 30;
 
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
-/// `--autopilot` to fly without anyone at the controls.
+/// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
+/// shows a frigate alone.
 #[derive(Default)]
 struct Arguments {
     start: Option<Start>,
     autopilot: bool,
+    /// Shows only a frigate, see `Scene::show_frigate`.
+    model: Option<[f32; 4]>,
 }
 
 enum Start {
@@ -60,6 +63,11 @@ fn arguments() -> Arguments {
             "--solo" => out.start = Some(Start::Alone),
             "--host" => out.start = Some(Start::Host),
             "--join" => out.start = args.next().map(Start::Join),
+            "--model" => {
+                let list = args.next().unwrap_or_default();
+                let mut numbers = list.split(',').filter_map(|n| n.parse().ok());
+                out.model = Some([40.0, 20.0, 420.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
+            }
             "--autopilot" => out.autopilot = true,
             _ => {}
         }
@@ -413,7 +421,10 @@ impl App {
                 self.scene.zoomed = self.controls.keys.precise && !g.paused;
                 self.scene.build(&g.battle, dt)
             },
-            _ => self.scene.drift(dt),
+            _ => match self.arguments.model {
+                Some(view) => self.scene.show_frigate(view, dt),
+                None => self.scene.drift(dt),
+            },
         };
         if let Some(s) = &mut self.sounds {
             let mut noises = Vec::new();
@@ -436,6 +447,7 @@ impl App {
         let out = screen.egui.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             match game {
+                None if self.arguments.model.is_some() => {}
                 None => choice = hud::menu(ctx, menu, settings),
                 Some(g) if g.battle.me().is_none() => leave = hud::waiting(ctx),
                 Some(g) => {
@@ -513,9 +525,10 @@ impl ApplicationHandler for App {
         if self.screen.is_some() {
             return;
         }
+        let size = if self.arguments.model.is_some() { (1920.0, 1080.0) } else { (1280.0, 720.0) };
         let attributes = Window::default_attributes()
             .with_title("Space Battle")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("no window"));
         let renderer = match Renderer::new(window.clone()) {
             Ok(r) => r,

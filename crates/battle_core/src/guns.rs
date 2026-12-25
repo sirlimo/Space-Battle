@@ -42,27 +42,27 @@ const fn mount(x: f32, y: f32, z: f32, arc: (f32, f32)) -> Mount {
 /// Each row stands higher than the one ahead, to shoot over it. Those side by
 /// side do not turn towards each other.
 pub const HEAVY_MOUNTS: [Mount; HEAVY] = [
-    mount(-8.5, 13.8, 84.0, (-2.4, 0.35)),
-    mount(8.5, 13.8, 84.0, (-0.35, 2.4)),
-    mount(-9.5, 19.5, 34.0, (-2.4, 0.35)),
-    mount(9.5, 19.5, 34.0, (-0.35, 2.4)),
+    mount(-8.5, 12.6, 100.0, (-2.4, 0.35)),
+    mount(8.5, 12.6, 100.0, (-0.35, 2.4)),
+    mount(-9.5, 19.0, 60.0, (-2.4, 0.35)),
+    mount(9.5, 19.0, 60.0, (-0.35, 2.4)),
 ];
 
 const HALF_TURN: f32 = std::f32::consts::PI;
 const ROUND: (f32, f32) = (-HALF_TURN, HALF_TURN);
 pub const FLAK_MOUNTS: [Mount; FLAK] = [
-    mount(-15.5, 18.0, -78.0, ROUND),
-    mount(15.5, 18.0, -78.0, ROUND),
-    mount(-5.0, 35.0, -66.0, ROUND),
-    mount(5.0, 35.0, -66.0, ROUND),
-    mount(-11.5, 16.0, 59.0, ROUND),
-    mount(11.5, 16.0, 59.0, ROUND),
-    mount(-13.0, -18.5, -76.0, ROUND),
-    mount(13.0, -18.5, -76.0, ROUND),
-    mount(-13.0, -18.0, -28.0, ROUND),
-    mount(13.0, -18.0, -28.0, ROUND),
-    mount(-8.0, -15.0, 36.0, ROUND),
-    mount(8.0, -15.0, 36.0, ROUND),
+    mount(-15.5, 18.0, -106.0, ROUND),
+    mount(15.5, 18.0, -106.0, ROUND),
+    mount(-5.0, 35.0, -90.0, ROUND),
+    mount(5.0, 35.0, -90.0, ROUND),
+    mount(-9.5, 13.8, 79.0, ROUND),
+    mount(9.5, 13.8, 79.0, ROUND),
+    mount(-13.0, -18.5, -105.0, ROUND),
+    mount(13.0, -18.5, -105.0, ROUND),
+    mount(-13.0, -18.0, -58.0, ROUND),
+    mount(13.0, -18.0, -58.0, ROUND),
+    mount(-8.0, -16.0, 60.0, ROUND),
+    mount(8.0, -16.0, 60.0, ROUND),
 ];
 
 impl Mount {

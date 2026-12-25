@@ -39,6 +39,8 @@ pub struct Shown {
     /// which it can fold space again.
     pub emerged: f32,
     pub fold_ready: u32,
+    /// How far its rings have turned, in radians.
+    pub spin: f32,
     rushing: bool,
 }
 
@@ -502,6 +504,8 @@ impl Battle {
                 self.died_at = None;
             }
             let (mut emerged, mut fold_ready, was_rushing) = old.as_ref().map_or((NOT_YET, 0, false), |o| (o.emerged + dt, o.fold_ready, o.rushing));
+            let work = state.fold.filter(|_| state.alive()).map_or(0.0, |f| self.opened(&f));
+            let spin = old.as_ref().map_or(0.0, |o| o.spin) + dt * (0.3 + 4.0 * work * work);
             let before = old.as_ref().and_then(|o| o.state.fold);
             if before != state.fold {
                 if let Some(f) = before {
@@ -553,7 +557,7 @@ impl Battle {
                     self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
                 }
             }
-            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, fold_ready, rushing };
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, fold_ready, spin, rushing };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
