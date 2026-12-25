@@ -230,7 +230,7 @@ impl Scene {
         let (offset, k) = match (self.helm, self.cockpit) {
             (true, false) => (vec3(0.0, 85.0, -330.0), 1.0),
             // On the bridge.
-            (true, true) => (vec3(0.0, 44.0, -76.0), 1.0),
+            (true, true) => (vec3(0.0, 37.0, -76.0), 1.0),
             (false, true) => (vec3(0.0, 1.7, 2.0), 1.0),
             (false, false) => (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-14.0 * dt).exp()),
         };
@@ -317,18 +317,15 @@ fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, po
 fn add_rings(frame: &mut Frame, at: Vec3, rot: Quat, team: Team, turn: f32, work: f32, state: [f32; 2], pull: Pull) {
     let light = team_light(team);
     let axis = |x: f32, y: f32, z: f32| vec3(x, y, z).normalized_or(Vec3::FORWARD);
-    // Laid in the mouth of the tunnel, facing out.
-    let faces_out = Quat::from_axis_angle(axis(0.0, 1.0, 0.0), std::f32::consts::FRAC_PI_2);
+    // The large one spins flat in the tunnel, the small one tumbles inside it.
     let turns = [
-        Quat::from_axis_angle(axis(1.0, 0.0, 0.0), turn * 0.7) * faces_out,
-        Quat::from_axis_angle(axis(1.0, 0.0, 0.0), -turn * 0.7) * faces_out,
+        Quat::from_axis_angle(axis(1.0, 0.0, 0.0), turn * 0.7) * Quat::from_axis_angle(axis(0.0, 1.0, 0.0), std::f32::consts::FRAC_PI_2),
         Quat::from_axis_angle(axis(0.0, 1.0, 0.25), turn + 0.9),
-        Quat::from_axis_angle(axis(0.0, 0.3, 1.0), -turn * 1.4 + 0.5) * Quat::from_axis_angle(axis(0.0, 1.0, 0.0), 1.1),
     ];
-    for ((side, size), t) in FRIGATE_RINGS.into_iter().zip(turns) {
+    for (size, t) in FRIGATE_RINGS.into_iter().zip(turns) {
         let r = rot * t;
         frame.rings.push(ShipInstance {
-            place: arr(at + rot.rotate(FRIGATE_CORE.at + vec3(side, 0.0, 0.0)) * pull.size, size * pull.size),
+            place: arr(at + rot.rotate(FRIGATE_CORE.at) * pull.size, size * pull.size),
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.12 + 0.9 * work],
             state: [state[0], state[1], 0.0, 0.0],
@@ -425,12 +422,12 @@ fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, po
     let engines: &[(Vec3, f32)] = match class {
         Class::Fighter => &[(vec3(1.9, 0.15, -6.0), 1.0), (vec3(-1.9, 0.15, -6.0), 1.0)],
         Class::Frigate => &[
-            (vec3(10.0, 5.5, -151.0), 9.0),
-            (vec3(-10.0, 5.5, -151.0), 9.0),
-            (vec3(10.0, -7.0, -151.0), 9.0),
-            (vec3(-10.0, -7.0, -151.0), 9.0),
-            (vec3(31.0, -2.0, -130.0), 8.0),
-            (vec3(-31.0, -2.0, -130.0), 8.0),
+            (vec3(9.0, 5.2, -151.0), 9.0),
+            (vec3(-9.0, 5.2, -151.0), 9.0),
+            (vec3(9.0, -5.6, -151.0), 9.0),
+            (vec3(-9.0, -5.6, -151.0), 9.0),
+            (vec3(29.0, -1.0, -130.0), 7.0),
+            (vec3(-29.0, -1.0, -130.0), 7.0),
         ],
     };
     match class {
