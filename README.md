@@ -14,6 +14,8 @@ sur un moteur maison écrit en Rust.
   peut s'ajouter à côté en suivant `link.rs`.
 - `crates/game` : la fenêtre, l'affichage (wgpu), le son (kira), les menus (egui).
 - `crates/loadtest` : test de charge avec des joueurs simulés.
+- `crates/launcher` : le lanceur donné aux joueurs, qui installe la dernière version
+  publiée puis démarre le jeu.
 
 ## Lancer
 
@@ -28,6 +30,28 @@ Version Windows depuis Linux (il faut `mingw-w64`) :
 ```sh
 cargo build --profile dist --target x86_64-pc-windows-gnu -p game
 ```
+
+## Publier une version
+
+```sh
+outils/publier.sh 0.12 SpaceBattle-0.12-windows.zip
+```
+
+L'archive contient `SpaceBattle/space-battle.exe`. Le script la dépose sur la branche
+`versions`, où tous les lanceurs la prennent à leur prochaine ouverture (quelques minutes
+d'attente possibles, le temps que GitHub rafraîchisse son cache).
+
+Le lanceur installe le jeu dans `%LOCALAPPDATA%\SpaceBattle`. Sans connexion, il démarre la
+version déjà installée. Il ne se met pas à jour lui-même : l'adresse de `version.txt`
+(`LAST` dans `crates/launcher/src/lib.rs`) ne doit donc pas changer. Pour le fabriquer :
+
+```sh
+cargo build --profile dist --target x86_64-pc-windows-gnu -p launcher
+```
+
+`SPACE_BATTLE_LAST`, donnée à la compilation, remplace cette adresse pour les essais.
+
+## Options
 
 Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot`.
 
