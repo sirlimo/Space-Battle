@@ -7,6 +7,8 @@ struct Scene {
     lens: vec4f,
     // Direction of the sun.
     sun: vec4f,
+    // Where the player rushes, and at what share of the speed of light.
+    rush: vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 
@@ -54,7 +56,7 @@ struct Ship {
     @location(4) place: vec4f, // position, scale
     @location(5) rot: vec4f,
     @location(6) tint: vec4f,  // team colour, engine power
-    @location(7) state: vec4f, // damage, recent hit
+    @location(7) state: vec4f, // damage, recent hit, light of its black hole, stretch
 }
 struct ShipOut {
     @builtin(position) clip: vec4f,
@@ -65,12 +67,20 @@ struct ShipOut {
     @location(4) @interpolate(flat) kind: f32,
     @location(5) @interpolate(flat) power: f32,
     @location(6) @interpolate(flat) state: vec4f,
+    @location(7) to_core: vec3f,
+    @location(8) @interpolate(flat) lit: vec3f,
 }
+
+// Where a frigate carries its black hole, see `FRIGATE_CORE`.
+const CORE = vec3f(0.0, 0.0, -128.0);
 
 @vertex
 fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32, s: Ship) -> ShipOut {
     var o: ShipOut;
-    o.at = turn(s.rot, pos * s.place.w) + s.place.xyz;
+    // Close to a black hole, tides pull a ship longer and thinner.
+    let pulled = vec3f(pos.xy / sqrt(1.0 + s.state.w), pos.z * (1.0 + s.state.w));
+    o.at = turn(s.rot, pulled * s.place.w) + s.place.xyz;
+    o.to_core = turn(s.rot, CORE - pos);
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
     o.color = select(color, s.tint.rgb, kind == 1.0 || kind == 2.0);
@@ -78,16 +88,20 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
     o.kind = kind;
     o.power = s.tint.a;
     o.state = s.state;
+    o.lit = mix(s.tint.rgb, vec3f(1.0), 0.25);
     return o;
 }
+
+// Kept with the image, for `lens`. 0 is infinitely far.
+fn nearness(at: vec3f) -> f32 { return 1.0 / max(length(at), 0.01); }
 
 @fragment
 fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     if i.kind == 2.0 {
-        return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), 1.0);
+        return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), nearness(i.at));
     }
     if i.kind == 3.0 {
-        return vec4f(i.color * 2.2, 1.0);
+        return vec4f(i.color * 2.2, nearness(i.at));
     }
     let n = normalize(i.normal);
     let eye = normalize(-i.at);
@@ -101,7 +115,12 @@ fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - burnt);
     c += vec3f(0.25, 0.4, 0.7) * rim * 0.18;
     c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.8;
-    return vec4f(c, 1.0);
+    if i.state.z > 0.0 {
+        // Lit by the matter around the hole.
+        let d = length(i.to_core);
+        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d + 500.0);
+    }
+    return vec4f(c, nearness(i.at));
 }
 
 // How near a point is to the edge of a honeycomb cell, 0 to 1.
@@ -155,11 +174,47 @@ fn stars(d: vec3f, scale: f32, rarity: f32) -> vec3f {
     return light * mix(vec3f(1.0, 0.75, 0.55), vec3f(0.65, 0.8, 1.0), h.z);
 }
 
+// Stars that go by, drawn out by the speed.
+fn streaks(d: vec3f, fast: f32) -> vec3f {
+    let n = scene.rush.xyz;
+    let a = normalize(cross(n, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+    let around = atan2(dot(d, cross(n, a)), dot(d, a)) / 6.2831853 + 0.5;
+    let along = dot(d, n);
+    let off = sqrt(max(1.0 - along * along, 0.0));
+    // Constant speed in this measure is a constant speed past the ship.
+    let depth = along / max(off, 0.02);
+    var c = vec3f(0.0);
+    for (var k = 0; k < 3; k++) {
+        let lanes = 90.0 + 70.0 * f32(k);
+        let lane = floor(around * lanes);
+        let h = hash(vec3f(lane, f32(k) * 7.0, 3.0));
+        let across = abs(fract(around * lanes) - 0.5) * 2.0;
+        let period = 5.0 + 9.0 * h.y;
+        let t = fract((depth + scene.lens.w * (7.0 + 9.0 * h.z)) / period + h.x);
+        let line = smoothstep(0.62, 0.9, t) * smoothstep(1.0, 0.97, t);
+        c += mix(vec3f(0.55, 0.75, 1.0), vec3f(1.0), h.z) * line * smoothstep(0.9, 0.1, across) * step(0.35, h.x);
+    }
+    return c * fast * fast * 0.45 * smoothstep(0.02, 0.16, off);
+}
+
 const PLANET = vec3f(-0.62, -0.30, 0.72);
 
 @fragment
 fn sky_fragment(i: SkyOut) -> @location(0) vec4f {
-    let d = normalize(i.ray);
+    let seen = normalize(i.ray);
+    var d = seen;
+    var shift = vec3f(1.0);
+    let fast = scene.rush.w;
+    if fast > 0.001 {
+        // Relativity: at such speeds light seems to come more from ahead, bluer
+        // and brighter there, redder and dimmer behind.
+        let ahead = dot(seen, scene.rush.xyz);
+        let real = (ahead - fast) / (1.0 - fast * ahead);
+        let aside = seen - scene.rush.xyz * ahead;
+        d = normalize(scene.rush.xyz * real + aside / max(length(aside), 0.0001) * sqrt(max(1.0 - real * real, 0.0)));
+        let doppler = sqrt(1.0 - fast * fast) / (1.0 - fast * ahead);
+        shift = min(pow(vec3f(doppler), vec3f(0.5, 1.0, 1.7)), vec3f(1.8, 2.3, 3.2));
+    }
     let sun = dot(d, scene.sun.xyz);
     var c = vec3f(0.004, 0.006, 0.012);
     c += stars(d, 90.0, 0.93) + stars(d, 190.0, 0.95) * 0.5;
@@ -187,7 +242,9 @@ fn sky_fragment(i: SkyOut) -> @location(0) vec4f {
     if !hidden {
         c += vec3f(1.0, 0.92, 0.78) * (smoothstep(0.99945, 0.99965, sun) * 30.0 + pow(max(sun, 0.0), 900.0) * 1.6 + pow(max(sun, 0.0), 40.0) * 0.10);
     }
-    return vec4f(c, 1.0);
+    c *= shift;
+    if fast > 0.001 { c += streaks(seen, fast) * shift; }
+    return vec4f(c, 0.0);
 }
 
 // ---- Glows: shots, engines, explosions, dust
@@ -266,6 +323,126 @@ fn full_vertex(@builtin(vertex_index) n: u32) -> Full {
     o.clip = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
     o.uv = vec2f(p.x, 1.0 - p.y);
     return o;
+}
+
+// ---- Black holes
+
+struct Hole {
+    place: vec4f,  // from the camera, in its axes; radius of the shadow
+    axis: vec4f,   // of the matter turning around it; how bright that is
+    side: vec4f,   // any direction across the axis; how far light may bend
+    color: vec4f,  // light of that matter; strength of the ring of light
+}
+struct Holes {
+    view: vec4f,   // horizontal and vertical scale, seconds, how many
+    list: array<Hole, 24>,
+}
+@group(0) @binding(4) var<uniform> holes: Holes;
+
+// Follows a ray of light around a hole, step by step, and gathers what the
+// matter turning around it shines: its light, then the share of what is behind
+// that still shows. Lengths are in Schwarzschild radii; the shadow of a hole is
+// 2.6 of them wide.
+fn orbit(from_: vec3f, dir: vec3f, hole: Hole) -> vec4f {
+    let axis = hole.axis.xyz;
+    var p = from_ + dir * max(-dot(from_, dir) - 9.0, 0.0);
+    var v = dir;
+    let turn_ = cross(p, v);
+    let momentum = dot(turn_, turn_);
+    var light = vec3f(0.0);
+    var clear = 1.0;
+    var above = dot(p, axis);
+    for (var i = 0; i < 60; i++) {
+        let r = length(p);
+        if r < 1.02 || (r > 9.2 && dot(p, v) > 0.0) { break; }
+        let step_ = clamp(0.16 * r, 0.08, 1.2);
+        v -= p * (1.5 * momentum / pow(r, 5.0) * step_);
+        let next = p + v * step_;
+        let after = dot(next, axis);
+        if above * after < 0.0 {
+            let q = mix(p, next, above / (above - after));
+            let far = length(q);
+            if far > 2.3 && far < 7.2 {
+                let edge = smoothstep(2.3, 3.0, far) * smoothstep(7.2, 4.6, far);
+                // Matter near the hole turns at a good share of the speed of
+                // light: brighter on the side that comes to us. Climbing away
+                // from the hole costs light some of its energy.
+                let speed = sqrt(0.5 / far);
+                let towards = dot(cross(axis, q) / far, -normalize(v));
+                let shift = sqrt(max(1.0 - 1.5 / far, 0.02)) / (1.0 - speed * towards);
+                let heat = pow(3.0 / far, 0.75) * shift;
+                let a = atan2(dot(q, cross(axis, hole.side.xyz)), dot(q, hole.side.xyz)) - holes.view.z * 1.6;
+                let grain = 0.45 + 1.1 * noise(vec3f(cos(a) * 2.5, sin(a) * 2.5, far * 3.4)) * noise(vec3f(cos(a) * 1.2, sin(a) * 1.2, far * 9.0 + 5.0)) * 2.0;
+                let tone = mix(hole.color.rgb, vec3f(1.0, 0.96, 0.9), clamp(heat * 1.1 - 0.45, 0.0, 0.85));
+                light += clear * tone * edge * grain * heat * heat * heat * 3.2 * hole.axis.w;
+                clear *= 1.0 - 0.8 * edge * min(grain, 1.0);
+            }
+        }
+        p = next;
+        above = after;
+    }
+    return vec4f(light, clear);
+}
+
+fn on_screen(p: vec3f) -> vec2f { return p.xy / max(p.z, 0.001) * holes.view.xy; }
+
+// Bends the finished image around black holes. The image keeps how near each
+// point is, so that what stands before a hole is left alone, and that light
+// from far behind it bends more than light from just behind, as it should.
+@fragment
+fn lens(i: Full) -> @location(0) vec4f {
+    let here = textureSampleLevel(image, smooth_, i.uv, 0.0);
+    let flat_ = vec2f(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    let dir = normalize(vec3f(flat_ / holes.view.xy, 1.0));
+    let pixel = 2.0 / (holes.view.y * f32(textureDimensions(image).y));
+    var light = vec3f(0.0);
+    var clear = 1.0;
+    var moved = vec2f(0.0);
+    var front = 0.0;
+    var most_moved = -1.0;
+    for (var k = 0; k < i32(holes.view.w); k++) {
+        let hole = holes.list[k];
+        let r = hole.place.w;
+        let along = dot(hole.place.xyz, dir);
+        if along <= 0.0 { continue; }
+        let foot = dir * along;
+        let off = foot - hole.place.xyz;
+        let miss = length(off);
+        if miss > hole.side.w || here.a * along > 1.0 { continue; }
+        let dot_ = along * pixel;
+        if hole.axis.w > 0.0 && miss < r * 3.2 && r > dot_ * 0.8 {
+            let scale = 2.598 / r;
+            let seen = orbit(-hole.place.xyz * scale, dir, hole);
+            light += clear * seen.rgb;
+            clear *= seen.a;
+        }
+        // Light that went around the hole before it left.
+        let width = 0.035 + dot_ / r;
+        let ring = exp(-pow((miss / r - 1.03) / width, 2.0)) * 0.05 / width;
+        light += clear * mix(hole.color.rgb, vec3f(1.0), 0.6) * ring * hole.color.a;
+        clear *= smoothstep(r - dot_, r + dot_, miss);
+        // The deflection of light by a mass: 2 Rs / b. Here as a distance
+        // across the hole, for a source this far behind it.
+        let behind = select(1.0 / max(here.a, 0.00001) - along, 1e6, here.a < 0.00002);
+        let depth = along * behind / (along + behind);
+        let fade = 1.0 - pow(miss / hole.side.w, 2.0);
+        let most = hole.side.w * 0.3;
+        let bend = min(0.77 * r * depth, most * most) * fade * fade;
+        let source = miss - bend / max(miss, r * 0.5);
+        let shift = on_screen(hole.place.xyz + off / max(miss, 0.0001) * source) - on_screen(foot);
+        moved += shift;
+        if length(shift) > most_moved {
+            most_moved = length(shift);
+            front = 1.0 / along;
+        }
+    }
+    var c = here;
+    if front > 0.0 {
+        c = textureSampleLevel(image, smooth_, i.uv + moved * vec2f(0.5, -0.5), 0.0);
+        // What stands before the hole has no image behind it.
+        if c.a > front { c = here; }
+    }
+    return vec4f(light + clear * c.rgb, 1.0);
 }
 
 fn blur(uv: vec2f, spread: f32) -> vec3f {

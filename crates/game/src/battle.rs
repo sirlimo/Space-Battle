@@ -9,9 +9,9 @@ use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED,
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
-    AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
+    AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_REST, FOLD_TICKS, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
 };
-use battle_core::state::{NetState, Pilot, unpack_dir};
+use battle_core::state::{Fold, NetState, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
 
 use crate::mesh::Shield;
@@ -35,6 +35,21 @@ pub struct Shown {
     pub exposure: f32,
     /// Where its shield was hit lately, oldest first.
     pub impacts: VecDeque<Impact>,
+    /// For frigates: seconds since it came out of a fold, and the tick from
+    /// which it can fold space again.
+    pub emerged: f32,
+    pub fold_ready: u32,
+    rushing: bool,
+}
+
+/// A fold that closes.
+pub struct Mouth {
+    pub pos: Vec3,
+    pub team: Team,
+    pub age: f32,
+    pub life: f32,
+    /// 1 for a frigate.
+    pub size: f32,
 }
 
 /// Something that a shield has just stopped.
@@ -122,6 +137,10 @@ pub enum Noise {
     Kill,
     Launch(f32),
     Order,
+    /// Space starts to fold, and a ship comes out.
+    Fold(Vec3),
+    Emerge(Vec3),
+    Rush,
 }
 
 pub struct Battle {
@@ -134,6 +153,7 @@ pub struct Battle {
     pub ships: Vec<Option<Shown>>,
     pub tracers: Vec<Tracer>,
     pub blasts: Vec<Blast>,
+    pub mouths: Vec<Mouth>,
     pub noises: Vec<Noise>,
     /// Difference between where the player's ship was drawn and where the host
     /// says it is, removed little by little.
@@ -150,6 +170,9 @@ pub struct Battle {
     /// Thrust gathered by braking, see `Body::charge`.
     pub charge: f32,
     launching: bool,
+    /// See `Body::warp` and `Body::squeeze`.
+    pub warp: f32,
+    pub squeeze: f32,
     pub since_i_hit: f32,
     pub since_im_hit: f32,
     pub since_kill: f32,
@@ -170,6 +193,7 @@ impl Battle {
             ships: Vec::new(),
             tracers: Vec::new(),
             blasts: Vec::new(),
+            mouths: Vec::new(),
             noises: Vec::new(),
             pos_offset: Vec3::ZERO,
             rot_offset: Quat::IDENTITY,
@@ -181,6 +205,8 @@ impl Battle {
             died_at: None,
             charge: 0.0,
             launching: false,
+            warp: 0.0,
+            squeeze: 0.0,
             since_i_hit: NOT_YET,
             since_im_hit: NOT_YET,
             since_kill: NOT_YET,
@@ -208,6 +234,19 @@ impl Battle {
     pub fn squad(&self) -> [Option<(usize, &Shown)>; SQUAD] {
         let ids = self.view.own().map_or([NO_TARGET; SQUAD], |o| o.squad);
         ids.map(|id| Some((id as usize, self.ships.get(id as usize)?.as_ref()?)))
+    }
+    /// Seconds before a ship comes out of this fold.
+    pub fn fold_left(&self, fold: &Fold) -> f32 {
+        let now = self.view.tick;
+        fold.arrival(now).saturating_sub(now) as f32 * DT
+    }
+    /// How far open it is, 0 to 1.
+    pub fn opened(&self, fold: &Fold) -> f32 {
+        (1.0 - self.fold_left(fold) / (FOLD_TICKS as f32 * DT)).clamp(0.0, 1.0)
+    }
+    /// Seconds before the player's frigate can fold space again.
+    pub fn fold_rest(&self) -> f32 {
+        self.me().map_or(0.0, |m| m.fold_ready.saturating_sub(self.view.tick) as f32 * DT)
     }
     /// Seconds before the player gets a new ship.
     pub fn respawn_in(&self) -> f32 {
@@ -267,6 +306,15 @@ impl Battle {
             self.noises.push(Noise::Launch(charge));
         }
         (self.charge, self.launching) = (charge, launching);
+        let warp = self.view.predict().map_or((0.0, 0.0), |p| (p.body.warp, p.body.squeeze()));
+        if warp.0 > 0.0 && self.warp <= 0.0 {
+            self.noises.push(Noise::Rush);
+        }
+        (self.warp, self.squeeze) = warp;
+        self.mouths.retain_mut(|m| {
+            m.age += dt;
+            m.age < m.life
+        });
         self.show_ships(dt);
         self.move_tracers(dt);
         self.blasts.retain_mut(|b| {
@@ -288,10 +336,10 @@ impl Battle {
 
     fn my_shots(&mut self, input: Input) {
         let Some(me) = self.me() else { return };
-        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || me.state.hp[2] == 0 {
+        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || me.state.hp[2] == 0 || self.warp > 0.0 {
             return;
         }
-        let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
+        let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
         let team = me.state.team;
         self.next_shot = self.ticks + Class::Fighter.specs().fire_ticks;
         self.noises.push(Noise::MyShot);
@@ -412,8 +460,8 @@ impl Battle {
             let (mut pos, mut vel, mut rot) = (state.position() + state.velocity() * self.clock, state.velocity(), state.rotation());
             if id == mine && state.alive() {
                 let b = predicted.body;
-                vel = b.vel;
-                pos = b.pos + b.vel * self.clock + self.pos_offset;
+                vel = b.velocity();
+                pos = b.pos + vel * self.clock + self.pos_offset;
                 rot = (self.rot_offset * b.rot * Quat::from_scaled_axis(b.spin * self.clock)).normalized();
             }
             let mut old = self.ships[id].take();
@@ -424,7 +472,10 @@ impl Battle {
                     if id != mine {
                         let k = 1.0 - (-12.0 * dt).exp();
                         let moved = o.pos + o.vel * dt;
-                        pos = moved + (pos - moved) * k;
+                        // Out of a fold, a ship is there at once.
+                        if (pos - moved).length() < 500.0 {
+                            pos = moved + (pos - moved) * k;
+                        }
                         rot = blend(o.rot, rot, k);
                     }
                     if state.hp.iter().zip(o.state.hp).any(|(new, old)| *new < old) {
@@ -449,6 +500,32 @@ impl Battle {
             }
             if id == mine && state.alive() {
                 self.died_at = None;
+            }
+            let (mut emerged, mut fold_ready, was_rushing) = old.as_ref().map_or((NOT_YET, 0, false), |o| (o.emerged + dt, o.fold_ready, o.rushing));
+            let before = old.as_ref().and_then(|o| o.state.fold);
+            if before != state.fold {
+                if let Some(f) = before {
+                    let mouth = |pos: Vec3| Mouth { pos, team: state.team, age: 0.0, life: 1.3, size: 1.0 };
+                    self.mouths.push(mouth(f.place()));
+                    let at = f.arrival(self.view.tick);
+                    if state.alive() && self.view.tick + 30 >= at {
+                        (emerged, fold_ready) = (0.0, at + FOLD_REST);
+                        self.noises.push(Noise::Emerge(f.place()));
+                        if let Some(o) = old.as_ref().filter(|o| o.state.alive()) {
+                            self.mouths.push(mouth(o.pos + o.rot.rotate(vec3(0.0, 0.0, 250.0))));
+                        }
+                    }
+                }
+                if let Some(f) = state.fold {
+                    self.noises.push(Noise::Fold(f.place()));
+                    if state.alive() {
+                        self.noises.push(Noise::Fold(pos));
+                    }
+                }
+            }
+            let rushing = state.class == Class::Fighter && vel.length() > 900.0;
+            if rushing != was_rushing && same_life {
+                self.mouths.push(Mouth { pos, team: state.team, age: 0.0, life: 0.5, size: 0.06 });
             }
             let (trail, trail_in) = match &mut old {
                 Some(o) if same_life => (std::mem::take(&mut o.trail), o.trail_in),
@@ -476,7 +553,7 @@ impl Battle {
                     self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
                 }
             }
-            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts };
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, fold_ready, rushing };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
@@ -596,6 +673,34 @@ impl Battle {
             .filter(|d| *d < BOARD_RANGE)
             .min_by(f32::total_cmp)
     }
+    /// The far ship that the player seems to want to rush to: the closest to
+    /// the sight, frigates first. Returns its number and distance.
+    pub fn rush_goal(&self, sight: Vec3) -> Option<(usize, f32)> {
+        let me = self.me()?;
+        self.living()
+            .filter_map(|(i, s)| {
+                let to = s.pos - me.pos;
+                let dist = to.length();
+                let angle = (to.dot(sight) / dist.max(1.0)).clamp(-1.0, 1.0).acos();
+                let big = s.state.class == Class::Frigate;
+                (dist > 2000.0 && angle < 0.12).then_some((angle - if big { 0.05 } else { 0.0 }, i, dist))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i, dist)| (i, dist))
+    }
+
+    /// Would a rush that goes on hit a frigate or leave the battle?
+    pub fn rush_blocked(&self) -> bool {
+        let Some(me) = self.me() else { return true };
+        let ahead = me.rot.rotate(Vec3::FORWARD);
+        let out = [me.pos.x, me.pos.y, me.pos.z].iter().any(|c| c.abs() > 14_500.0);
+        out || self.living().filter(|(_, s)| s.state.class == Class::Frigate).any(|(_, s)| {
+            let to = s.pos - me.pos;
+            let along = to.dot(ahead);
+            (0.0..1100.0).contains(&along) && (to - ahead * along).length() < 260.0
+        })
+    }
+
     pub fn at_helm(&self) -> bool {
         self.me().is_some_and(|m| m.state.class == Class::Frigate)
     }

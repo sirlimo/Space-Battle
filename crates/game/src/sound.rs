@@ -21,6 +21,9 @@ pub struct Sounds {
     kill: StaticSoundData,
     launch: StaticSoundData,
     order: StaticSoundData,
+    fold: StaticSoundData,
+    emerge: StaticSoundData,
+    rush: StaticSoundData,
     engine: Option<StaticSoundHandle>,
     engine_data: StaticSoundData,
     rng: Rng,
@@ -89,12 +92,34 @@ impl Sounds {
             let f = if t < 0.06 { 880.0 } else { 1175.0 };
             (t * f * TAU).sin().clamp(-0.6, 0.6) * 0.4 * if (0.05..0.06).contains(&t) { 0.0 } else { 1.0 }
         });
+        // Space folds: a very low note that climbs until the ship comes out.
+        let (mut p7, mut s7, mut r7) = (0.0, 0.0, Rng::new(18));
+        let fold = make(4.0, |t| {
+            let k = t / 4.0;
+            p7 += (28.0 + 62.0 * k * k) / RATE as f32;
+            let beat = 0.75 + 0.25 * (t * (3.0 + 9.0 * k) * TAU).sin();
+            (((p7 * TAU).sin() + (p7 * 1.5 * TAU).sin() * 0.5 * k) * beat * k * 0.8 + rumble(&mut r7, &mut s7, 0.96) * 3.0 * k * k).tanh() * 0.8
+        });
+        let (mut p8, mut s8, mut r8) = (0.0, 0.0, Rng::new(20));
+        let emerge = make(2.4, |t| {
+            p8 += (95.0 * (-t * 5.0).exp() + 26.0) / RATE as f32;
+            ((p8 * TAU).sin() * 1.6 * (-t * 1.7).exp() + rumble(&mut r8, &mut s8, 0.93) * 6.0 * (-t * 3.5).exp()).tanh() * 0.95
+        });
+        // Gathers for a second, then goes.
+        let (mut p9, mut s9, mut r9) = (0.0, 0.0, Rng::new(22));
+        let rush = make(2.6, |t| {
+            let gather = t.min(1.0);
+            p9 += (60.0 + 420.0 * gather * gather * gather) / RATE as f32;
+            let whine = (p9 * TAU).sin() * 0.28 * gather * if t < 1.0 { 1.0 } else { (-(t - 1.0) * 6.0).exp() };
+            let go = if t < 0.9 { 0.0 } else { (-(t - 0.9) * 1.9).exp() };
+            (whine + rumble(&mut r9, &mut s9, 0.9) * (1.2 * gather * gather + 6.0 * go)).tanh() * 0.85
+        });
         // One second that loops: every frequency in it is a whole number of hertz.
         let engine_data = make(1.0, |t| {
             let hum = |f: f32| (t * f * TAU).sin();
             (hum(52.0) * 0.5 + hum(104.0) * 0.3 + hum(157.0) * 0.15 + hum(211.0) * 0.1) * (0.85 + 0.15 * hum(7.0))
         });
-        Some(Sounds { manager, laser, volley, flak, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
+        Some(Sounds { manager, laser, volley, flak, blast, hit, tick, kill, launch, order, fold, emerge, rush, engine: None, engine_data, rng: Rng::new(10) })
     }
 
     fn play(&mut self, sound: StaticSoundData, gain: f32, pan: f32, pitch: f32) {
@@ -123,6 +148,9 @@ impl Sounds {
                 Noise::IHit => (self.tick.clone(), (volume * 0.7, 0.0)),
                 Noise::ImHit => (self.hit.clone(), (volume * 0.8, 0.0)),
                 Noise::Launch(charge) => (self.launch.clone(), (volume * 0.8 * charge, 0.0)),
+                Noise::Fold(p) => (self.fold.clone(), { let (g, s) = around(p, 900.0); (g * 0.8, s) }),
+                Noise::Emerge(p) => (self.emerge.clone(), around(p, 1100.0)),
+                Noise::Rush => (self.rush.clone(), (volume * 0.8, 0.0)),
                 Noise::Order => (self.order.clone(), (volume * 0.5, 0.0)),
                 Noise::Kill => (self.kill.clone(), (volume * 0.8, 0.0)),
             };
@@ -130,6 +158,7 @@ impl Sounds {
         }
         match (throttle, &mut self.engine) {
             (Some(t), Some(e)) => {
+                let t = t.min(2.5);
                 e.set_volume(decibels(volume * (0.05 + 0.1 * t)), Tween::default());
                 e.set_playback_rate(PlaybackRate(0.7 + 0.7 * t as f64), Tween::default());
             }

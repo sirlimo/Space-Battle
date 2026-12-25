@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
 use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, Task, World};
-use crate::state::{ID_BITS, read_dir, write_dir};
+use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/10";
+pub const VERSION: &[u8] = b"space-battle/11";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -55,9 +55,12 @@ impl ClientPacket {
             for v in i.aim {
                 w.write(v as u8 as u32, 8);
             }
+            w.flag(i.warp);
             w.flag(i.helm);
             if i.helm {
                 write_dir(&mut w, i.gun);
+                w.flag(i.fold.is_some());
+                i.fold.into_iter().for_each(|p| write_place(&mut w, p));
             }
             w.write(i.target as u32, ID_BITS);
             // Orders rarely change from one input to the next.
@@ -87,9 +90,11 @@ impl ClientPacket {
                 aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
                 ..Input::default()
             };
+            input.warp = r.flag()?;
             input.helm = r.flag()?;
             if input.helm {
                 input.gun = read_dir(r)?;
+                input.fold = if r.flag()? { Some(read_place(r)?) } else { None };
             }
             input.target = r.read(ID_BITS)? as u16;
             input.squad = if r.flag()? { squad? } else { read_squad(r)? };
@@ -208,6 +213,10 @@ impl Own {
                 w.write(c.to_bits(), 32);
             }
         }
+        w.flag(b.warp != 0.0);
+        if b.warp != 0.0 {
+            [b.warp, b.rush.x, b.rush.y, b.rush.z].iter().for_each(|c| w.write(c.to_bits(), 32));
+        }
         for n in [self.kills, self.score[0], self.score[1]] {
             w.write(n.min(0xFFFF), 16);
         }
@@ -227,11 +236,20 @@ impl Own {
                 }
             }
         }
+        let mut rush = [0.0; 4];
+        if r.flag()? {
+            for c in &mut rush {
+                *c = f32::from_bits(r.read(32)?);
+                if !c.is_finite() {
+                    return None;
+                }
+            }
+        }
         let rot = Quat { x: v[3].x, y: v[3].y, z: v[3].z, w: v[4].x };
         Some(Own {
             ship,
             input_done,
-            body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z },
+            body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z, warp: rush[0], rush: vec3(rush[1], rush[2], rush[3]) },
             engine_share: v[4].y,
             kills: r.read(16)?,
             score: [r.read(16)?, r.read(16)?],

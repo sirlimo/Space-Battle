@@ -62,6 +62,7 @@ impl Drop for Host {
 
 fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool, count: &AtomicU32) {
     let mut world = World::new(0, settings.frigates, settings.fighters, settings.seed);
+    world.fold_in();
     let mut players: HashMap<(usize, PeerId), Player> = HashMap::new();
     let mut states = Vec::new();
     let tick = Duration::from_secs(1) / TICK_RATE;

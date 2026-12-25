@@ -4,7 +4,7 @@ use battle_core::math::{Quat, Rng, Vec3};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
 use battle_core::sim::{Body, Class, Flight, Input, Squad, Task, Team, World};
-use battle_core::state::{NetState, Pilot, pack_dir};
+use battle_core::state::{Fold, NetState, Pilot, pack_dir};
 
 const TICKS_PER_SEND: u32 = 3;
 
@@ -14,12 +14,13 @@ fn random_state(r: &mut Rng) -> NetState {
     let class = if r.unit() < 0.5 { Class::Fighter } else { Class::Frigate };
     let (volleys, salvo, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 7, r.next_u32() as u8 & 15, pack_dir(r.in_box(1.0))) } else { (0, 0, [0; 3]) };
     let state = NetState::new(
-        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
+        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), ..Body::default() }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
         class, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
     );
     let shield = if class == Class::Frigate { r.next_u32() as u8 & 15 } else { 0 };
-    NetState { volleys, salvo, gun, shield, ..state }
+    let fold = (class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
+    NetState { volleys, salvo, gun, shield, fold, ..state }
 }
 
 #[test]
@@ -59,6 +60,7 @@ fn states_round_trip_against_any_base() {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
         (s.class, s.volleys, s.salvo, s.gun, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.shield); // a ship never changes class
+        s.fold = (base.class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
         if i % 2 == 0 {
             // A plausible small change.
             s = base;
@@ -79,8 +81,8 @@ fn states_round_trip_against_any_base() {
 fn orders_reach_the_host() {
     let mut squad = Squad { armed: false, tasks: [Task::Attack(7), Task::Cover, Task::Engage, Task::Formation], ..Squad::default() };
     (squad.locks[0], squad.locks[2]) = (7, 1000);
-    let now = Input { squad, target: 9, helm: true, gun: pack_dir(Vec3::FORWARD), flight: Flight::Agile, ..Input::default() };
-    let before = Input { squad: Squad::default(), helm: false, gun: [0; 3], ..now };
+    let now = Input { squad, target: 9, helm: true, warp: true, fold: Some([-4095, 12, 4095]), gun: pack_dir(Vec3::FORWARD), flight: Flight::Agile, ..Input::default() };
+    let before = Input { squad: Squad::default(), helm: false, fold: None, gun: [0; 3], ..now };
     let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [now, now, before, before] };
     assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
 }

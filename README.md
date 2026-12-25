@@ -73,6 +73,30 @@ Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et
 font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
 visée du capitaine et les salves passent par le réseau.
 
+## Trous noirs
+
+Une frégate n'a pas de moteurs : un trou noir tenu par des branches la pousse
+(`mesh::FRIGATE_CORE`). Pour un long trajet, elle plie l'espace (`World::work_fold`) : un trou
+noir s'ouvre à l'arrivée et un autre devant sa proue, et 4 s plus tard (`FOLD_TICKS`) elle
+passe de l'un à l'autre avec ses ailiers proches. Elle attend ensuite 20 s (`FOLD_REST`).
+C'est aussi ainsi que toutes arrivent dans la bataille. Un joueur maintient **G** pour choisir la distance,
+de 1,5 à 9 km dans la direction du viseur, puis relâche. L'ordinateur s'en sert pour rejoindre
+une adversaire à plus de 3,6 km, ou pour s'éloigner quand sa frégate est très abîmée (`ai::command`).
+
+Un chasseur garde ses moteurs et porte un tout petit trou noir sur le dos. **G** le fait
+foncer à 2400 m/s (`RUSH_SPEED`) sans téléportation, avec les ailiers en formation. Il s'arrête à
+1 km du vaisseau visé, devant une frégate, ou si on rappuie sur **G**. Il ne peut pas tirer
+pendant ce temps, puis attend 4 s. L'ordinateur ne s'en sert pas.
+
+L'image suit la physique, dans `shaders.wgsl` :
+
+- `lens` dévie la lumière de 2 Rs / b, selon la distance de ce qui est derrière. La portée est
+  limitée, pour que la bataille reste lisible.
+- `orbit` suit les rayons autour du trou noir : l'arrière du disque se voit au-dessus et au-dessous,
+  et le côté qui vient vers nous est plus brillant.
+- `sky_fragment` applique l'aberration et l'effet Doppler de la relativité pendant une course.
+- Un vaisseau s'étire en passant dans un pli (`Scene::pull`).
+
 ## Escouade
 
 Chaque joueur mène quatre chasseurs de l'ordinateur (`World::recruit`). Un ailier

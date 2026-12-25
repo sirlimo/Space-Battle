@@ -15,7 +15,8 @@ use std::time::Instant;
 
 use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
-use battle_core::sim::{Body, Class, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use battle_core::sim::{Body, Class, FOLD_REACH, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use battle_core::state::pack_place;
 use session::host::{self, Host};
 use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, HostLink, Status, memory};
@@ -86,8 +87,28 @@ struct Controls {
     /// The ship flown, and which of its lives.
     ship: Option<(usize, u8)>,
     leader: Leader,
+    /// At the helm: how long G has been held to choose how far to go, then the
+    /// place asked for and how long to repeat it.
+    reach: Option<f32>,
+    fold: Option<([i16; 3], f32)>,
+    rush: Option<Rush>,
     /// Used by the autopilot only.
     brain: Brain,
+}
+
+/// A fighter rushing ahead.
+struct Rush {
+    /// The ship to stop near.
+    goal: Option<usize>,
+    since: f32,
+}
+
+/// A rush ends this far from its goal.
+const RUSH_END: f32 = 1000.0;
+
+/// How far a frigate goes once G has been held this long.
+fn fold_reach(held: f32) -> f32 {
+    (1500.0 + held * 2600.0).min(FOLD_REACH.1)
 }
 
 impl Controls {
@@ -100,6 +121,9 @@ impl Controls {
             pilot: Pilot::new(),
             ship: None,
             leader: Leader::new(),
+            reach: None,
+            fold: None,
+            rush: None,
             brain: Brain::default(),
         }
     }
@@ -215,6 +239,7 @@ impl App {
             c.pilot.restart(aboard);
             // The right button may now do something else.
             (c.keys.brake, c.keys.precise) = (false, false);
+            (c.reach, c.fold, c.rush) = (None, None, None);
         }
         if aboard && !me.state.alive() && c.waited == 0.0 {
             // Once destroyed, they start again in a fighter unless they ask.
@@ -230,9 +255,24 @@ impl App {
         c.leader.update(dt, &game.battle.field(sight));
         c.target = game.battle.best_target(sight, &c.leader, c.target);
         let (target, squad) = (c.target, c.leader.orders());
+        if let Some(held) = &mut c.reach {
+            *held += dt;
+        }
+        c.fold = c.fold.map(|(to, left)| (to, left - dt)).filter(|f| f.1 > 0.0);
+        if let Some(r) = &mut c.rush {
+            r.since += dt;
+            let goal = r.goal.and_then(|id| game.battle.alive_target(id as u16));
+            let there = goal.is_some_and(|g| (g.pos - me.pos).dot(me.rot.rotate(Vec3::FORWARD)) < RUSH_END);
+            // Refused by the ship, which was not ready.
+            let refused = r.since > 0.6 && game.battle.warp <= 0.0;
+            if there || refused || aboard || !me.state.alive() || game.battle.rush_blocked() {
+                c.rush = None;
+            }
+        }
+        let (warp, fold) = (c.rush.is_some(), c.fold.map(|f| f.0));
         if self.arguments.autopilot {
             let flown = autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
-            return Input { squad, helm: c.helm, ..flown };
+            return Input { squad, helm: c.helm, warp, fold, ..flown };
         }
         let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
@@ -240,7 +280,7 @@ impl App {
         let lead = near.map(|t| lead(me.pos, t.pos, t.vel, SHOT_SPEED));
         let keys = if game.paused { Keys::default() } else { c.keys };
         let flown = if aboard { c.pilot.steer(dt, me.rot, &keys) } else { c.pilot.fly(dt, me.rot, &keys, lead) };
-        Input { target, squad, helm: c.helm, ..flown }
+        Input { target, squad, helm: c.helm, warp, fold, ..flown }
     }
 
     fn mouse(&mut self, dx: f32, dy: f32) {
@@ -260,6 +300,12 @@ impl App {
         };
         if !down {
             held.into_iter().for_each(|k| c.leader.release(k));
+            if code == KeyCode::KeyG && let Some(held) = c.reach.take() {
+                let Some(me) = self.game.as_ref().and_then(|g| g.battle.me()).filter(|m| m.state.alive()) else { return };
+                let to = me.pos + c.pilot.sight(me.rot) * fold_reach(held);
+                c.fold = Some((pack_place(to), 0.3));
+                c.leader.say("L'espace se plie…");
+            }
             return;
         }
         let Some(game) = self.game.as_mut().filter(|g| !g.paused) else { return };
@@ -274,6 +320,25 @@ impl App {
             return;
         }
         let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        if code == KeyCode::KeyG {
+            if c.pilot.helm {
+                let rest = game.battle.fold_rest();
+                if me.state.fold.is_some() {
+                    c.leader.say("L'espace se plie déjà");
+                } else if rest > 0.0 {
+                    c.leader.say(&format!("Le trou noir se recharge : {:.0} s", rest.ceil()));
+                } else {
+                    c.reach = Some(0.0);
+                }
+            } else if c.rush.take().is_none() {
+                if game.battle.warp < 0.0 {
+                    c.leader.say("Le trou noir se recharge");
+                } else {
+                    c.rush = Some(Rush { goal: game.battle.rush_goal(c.pilot.sight(me.rot)).map(|g| g.0), since: 0.0 });
+                }
+            }
+            return;
+        }
         match (held, code) {
             (Some(key), _) => c.leader.press(key, &game.battle.field(c.pilot.sight(me.rot))),
             (_, KeyCode::Digit1) => c.leader.recall(),
@@ -308,6 +373,7 @@ impl App {
                 Some(g) => {
                     g.paused = !g.paused;
                     self.controls.leader.release_all();
+                    self.controls.reach = None;
                 }
                 None => event_loop.exit(),
             },
@@ -381,6 +447,8 @@ impl App {
                         leader: &controls.leader,
                         hint: g.age < 30.0,
                         helm: controls.helm,
+                        reach: controls.reach.map(fold_reach),
+                        rush: controls.rush.as_ref().map(|r| r.goal),
                     });
                     if g.paused {
                         match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players)) {
@@ -430,7 +498,7 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
     let (Some(me), Some(t)) = (battle.me(), battle.alive_target(c.target)) else {
         return Input { throttle: 200, ..Input::default() };
     };
-    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
+    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
     c.pilot.look = me.rot;
     let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
     if me.state.class == Class::Frigate {
@@ -484,6 +552,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.controls.keys = Keys::default();
                 self.controls.leader.release_all();
+                self.controls.reach = None;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;

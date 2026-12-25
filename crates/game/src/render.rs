@@ -15,6 +15,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 const BLOOM_LEVELS: usize = 5;
 const NEAR: f32 = 0.5;
+/// Also in `Holes`.
+const HOLES: usize = 24;
 
 pub struct Camera {
     pub pos: Vec3,
@@ -44,6 +46,24 @@ pub struct ShipInstance {
     pub state: [f32; 4],
 }
 
+/// A black hole. Light bends around it, see `lens` in the shaders.
+#[derive(Clone, Copy)]
+pub struct Hole {
+    /// From the camera.
+    pub at: Vec3,
+    /// Of its shadow.
+    pub radius: f32,
+    /// What turns around the hole is flat across this.
+    pub axis: Vec3,
+    pub side: Vec3,
+    /// How bright the matter turning around it is, 0 for none.
+    pub disc: f32,
+    pub ring: f32,
+    /// It bends light this far from it at most, in metres.
+    pub reach: f32,
+    pub color: [f32; 3],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Glow {
@@ -65,6 +85,10 @@ pub struct Frame {
     /// and how fresh the hit is, `state` where it is and how far it spreads.
     pub shields: Vec<ShipInstance>,
     pub glows: Vec<Glow>,
+    pub holes: Vec<Hole>,
+    /// Where the player rushes, and at what share of the speed of light the sky
+    /// should look.
+    pub rush: (Vec3, f32),
     /// 0 to 1: how red the edges of the screen are.
     pub hurt: f32,
     pub seconds: f32,
@@ -113,6 +137,9 @@ impl Instances {
 struct Targets {
     color: wgpu::TextureView,
     resolved: wgpu::TextureView,
+    /// The scene once black holes have bent its light.
+    bent: wgpu::TextureView,
+    lens: wgpu::BindGroup,
     depth: wgpu::TextureView,
     bloom: Vec<wgpu::TextureView>,
     /// Reads the scene, then each bloom level; the last one is for `finish`.
@@ -128,12 +155,14 @@ pub struct Renderer {
     scene_buffer: wgpu::Buffer,
     scene_group: wgpu::BindGroup,
     effect_buffer: wgpu::Buffer,
+    holes_buffer: wgpu::Buffer,
     post_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     sky: wgpu::RenderPipeline,
     ships: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
     shield_glow: wgpu::RenderPipeline,
+    lens: wgpu::RenderPipeline,
     first_down: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
@@ -154,7 +183,8 @@ pub struct Renderer {
 
 const ADD: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-    alpha: wgpu::BlendComponent::REPLACE,
+    // Light has no distance of its own, see `lens`.
+    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
 };
 
 pub fn sun() -> Vec3 {
@@ -259,6 +289,7 @@ impl Renderer {
                 },
                 picture(2),
                 uniform(3),
+                uniform(4),
             ],
         });
         let buffer = |size| {
@@ -269,8 +300,9 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         };
-        let scene_buffer = buffer(80);
+        let scene_buffer = buffer(96);
         let effect_buffer = buffer(16);
+        let holes_buffer = buffer(16 + 64 * HOLES as u64);
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene"),
             layout: &scene_layout,
@@ -362,6 +394,7 @@ impl Renderer {
             strip: true,
             depth: Some(false),
         });
+        let lens = post("lens", HDR, None);
         let first_down = post("first_down", HDR, None);
         let down = post("down", HDR, None);
         let up = post("up", HDR, Some(ADD));
@@ -381,7 +414,7 @@ impl Renderer {
             count: v.len() as u32,
         };
         let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(mesh::frigate()), make_mesh(mesh::cockpit()));
-        let targets = Targets::new(&device, &post_layout, &sampler, &effect_buffer, config.width, config.height);
+        let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
             fighter_instances: Instances::new(&device),
@@ -390,8 +423,8 @@ impl Renderer {
             shield: (make_mesh(mesh::Shield::new().mesh()), Instances::new(&device)),
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
-            surface, device, queue, config, scene_buffer, scene_group, effect_buffer, post_layout, sampler,
-            sky, ships, glow, shield_glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
+            surface, device, queue, config, scene_buffer, scene_group, effect_buffer, holes_buffer, post_layout, sampler,
+            sky, ships, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
         })
     }
 
@@ -405,7 +438,7 @@ impl Renderer {
         }
         (self.config.width, self.config.height) = (width, height);
         self.surface.configure(&self.device, &self.config);
-        self.targets = Targets::new(&self.device, &self.post_layout, &self.sampler, &self.effect_buffer, width, height);
+        self.targets = Targets::new(&self.device, &self.post_layout, &self.sampler, [&self.effect_buffer, &self.holes_buffer], width, height);
     }
 
     pub fn draw(&mut self, camera: &Camera, frame: &Frame, ui: Ui) {
@@ -437,14 +470,16 @@ impl Renderer {
         let f = 1.0 / (camera.fov * 0.5).tan();
         let axis = |v: Vec3| { let a = camera.rot.rotate(v); [a.x, a.y, a.z, 0.0] };
         let s = sun();
-        let scene: [[f32; 4]; 5] = [
+        let scene: [[f32; 4]; 6] = [
             axis(vec3(1.0, 0.0, 0.0)),
             axis(vec3(0.0, 1.0, 0.0)),
             axis(Vec3::FORWARD),
             [f * h / w, f, NEAR, frame.seconds],
             [s.x, s.y, s.z, 0.0],
+            [frame.rush.0.x, frame.rush.0.y, frame.rush.0.z, frame.rush.1],
         ];
         self.queue.write_buffer(&self.scene_buffer, 0, bytemuck::cast_slice(&scene));
+        self.queue.write_buffer(&self.holes_buffer, 0, bytemuck::cast_slice(&pack_holes(camera, frame, [f * h / w, f])));
         let gamma = if self.config.format.is_srgb() { 0.0f32 } else { 1.0 };
         self.queue.write_buffer(&self.effect_buffer, 0, bytemuck::cast_slice(&[frame.hurt, gamma, 0.0, 0.0]));
         self.fighter_instances.fill(&self.device, &self.queue, &frame.fighters);
@@ -515,6 +550,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         };
         let t = &self.targets;
+        fill("lens", &t.bent, &self.lens, &t.lens, false);
         for i in 0..BLOOM_LEVELS {
             fill("shrink", &t.bloom[i], if i == 0 { &self.first_down } else { &self.down }, &t.inputs[i], false);
         }
@@ -545,8 +581,23 @@ impl Renderer {
     }
 }
 
+/// The black holes that look largest, nearest first, in the camera's axes.
+fn pack_holes(camera: &Camera, frame: &Frame, lens: [f32; 2]) -> Vec<[f32; 4]> {
+    let view = |v: Vec3| camera.rot.conjugate().rotate(v);
+    let mut list: Vec<&Hole> = frame.holes.iter().filter(|h| h.radius > 0.0 && view(h.at).z > -h.reach).collect();
+    list.sort_by(|a, b| (b.radius / b.at.length()).total_cmp(&(a.radius / a.at.length())));
+    list.truncate(HOLES);
+    list.sort_by(|a, b| a.at.length().total_cmp(&b.at.length()));
+    let four = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+    let mut out = vec![[lens[0], lens[1], frame.seconds, list.len() as f32]];
+    for h in list {
+        out.extend([four(view(h.at), h.radius), four(view(h.axis), h.disc), four(view(h.side), h.reach), [h.color[0], h.color[1], h.color[2], h.ring]]);
+    }
+    out
+}
+
 impl Targets {
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, effect: &wgpu::Buffer, w: u32, h: u32) -> Targets {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, [effect, holes]: [&wgpu::Buffer; 2], w: u32, h: u32) -> Targets {
         let texture = |w: u32, h: u32, format, samples| {
             let sampled = if samples == 1 { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
             device
@@ -562,7 +613,7 @@ impl Targets {
                 })
                 .create_view(&Default::default())
         };
-        let resolved = texture(w, h, HDR, 1);
+        let (resolved, bent) = (texture(w, h, HDR, 1), texture(w, h, HDR, 1));
         let bloom: Vec<_> = (1..=BLOOM_LEVELS as u32).map(|i| texture(w >> i, h >> i, HDR, 1)).collect();
         let unused = texture(1, 1, HDR, 1);
         let group = |image: &wgpu::TextureView, second: &wgpu::TextureView| {
@@ -574,10 +625,11 @@ impl Targets {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(second) },
                     wgpu::BindGroupEntry { binding: 3, resource: effect.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: holes.as_entire_binding() },
                 ],
             })
         };
-        let inputs = std::iter::once(&resolved).chain(&bloom).map(|v| group(v, &unused)).collect();
-        Targets { color: texture(w, h, HDR, SAMPLES), depth: texture(w, h, DEPTH, SAMPLES), finish: group(&resolved, &bloom[0]), resolved, bloom, inputs }
+        let inputs = std::iter::once(&bent).chain(&bloom).map(|v| group(v, &unused)).collect();
+        Targets { color: texture(w, h, HDR, SAMPLES), depth: texture(w, h, DEPTH, SAMPLES), finish: group(&bent, &bloom[0]), lens: group(&resolved, &unused), resolved, bent, bloom, inputs }
     }
 }

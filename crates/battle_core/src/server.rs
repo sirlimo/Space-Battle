@@ -180,6 +180,10 @@ impl Replicator {
                 // Never seen, destroyed or respawned: tell the player soon.
                 _ => t.debt += 5.0,
             }
+            // Everyone must see a fold open in time.
+            if t.sent.is_some_and(|(_, seen)| seen.fold != s.fold) {
+                t.debt += 5.0;
+            }
             if t.debt >= 1.0 {
                 self.order.push((t.debt, id));
             }

@@ -124,6 +124,8 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
         ("Q / D", "rouler ; en frégate : virer"),
         ("R / Ctrl", "en frégate : monter, descendre"),
         ("E", "prendre ou quitter la barre d'une frégate"),
+        ("G", "foncer vers le combat visé, ou s'arrêter"),
+        ("G (frégate)", "maintenir puis relâcher : plier l'espace jusque-là"),
         ("Maj", "pleine puissance"),
         ("V", "vue extérieure, ou cockpit et passerelle"),
         ("1", "rappeler l'escouade en formation"),
@@ -186,6 +188,10 @@ pub struct Flight<'a> {
     pub hint: bool,
     /// The player asked for the helm of a frigate.
     pub helm: bool,
+    /// At the helm, how far the fold being prepared goes.
+    pub reach: Option<f32>,
+    /// In a rush, the ship it leads to.
+    pub rush: Option<Option<usize>>,
 }
 
 pub fn flight(ctx: &egui::Context, f: &Flight) {
@@ -244,6 +250,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             paint.circle_filled(p + vec2(0.0, -9.0), 1.8, c.gamma_multiply(0.8));
         }
     }
+    folds(&paint, f, me, &at);
     if let Some(t) = f.battle.alive_target(f.target) {
         target(&paint, f, me, t, &at);
     }
@@ -290,7 +297,9 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         f.battle.frigate_near().map(|d| format!("E : prendre la barre de la frégate ({})", metres(d)))
     };
     if let Some(what) = offer {
-        text(&paint, pos2(centre.x, area.bottom() - 56.0), Align2::CENTER_CENTER, 15.0, GREEN, &what);
+        // At the helm, the ship is in the middle.
+        let (at, align) = if f.pilot.helm { (pos2(area.right() - 24.0, area.bottom() - 146.0), Align2::RIGHT_CENTER) } else { (pos2(centre.x, area.bottom() - 56.0), Align2::CENTER_CENTER) };
+        text(&paint, at, align, 15.0, GREEN, &what);
     }
 
     // Ship's state, bottom left.
@@ -307,11 +316,58 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
         let line = if f.pilot.helm {
-            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    Clic droit : zoom    V : passerelle    Échap : aide"
+            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : passerelle    Échap : aide"
         } else {
-            "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    Maj : pleine puissance    V : cockpit    Échap : aide"
+            "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    G : foncer au loin    Maj : pleine puissance    V : cockpit    Échap : aide"
         };
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
+    }
+}
+
+/// Where frigates are about to come out of folded space, where the player's
+/// would go, and what a rush leads to.
+fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    let area = paint.clip_rect();
+    let shown = |p: Vec3| at(p).filter(|p| area.contains(*p));
+    for s in f.battle.ships.iter().flatten() {
+        let Some(fold) = s.state.fold else { continue };
+        let c = color(s.state.team);
+        if let Some(p) = shown(fold.place()) {
+            let dist = (fold.place() - me.pos).length();
+            let r = (180.0 / dist.max(1.0) * area.height()).clamp(9.0, 300.0);
+            paint.circle_stroke(p, r, Stroke::new(1.0, c.gamma_multiply(0.5)));
+            let what = format!("Arrivée {:.0} s  {}", f.battle.fold_left(&fold).ceil(), metres(dist));
+            text(paint, p - vec2(0.0, r + 4.0), Align2::CENTER_BOTTOM, 12.0, c, &what);
+        }
+    }
+    let sight = f.pilot.sight(me.rot);
+    if let Some(reach) = f.reach
+        && let Some(p) = shown(me.pos + sight * reach)
+    {
+        paint.circle_stroke(p, 22.0, Stroke::new(2.0, GREEN));
+        text(paint, p + vec2(0.0, -28.0), Align2::CENTER_BOTTOM, 15.0, GREEN, &format!("Arrivée à {}  (relâche G)", metres(reach)));
+    }
+    if f.pilot.helm {
+        let rest = f.battle.fold_rest();
+        let (c, what) = match me.state.fold {
+            Some(fold) => (AMBER, format!("Saut dans {:.0} s", f.battle.fold_left(&fold).ceil())),
+            None if rest > 0.0 => (SOFT, format!("Trou noir prêt dans {:.0} s", rest.ceil())),
+            None => (GREEN, "G maintenu : plier l'espace".to_owned()),
+        };
+        text(paint, pos2(area.right() - 24.0, area.bottom() - 124.0), Align2::RIGHT_CENTER, 15.0, c, &what);
+        return;
+    }
+    let goal = match f.rush {
+        Some(goal) => goal.and_then(|id| Some((id, (f.battle.alive_target(id as u16)?.pos - me.pos).length()))),
+        None if f.battle.warp < 0.0 => return,
+        None => f.battle.rush_goal(sight),
+    };
+    if let Some((id, dist)) = goal
+        && let Some(p) = f.battle.alive_target(id as u16).and_then(|s| shown(s.pos))
+    {
+        let what = if f.rush.is_some() { metres(dist) } else { format!("G : y foncer ({})", metres(dist)) };
+        paint.circle_stroke(p, 15.0, Stroke::new(1.5, GREEN.gamma_multiply(0.8)));
+        text(paint, p + vec2(20.0, 0.0), Align2::LEFT_CENTER, 13.0, GREEN, &what);
     }
 }
 

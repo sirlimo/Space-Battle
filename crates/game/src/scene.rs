@@ -5,7 +5,8 @@ use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Gun, Shown};
-use crate::render::{Camera, Frame, Glow, ShipInstance};
+use crate::mesh::{Core, FIGHTER_CORE, FRIGATE_CORE};
+use crate::render::{Camera, Frame, Glow, Hole, ShipInstance};
 
 const DUST: usize = 260;
 const DUST_BOX: f32 = 260.0;
@@ -64,9 +65,10 @@ impl Scene {
         let inv = |p: Vec3| turn.rotate(p);
         let mut show = |p: Vec3, class, team| {
             let rot = turn * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 2.3);
-            add_ship(&mut frame, inv(p), rot, class, team, 1.0, 0.0, 0.0);
+            add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2], WHOLE);
+            add_core(&mut frame, inv(p), rot, class, team, 1.0, 0.0);
             if class == Class::Frigate {
-                add_guns(&mut frame, &Guns::default(), inv(p), rot, team, 0.0, [0.0; 2]);
+                add_guns(&mut frame, &Guns::default(), inv(p), rot, team, 0.0, [0.0; 2], WHOLE);
             }
         };
         show(vec3(150.0, -30.0, 420.0), Class::Frigate, Team::Blue);
@@ -84,6 +86,7 @@ impl Scene {
         let mut frame = Frame {
             hurt: (1.0 - battle.since_im_hit * 2.5).clamp(0.0, 1.0),
             seconds: self.seconds,
+            rush: (battle.me().map_or(Vec3::FORWARD, |m| m.rot.rotate(Vec3::FORWARD)), battle.squeeze * 0.93),
             ..Frame::default()
         };
         let mine = battle.my_id();
@@ -104,7 +107,18 @@ impl Scene {
             let engines = s.state.hp[1] as f32 / 15.0;
             let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST) * (0.25 + 0.75 * engines);
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
-            add_ship(&mut frame, s.pos - eye, s.rot, s.state.class, s.state.team, power, damage, hit);
+            let (pull, at) = self.pull(battle, s, eye);
+            add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit], pull);
+            let rushing = ((s.vel.length() - 500.0) / 1500.0).clamp(0.0, 1.0);
+            let squeeze = if own { battle.squeeze.max(battle.warp.clamp(0.0, 1.0) * 0.5) } else { rushing };
+            if pull.size > 0.9 && (s.state.class == Class::Frigate || at.length() < 150.0 + 1500.0 * rushing) {
+                let folding = s.state.fold.map_or(0.0, |f| battle.opened(&f));
+                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, power, squeeze.max(folding));
+            }
+            if rushing > 0.0 {
+                let light = team_light(s.state.team).map(|c| (c + 0.5) * 1.6 * rushing);
+                frame.glows.push(Glow { from: arr(at - s.vel * 0.09, 1.3), to: arr(at, 0.0), color: [light[0], light[1], light[2], 0.0] });
+            }
             if (s.pos - eye).length() < 6000.0 {
                 frame.shields.extend(s.impacts.iter().map(|i| {
                     let light = team_light(s.state.team);
@@ -117,7 +131,26 @@ impl Scene {
                 }));
             }
             if let Some(guns) = &s.guns {
-                add_guns(&mut frame, guns, s.pos - eye, s.rot, s.state.team, battle.ticks(), [damage, hit]);
+                add_guns(&mut frame, guns, at, s.rot, s.state.team, battle.ticks(), [damage, hit], pull);
+            }
+        }
+        // Folds: a hole that grows where a frigate is about to come out, and
+        // another before its bow, which it goes into.
+        for s in battle.ships.iter().flatten() {
+            let Some(fold) = s.state.fold else { continue };
+            let open = battle.opened(&fold);
+            add_mouth(&mut frame, fold.place() - eye, s.state.team, open, 1.0);
+            if s.state.alive() {
+                add_mouth(&mut frame, s.pos + s.rot.rotate(MOUTH_AHEAD) - eye, s.state.team, open, 1.0);
+            }
+        }
+        for m in &battle.mouths {
+            let left = 1.0 - m.age / m.life;
+            add_mouth(&mut frame, m.pos - eye, m.team, left, m.size);
+            let flash = (1.0 - m.age / 0.35).max(0.0).powi(2) * if m.size < 0.5 { 0.4 } else { 2.0 };
+            if flash > 0.0 {
+                let c = team_light(m.team).map(|c| (c * 0.5 + 0.5) * flash);
+                frame.glows.push(Glow { from: arr(m.pos - eye, 420.0 * m.size), to: arr(m.pos - eye, 0.0), color: [c[0], c[1], c[2], 0.0] });
             }
         }
         for t in &battle.tracers {
@@ -148,22 +181,39 @@ impl Scene {
         frame
     }
 
+    /// How a frigate looks while it goes into a fold or comes out: drawn out
+    /// along its length, small in the distance of the hole; and where.
+    fn pull(&self, battle: &Battle, s: &Shown, eye: Vec3) -> (Pull, Vec3) {
+        const SECONDS: f32 = 0.6;
+        let at = s.pos - eye;
+        if s.state.class != Class::Frigate {
+            return (WHOLE, at);
+        }
+        let out = (s.emerged / SECONDS).min(1.0);
+        let into = s.state.fold.filter(|_| s.state.alive()).map_or(0.0, |f| (1.0 - battle.fold_left(&f) / SECONDS).clamp(0.0, 1.0));
+        let near = (1.0 - out).max(into);
+        let near = near * near;
+        // It must not stick out on the far side of the hole.
+        (Pull { size: (1.0 - near).max(0.02), stretch: near * 1.5 }, at + s.rot.rotate(MOUTH_AHEAD) * into * into)
+    }
+
     fn follow(&mut self, battle: &Battle, dt: f32) {
         let Some(me) = battle.me() else { return };
         if !me.state.alive() {
             // Stay and watch the explosion.
             return;
         }
-        let speed = me.vel.length() / me.state.class.specs().speed;
+        let speed = (me.vel.length() / me.state.class.specs().speed).min(2.2);
+        let squeeze = battle.squeeze;
         let (offset, k) = match (self.helm, self.cockpit) {
             (true, false) => (vec3(0.0, 85.0, -330.0), 1.0),
             // On the bridge.
-            (true, true) => (vec3(0.0, 38.0, -64.0), 1.0),
+            (true, true) => (vec3(0.0, 38.0, -46.0), 1.0),
             (false, true) => (vec3(0.0, 1.7, 2.0), 1.0),
             (false, false) => (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-14.0 * dt).exp()),
         };
         // After a respawn, jump there at once.
-        let far = (self.camera.pos - me.pos).length() > 200.0;
+        let far = (self.camera.pos - me.pos).length() > 200.0 + me.vel.length() * dt * 2.0;
         // In a cockpit, the head stays still.
         let view = if self.cockpit && !self.helm { me.rot } else { self.look };
         let steady = if far || self.helm {
@@ -181,12 +231,12 @@ impl Scene {
         let from = if self.cockpit { me.rot } else { steady };
         self.camera.pos = me.pos + from.rotate(offset);
         let hit = (1.0 - battle.since_im_hit * 3.0).max(0.0);
-        let wanted = if self.helm { hit * 0.8 } else { (speed - 1.05).max(0.0) * 0.9 + hit * 2.5 };
+        let wanted = if self.helm { hit * 0.8 } else { (speed - 1.05).max(0.0) * 0.9 + squeeze * 2.0 + hit * 2.5 };
         self.shake += (wanted - self.shake) * (1.0 - (-10.0 * dt).exp());
         let wave = |a: f32, b: f32| ((self.seconds * a).sin() + (self.seconds * b).sin()) * 0.0016 * self.shake;
         self.camera.rot = steady * Quat::from_scaled_axis(vec3(wave(61.0, 97.0), wave(53.0, 83.0), wave(41.0, 71.0)));
         // Heavy guns shoot far: their zoom is a real spyglass.
-        self.camera.fov = if self.helm { 1.1 * (1.0 - (1.0 - self.zoom) * 1.8) } else { (1.05 + 0.12 * speed) * self.zoom };
+        self.camera.fov = if self.helm { 1.1 * (1.0 - (1.0 - self.zoom) * 1.8) } else { (1.05 + 0.12 * speed + 0.3 * squeeze) * self.zoom };
     }
 
     /// Specks around the camera that show how fast it moves.
@@ -202,6 +252,56 @@ impl Scene {
             }
         }
     }
+}
+
+/// The hole a frigate goes into opens this far ahead of its middle.
+const MOUTH_AHEAD: Vec3 = vec3(0.0, 0.0, 250.0);
+
+/// How much a black hole pulls on a ship that goes through.
+#[derive(Clone, Copy)]
+struct Pull {
+    size: f32,
+    stretch: f32,
+}
+const WHOLE: Pull = Pull { size: 1.0, stretch: 0.0 };
+
+/// The black hole that a ship carries; `work` is how hard it bends space.
+fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, work: f32) {
+    let Core { at: place, radius } = if class == Class::Frigate { FRIGATE_CORE } else { FIGHTER_CORE };
+    let radius = radius * (1.0 + 0.5 * work);
+    let at = at + rot.rotate(place);
+    let light = team_light(team);
+    // Tilted, so that it is seldom seen edge on.
+    let tilt = rot * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), if class == Class::Frigate { -0.12 } else { -0.5 });
+    frame.holes.push(Hole {
+        at,
+        radius,
+        axis: tilt.rotate(vec3(0.0, 1.0, 0.0)),
+        side: tilt.rotate(vec3(1.0, 0.0, 0.0)),
+        disc: 0.28 + 0.2 * power.min(1.5) + 0.6 * work,
+        ring: 1.5 + 2.0 * work,
+        reach: radius * (8.0 + 4.0 * work),
+        color: light.map(|c| c * 0.9 + 0.1),
+    });
+    if class == Class::Frigate {
+        let c = light.map(|c| (c + 0.1) * (0.05 + 0.10 * power + 0.3 * work));
+        frame.glows.push(Glow { from: arr(at, 46.0), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
+    }
+}
+
+/// One end of a fold, from closed (0) to open (1). Space bends well before the
+/// hole itself is seen.
+fn add_mouth(frame: &mut Frame, at: Vec3, team: Team, open: f32, size: f32) {
+    let light = team_light(team);
+    let radius = 75.0 * size * open.clamp(0.0, 1.0).powf(1.7);
+    if radius < 0.02 {
+        return;
+    }
+    let axis = vec3(0.0, 1.0, 0.0);
+    let reach = radius * 9.0 + 260.0 * size * open.min(0.5);
+    frame.holes.push(Hole { at, radius, axis, side: vec3(1.0, 0.0, 0.0), disc: 0.0, ring: 3.0, reach, color: light });
+    let c = light.map(|c| (c + 0.15) * 0.35 * open);
+    frame.glows.push(Glow { from: arr(at, radius * 2.6 + 30.0 * size * open), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
 }
 
 /// Thin streaks behind the wing tips of a ship that turns hard.
@@ -224,12 +324,13 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
 
 /// The turrets of a frigate at `at`, seen from the camera, with their recoil
 /// and the flames of the small ones.
-fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2]) {
+#[allow(clippy::too_many_arguments)]
+fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2], pull: Pull) {
     let light = team_light(team);
     let part = |pos: Vec3, turn: Quat| {
         let r = rot * turn;
         ShipInstance {
-            place: arr(at + rot.rotate(pos), 1.0),
+            place: arr(at + rot.rotate(vec3(pos.x, pos.y, pos.z * (1.0 + pull.stretch)) * pull.size), pull.size),
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.0],
             state: [state[0], state[1], 0.0, 0.0],
@@ -266,24 +367,18 @@ fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tic
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, damage: f32, hit: f32) {
+fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, state: [f32; 2], pull: Pull) {
     let light = team_light(team);
     let ship = ShipInstance {
-        place: arr(at, 1.0),
+        place: arr(at, pull.size),
         rot: [rot.x, rot.y, rot.z, rot.w],
         tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, power],
-        state: [damage, hit, 0.0, 0.0],
+        state: [state[0], state[1], if class == Class::Frigate { 0.15 + 0.2 * power } else { 0.0 }, pull.stretch],
     };
     let engines: &[(Vec3, f32)] = match class {
         Class::Fighter => &[(vec3(1.9, 0.15, -6.0), 1.0), (vec3(-1.9, 0.15, -6.0), 1.0)],
-        Class::Frigate => &[
-            (vec3(10.0, 5.0, -149.0), 9.0),
-            (vec3(-10.0, 5.0, -149.0), 9.0),
-            (vec3(10.0, -7.0, -149.0), 9.0),
-            (vec3(-10.0, -7.0, -149.0), 9.0),
-            (vec3(36.0, -2.0, -122.0), 8.0),
-            (vec3(-36.0, -2.0, -122.0), 8.0),
-        ],
+        // Its black hole drives it, see `add_core`.
+        Class::Frigate => &[],
     };
     match class {
         Class::Fighter => frame.fighters.push(ship),

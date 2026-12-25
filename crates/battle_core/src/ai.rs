@@ -4,7 +4,7 @@ use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::groups::{self, Groups};
 use crate::guns::{RELOAD_TICKS, SHELL_RANGE, SHELL_SPEED};
 use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
-use crate::state::pack_dir;
+use crate::state::{pack_dir, pack_place};
 
 #[derive(Default)]
 pub struct Brain {
@@ -164,6 +164,8 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], groups: &mut Groups, tic
 fn command(ships: &mut [Ship], i: usize, tick: u32) {
     /// They come this close to their opponent, then show their side.
     const STAND_OFF: f32 = 2200.0;
+    /// Farther than this, they fold space rather than cross it.
+    const FAR: f32 = 3600.0;
     let me = &ships[i];
     let (pos, team) = (me.body.pos, me.team);
     let far = |s: &Ship| (s.body.pos - pos).length();
@@ -193,6 +195,15 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     };
     (me.input.pitch, me.input.yaw, me.input.roll) = helm(me.body.rot, dir);
     me.input.throttle = throttle;
+    me.input.fold = None;
+    let far = rival.is_some_and(|t| (t.pos - pos).length() > FAR);
+    // Badly hurt, they leave to let the shield come back.
+    let hurt = me.shield <= 0.0 && me.hull < 0.4 * Class::Frigate.specs().hull;
+    if me.fold.is_none() && tick >= me.fold_ready && (tick + i as u32 * 97).is_multiple_of(2 * TICK_RATE) {
+        let place = if hurt { Some(way_out(&ships[i], tick)) } else { rival.filter(|_| far).map(|t| way_in(ships, i, t.pos, tick)) };
+        ships[i].input.fold = place.map(pack_place);
+    }
+    let me = &mut ships[i];
     // Rises or sinks only as far as the guns need: frigates fight at all
     // heights, not on one plane.
     let steep = rival.map_or(0.0, |t| {
@@ -207,6 +218,31 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     let error = Rng::new((tick / RELOAD_TICKS) as u64 * 1009 + i as u64 * 31).in_box(0.014);
     me.input.fire = gun.is_some();
     me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));
+}
+
+/// Where a damaged frigate goes: behind its own side, far from the fight.
+fn way_out(me: &Ship, tick: u32) -> Vec3 {
+    let mut rng = Rng::new(tick as u64 * 1019 + 7);
+    let side = if me.team == Team::Blue { -1.0 } else { 1.0 };
+    vec3(rng.range(-2600.0, 2600.0), rng.range(-1700.0, 1700.0), me.body.pos.z.abs().max(2500.0) * side + side * rng.range(2500.0, 3500.0))
+}
+
+/// Where to come out of folded space to fight a frigate: in range of it, on
+/// the near side, at any height, and away from all the others.
+fn way_in(ships: &[Ship], i: usize, rival: Vec3, tick: u32) -> Vec3 {
+    let mut rng = Rng::new(tick as u64 * 1013 + i as u64);
+    let back = ships[i].body.pos - rival;
+    let level = vec3(back.x, 0.0, back.z).normalized_or(Vec3::FORWARD);
+    let room = |p: Vec3| {
+        let others = ships.iter().enumerate().filter(|(j, s)| *j != i && s.class == Class::Frigate);
+        let places = others.filter_map(|(_, s)| s.fold.map(|f| f.0).or((s.hull > 0.0).then_some(s.body.pos)));
+        places.map(|o| (o - p).length()).fold(1500.0, f32::min)
+    };
+    let mut place = || {
+        let turn = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), rng.range(-1.0, 1.0));
+        rival + turn.rotate(level) * rng.range(2300.0, 3100.0) + vec3(0.0, rng.range(-900.0, 900.0), 0.0)
+    };
+    (0..10).map(|_| place()).max_by(|a, b| room(*a).total_cmp(&room(*b))).unwrap_or(rival)
 }
 
 /// Stick position (pitch, yaw, roll) that turns a frigate towards a

@@ -14,10 +14,56 @@ pub const WORLD_HALF: f32 = 16_000.0;
 const POS_PER_M: f32 = 32.0;
 const VEL_PER_MS: f32 = 16.0;
 const POS_BITS: u32 = 20;
-const VEL_BITS: u32 = 14;
+const VEL_BITS: u32 = 17;
 const ROT_BITS: u32 = 10;
 const POS_LIMIT: i32 = (1 << (POS_BITS - 1)) - 1;
 const VEL_LIMIT: i32 = (1 << (VEL_BITS - 1)) - 1;
+
+/// A place in few bits, to about 4 metres.
+pub fn pack_place(v: Vec3) -> [i16; 3] {
+    [v.x, v.y, v.z].map(|c| ((c / PLACE_STEP).round() as i16).clamp(-PLACE_MAX, PLACE_MAX))
+}
+pub fn unpack_place(p: [i16; 3]) -> Vec3 {
+    vec3(p[0] as f32, p[1] as f32, p[2] as f32) * PLACE_STEP
+}
+pub(crate) fn write_place(w: &mut BitWriter, p: [i16; 3]) {
+    p.iter().for_each(|&c| w.write((c.clamp(-PLACE_MAX, PLACE_MAX) + PLACE_MAX) as u32, PLACE_BITS));
+}
+pub(crate) fn read_place(r: &mut BitReader) -> Option<[i16; 3]> {
+    let mut p = [0; 3];
+    for c in &mut p {
+        *c = r.read(PLACE_BITS)? as i16 - PLACE_MAX;
+    }
+    Some(p)
+}
+const PLACE_BITS: u32 = 13;
+const PLACE_MAX: i16 = 4095;
+const PLACE_STEP: f32 = WORLD_HALF / PLACE_MAX as f32;
+
+/// Where and when a frigate comes out of folded space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fold {
+    to: [i16; 3],
+    /// The low bits of the tick.
+    at: u16,
+}
+
+const FOLD_BITS: u32 = 10;
+const FOLD_MASK: u32 = (1 << FOLD_BITS) - 1;
+
+impl Fold {
+    pub fn new(to: Vec3, at: u32) -> Fold {
+        Fold { to: pack_place(to), at: (at & FOLD_MASK) as u16 }
+    }
+    pub fn place(&self) -> Vec3 {
+        unpack_place(self.to)
+    }
+    /// The tick of the arrival, given one less than 8 seconds away from it.
+    pub fn arrival(&self, near: u32) -> u32 {
+        let ahead = (self.at as u32).wrapping_sub(near) & FOLD_MASK;
+        if ahead > FOLD_MASK / 2 { (near + ahead).saturating_sub(FOLD_MASK + 1) } else { near + ahead }
+    }
+}
 
 /// Who flies a ship.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +97,8 @@ pub struct NetState {
     /// 0 (down) to 15 (full).
     pub shield: u8,
     pub gun: [i16; 3],
+    /// Also while it is destroyed, to come back.
+    pub fold: Option<Fold>,
 }
 
 const DIR_BITS: u32 = 10;
@@ -126,7 +174,7 @@ impl NetState {
     ) -> NetState {
         NetState {
             pos: quantize(body.pos, POS_PER_M, POS_LIMIT),
-            vel: quantize(body.vel, VEL_PER_MS, VEL_LIMIT),
+            vel: quantize(body.velocity(), VEL_PER_MS, VEL_LIMIT),
             rot: pack_rot(body.rot),
             hp,
             life: life & 3,
@@ -139,6 +187,7 @@ impl NetState {
             salvo: 0,
             shield: 0,
             gun: [0; 3],
+            fold: None,
         }
     }
     pub fn alive(&self) -> bool {
@@ -184,6 +233,7 @@ impl NetState {
                 self.write_salvo(w);
                 write_dir(w, self.gun);
                 w.write(self.shield as u32, 4);
+                self.write_fold(w);
             }
             return;
         };
@@ -223,6 +273,10 @@ impl NetState {
             if self.shield != b.shield {
                 w.write(self.shield as u32, 4);
             }
+            w.flag(self.fold != b.fold);
+            if self.fold != b.fold {
+                self.write_fold(w);
+            }
         }
     }
 
@@ -241,9 +295,12 @@ impl NetState {
             let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
-            let ((volleys, salvo), gun, shield) =
-                if class == Class::Frigate { (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8) } else { ((0, 0), [0; 3], 0) };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun, shield });
+            let ((volleys, salvo), gun, shield, fold) = if class == Class::Frigate {
+                (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8, read_fold(r)?)
+            } else {
+                ((0, 0), [0; 3], 0, None)
+            };
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -274,6 +331,9 @@ impl NetState {
             if r.flag()? {
                 s.shield = r.read(4)? as u8;
             }
+            if r.flag()? {
+                s.fold = read_fold(r)?;
+            }
         }
         Some(s)
     }
@@ -293,6 +353,13 @@ impl NetState {
         w.write(self.volleys as u32, 3);
         w.write(self.salvo as u32, HEAVY as u32);
     }
+    fn write_fold(&self, w: &mut BitWriter) {
+        w.flag(self.fold.is_some());
+        if let Some(f) = self.fold {
+            write_place(w, f.to);
+            w.write(f.at as u32, FOLD_BITS);
+        }
+    }
     fn write_misc(&self, w: &mut BitWriter) {
         w.write(self.life as u32, 2);
         w.write(self.shots as u32, 4);
@@ -309,6 +376,12 @@ fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
 }
 fn read_salvo(r: &mut BitReader) -> Option<(u8, u8)> {
     Some((r.read(3)? as u8, r.read(HEAVY as u32)? as u8))
+}
+fn read_fold(r: &mut BitReader) -> Option<Option<Fold>> {
+    if !r.flag()? {
+        return Some(None);
+    }
+    Some(Some(Fold { to: read_place(r)?, at: r.read(FOLD_BITS)? as u16 }))
 }
 fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, Pilot)> {
     let (life, shots, target) = (r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16);
