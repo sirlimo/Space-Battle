@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
 use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, Task, World};
-use crate::state::ID_BITS;
+use crate::state::{ID_BITS, read_dir, write_dir};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/6";
+pub const VERSION: &[u8] = b"space-battle/7";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -50,15 +50,14 @@ impl ClientPacket {
             w.write(i.throttle as u32, 8);
             w.flag(i.fire);
             w.flag(i.boost);
-            w.write(i.flight as u32, 3);
+            w.flag(i.flight == Flight::Agile);
             w.flag(i.brake);
             for v in i.aim {
                 w.write(v as u8 as u32, 8);
             }
-            if i.flight.slides() {
-                for v in i.slide {
-                    w.write(v as u8 as u32, 8);
-                }
+            w.flag(i.helm);
+            if i.helm {
+                write_dir(&mut w, i.gun);
             }
             w.write(i.target as u32, ID_BITS);
             // Orders rarely change from one input to the next.
@@ -83,15 +82,14 @@ impl ClientPacket {
                 throttle: r.read(8)? as u8,
                 fire: r.flag()?,
                 boost: r.flag()?,
-                flight: *Flight::ALL.get(r.read(3)? as usize)?,
+                flight: if r.flag()? { Flight::Agile } else { Flight::Plane },
                 brake: r.flag()?,
                 aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
                 ..Input::default()
             };
-            if input.flight.slides() {
-                for v in &mut input.slide {
-                    *v = r.read(8)? as u8 as i8;
-                }
+            input.helm = r.flag()?;
+            if input.helm {
+                input.gun = read_dir(r)?;
             }
             input.target = r.read(ID_BITS)? as u16;
             input.squad = if r.flag()? { squad? } else { read_squad(r)? };

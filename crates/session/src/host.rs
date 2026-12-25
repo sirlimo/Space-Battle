@@ -112,6 +112,7 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
 
         for p in players.values_mut() {
             world.ships[p.ship].input = p.inputs.take();
+            p.ship = world.change_ship(p.ship);
         }
         world.step();
         world.net_states(&mut states);

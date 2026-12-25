@@ -2,7 +2,7 @@
 
 use crate::ai::{self, Brain};
 use crate::math::{Quat, Rng, Vec3, vec3};
-use crate::state::{MAX_SHIPS, NetState, Pilot, WORLD_HALF};
+use crate::state::{MAX_SHIPS, NetState, Pilot, WORLD_HALF, unpack_dir};
 
 pub const TICK_RATE: u32 = 60;
 pub const DT: f32 = 1.0 / TICK_RATE as f32;
@@ -10,6 +10,19 @@ pub const NO_TARGET: u16 = MAX_SHIPS as u16 - 1;
 
 pub const SHOT_SPEED: f32 = 1200.0;
 pub const RESPAWN_TICKS: u32 = 5 * TICK_RATE;
+
+/// A frigate's heavy guns: a volley of slow shells, far beyond the reach of its
+/// turrets.
+pub const SHELL_SPEED: f32 = 900.0;
+pub const SHELL_RANGE: f32 = 5000.0;
+pub const VOLLEY_TICKS: u32 = 4 * TICK_RATE;
+/// A player who changes ships waits this long before their first shot.
+pub const CHANGE_TICKS: u32 = 2 * TICK_RATE;
+const SHELL_DAMAGE: f32 = 220.0;
+/// Where the shells of a volley leave the ship.
+pub const HEAVY_GUNS: [Vec3; 4] = [vec3(-9.0, 18.0, 62.0), vec3(9.0, 18.0, 62.0), vec3(-9.0, 18.0, 2.0), vec3(9.0, 18.0, 2.0)];
+/// A player takes the helm of a friendly frigate this close to them.
+pub const BOARD_RANGE: f32 = 1500.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -52,14 +65,15 @@ const FIGHTER: Specs = Specs {
 const FRIGATE: Specs = Specs {
     radius: 35.0,
     half_length: 130.0,
-    speed: 40.0,
-    turn_rate: 0.08,
+    speed: 60.0,
+    turn_rate: 0.14,
     hull: 6000.0,
     engines: 1500.0,
     weapons: 1500.0,
-    damage: 60.0,
+    // Its turrets; see `SHELL_DAMAGE` for the heavy guns.
+    damage: 25.0,
     fire_ticks: 6,
-    range: 3000.0,
+    range: 1800.0,
 };
 
 impl Class {
@@ -74,28 +88,11 @@ impl Class {
 /// How a fighter answers its controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flight {
-    /// Banks to turn, like a plane in air.
+    /// Banks to turn, like a plane in air. For the computer's pilots.
     Plane = 0,
-    /// Turns the same in every direction and goes where it points.
-    Flat = 1,
-    /// Turns freely and keeps sliding until it is pushed another way.
-    Weightless = 2,
     /// Turns tightly in every direction and goes where it points. Can brake
     /// hard, turn on the spot, then be thrown forwards.
-    Agile = 3,
-    /// Like `Agile`, but slides more and can also be pushed sideways.
-    Mixed = 4,
-}
-
-impl Flight {
-    pub const ALL: [Flight; 5] = [Flight::Plane, Flight::Flat, Flight::Weightless, Flight::Agile, Flight::Mixed];
-
-    pub fn slides(self) -> bool {
-        matches!(self, Flight::Weightless | Flight::Mixed)
-    }
-    pub fn brakes(self) -> bool {
-        matches!(self, Flight::Agile | Flight::Mixed)
-    }
+    Agile = 1,
 }
 
 /// Fighters flown by the computer that follow each player.
@@ -151,12 +148,18 @@ pub struct Input {
     /// Where the guns point: right and up, as shares of `AIM_CONE`.
     pub aim: [i8; 2],
     /// Stops almost at once and turns faster; letting go throws the ship
-    /// forwards. Only for the ways of flying that brake.
+    /// forwards. For `Flight::Agile`.
     pub brake: bool,
-    /// Push to the right, up and forwards, where `Flight::slides`.
+    /// Push to the right, up and forwards, for wingmen in formation.
     pub slide: [i8; 3],
     pub target: u16,
     pub squad: Squad,
+    /// The player wants to be at the helm of a frigate rather than in a
+    /// fighter, see `World::change_ship`.
+    pub helm: bool,
+    /// Where a frigate's heavy guns point, see `pack_dir`. `fire` shoots them;
+    /// its turrets shoot by themselves.
+    pub gun: [i16; 3],
 }
 
 impl Default for Input {
@@ -174,6 +177,8 @@ impl Default for Input {
             slide: [0; 3],
             target: NO_TARGET,
             squad: Squad::default(),
+            helm: false,
+            gun: [0; 3],
         }
     }
 }
@@ -221,14 +226,10 @@ impl Body {
     /// One tick of flight. The host runs this for every ship, and a player's
     /// machine for their own, so that the controls answer at once.
     pub fn fly(&mut self, class: Class, engine_share: f32, input: &Input) {
-        if !input.flight.brakes() {
-            self.charge = 0.0;
-        }
         match (class, input.flight) {
+            (Class::Frigate, _) => self.fly_frigate(engine_share, input),
             (Class::Fighter, Flight::Plane) => self.fly_plane(engine_share, input),
-            (Class::Fighter, Flight::Weightless) => self.fly_weightless(engine_share, input),
-            (Class::Fighter, Flight::Agile | Flight::Mixed) => self.fly_agile(engine_share, input),
-            _ => self.fly_flat(class, engine_share, input),
+            (Class::Fighter, Flight::Agile) => self.fly_agile(engine_share, input),
         }
         self.rot = (self.rot * Quat::from_scaled_axis(self.spin * DT)).normalized();
         self.pos += self.vel * DT;
@@ -243,29 +244,9 @@ impl Body {
         self.rot.rotate(vec3(x, y, 1.0).normalized_or(Vec3::FORWARD))
     }
 
-    fn turn_flat(&mut self, class: Class, input: &Input) {
-        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll) * 2.2) * class.specs().turn_rate;
-        self.spin += (wanted - self.spin) * 0.12;
-    }
-
     fn slide_push(&self, input: &Input) -> Vec3 {
         let push = vec3(stick(input.slide[0]), stick(input.slide[1]), stick(input.slide[2]));
         self.rot.rotate(push * (1.0 / push.length().max(1.0)))
-    }
-
-    fn fly_weightless(&mut self, engine_share: f32, input: &Input) {
-        self.turn_flat(Class::Fighter, input);
-        // Left alone, it takes many seconds to stop: to turn back, one has to
-        // push the other way.
-        const DRAG: f32 = 0.08;
-        let boost = if input.boost { BOOST } else { 1.0 };
-        let power = health(engine_share) * boost;
-        self.vel += self.slide_push(input) * (110.0 * power * DT);
-        self.vel += self.vel * (-DRAG * DT);
-        let (speed, most) = (self.vel.length(), FIGHTER.speed * 1.15 * power);
-        if speed > most {
-            self.vel = self.vel * (1.0 - (1.0 - most / speed) * 0.05);
-        }
     }
 
     fn fly_agile(&mut self, engine_share: f32, input: &Input) {
@@ -289,17 +270,16 @@ impl Body {
         // Hard turns cost speed, which also makes them shorter.
         let effort = 1.0 - 0.13 * self.spin.x.hypot(self.spin.y);
         let speed = full * boost * effort * input.throttle as f32 / 255.0;
-        let hold = if input.flight == Flight::Mixed { 0.022 } else { 0.05 };
-        self.vel += (self.forward() * speed - self.vel) * hold;
+        self.vel += (self.forward() * speed - self.vel) * 0.05;
         self.vel += self.slide_push(input) * (170.0 * health(engine_share) * DT);
     }
 
-    fn fly_flat(&mut self, class: Class, engine_share: f32, input: &Input) {
-        let s = class.specs();
-        self.turn_flat(class, input);
+    fn fly_frigate(&mut self, engine_share: f32, input: &Input) {
+        let wanted = vec3(stick(input.pitch), stick(input.yaw), stick(input.roll)) * FRIGATE.turn_rate;
+        self.spin += (wanted - self.spin) * 0.03;
         let boost = if input.boost { BOOST } else { 1.0 };
-        let speed = s.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
-        self.vel += (self.forward() * speed - self.vel) * 0.03;
+        let speed = FRIGATE.speed * health(engine_share) * boost * input.throttle as f32 / 255.0;
+        self.vel += (self.forward() * speed - self.vel) * 0.015;
     }
 
     /// Flies like a plane in air: rolls fast, pulls up well, barely turns with
@@ -349,6 +329,12 @@ pub struct Ship {
     /// Its place in that squad, below `SQUAD`.
     pub slot: u8,
     ready_at: u32,
+    /// For frigates: what the turrets shoot at, how many volleys the heavy
+    /// guns shot, where the last one went and when the next is ready.
+    pub turret_target: u16,
+    pub volleys: u8,
+    pub gun: [i16; 3],
+    volley_at: u32,
     pub(crate) brain: Brain,
 }
 
@@ -409,6 +395,10 @@ impl World {
                 leader: NO_TARGET,
                 slot: 0,
                 ready_at: 0,
+                turret_target: NO_TARGET,
+                volleys: 0,
+                gun: [0; 3],
+                volley_at: 0,
                 brain: Brain::default(),
             };
             spawn(&mut ship, &mut w.rng);
@@ -434,7 +424,8 @@ impl World {
                 (false, Flight::Plane) => Pilot::Computer,
                 (false, _) => Pilot::Wingman,
             };
-            NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, pilot)
+            let target = if s.class == Class::Frigate { s.turret_target } else { s.input.target };
+            NetState { volleys: s.volleys, gun: s.gun, ..NetState::new(&s.body, hp, s.life, s.shots, target, s.class, s.team, pilot) }
         }));
     }
 
@@ -455,8 +446,14 @@ impl World {
             }
             let engines = ship.engine_share();
             ship.body.fly(ship.class, engines, &ship.input);
-            self.shoot(i);
+            if self.ships[i].class == Class::Frigate {
+                self.shoot_turrets(i);
+                self.shoot_volley(i);
+            } else {
+                self.shoot(i);
+            }
         }
+        self.keep_frigates_apart();
         self.crash_into_frigates();
         self.grid.build(&self.ships);
         self.move_shots();
@@ -502,12 +499,91 @@ impl World {
         Some(i)
     }
 
+    /// Puts a player where they ask to be, at the helm of a frigate or in a
+    /// fighter, if they can. Returns the ship they now fly.
+    ///
+    /// Alive, they board a friendly frigate nearby or leave theirs in a new
+    /// fighter. Destroyed, they start again in the other kind of ship.
+    pub fn change_ship(&mut self, i: usize) -> usize {
+        let old = &self.ships[i];
+        let (aboard, dead) = (old.class == Class::Frigate, old.hull <= 0.0);
+        if old.input.helm == aboard || dead && self.tick + 1 < old.respawn_at {
+            return i;
+        }
+        let Some(new) = (if aboard { self.launch(i) } else { self.board(i) }) else { return i };
+        let input = std::mem::take(&mut self.ships[i].input);
+        let kills = std::mem::take(&mut self.ships[i].kills);
+        self.ships[i].human = false;
+        for s in self.ships.iter_mut().filter(|s| s.leader == i as u16) {
+            s.leader = new as u16;
+        }
+        let ship = &mut self.ships[new];
+        (ship.human, ship.leader, ship.input, ship.kills) = (true, NO_TARGET, input, kills);
+        (ship.ready_at, ship.volley_at) = (self.tick + CHANGE_TICKS, self.tick + CHANGE_TICKS);
+        self.recruit(new);
+        new
+    }
+
+    /// The nearest friendly frigate that no player flies.
+    fn board(&self, i: usize) -> Option<usize> {
+        let me = &self.ships[i];
+        let reach = if me.hull > 0.0 { BOARD_RANGE } else { f32::MAX };
+        let distance = |s: &Ship| (s.body.pos - me.body.pos).length();
+        (0..self.ships.len())
+            .filter(|&j| {
+                let s = &self.ships[j];
+                s.class == Class::Frigate && s.team == me.team && !s.human && s.hull > 0.0 && distance(s) < reach
+            })
+            .min_by(|&a, &b| distance(&self.ships[a]).total_cmp(&distance(&self.ships[b])))
+    }
+
+    /// A fighter leaving a frigate, or its fleet if the frigate is destroyed.
+    fn launch(&mut self, frigate: usize) -> Option<usize> {
+        let (team, body, alive) = (self.ships[frigate].team, self.ships[frigate].body, self.ships[frigate].hull > 0.0);
+        let (new, _) = self
+            .ships
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.human && s.class == Class::Fighter && s.team == team)
+            .min_by_key(|(_, s)| (s.leader != NO_TARGET, s.hull > 0.0))?;
+        let ship = &mut self.ships[new];
+        ship.life = (ship.life + 1) & 3;
+        spawn(ship, &mut self.rng);
+        if alive {
+            ship.body = Body {
+                pos: body.pos + body.rot.rotate(vec3(0.0, -FRIGATE.radius - 35.0, 40.0)),
+                vel: body.vel + body.forward() * 120.0,
+                rot: body.rot,
+                ..Body::default()
+            };
+        }
+        Some(new)
+    }
+
     /// The computer flies the ship again, and its squad is dismissed.
     pub fn release_ship(&mut self, i: usize) {
         self.ships[i].human = false;
         self.ships[i].input = Input::default();
         for s in self.ships.iter_mut().filter(|s| s.leader == i as u16) {
             s.leader = NO_TARGET;
+        }
+    }
+
+    /// Frigates push each other away instead of passing through.
+    fn keep_frigates_apart(&mut self) {
+        let big: Vec<usize> = (0..self.ships.len()).filter(|&i| self.ships[i].class == Class::Frigate && self.ships[i].hull > 0.0).collect();
+        for (n, &i) in big.iter().enumerate() {
+            for &j in &big[n + 1..] {
+                let (a, b) = (self.ships[i].body, self.ships[j].body);
+                let (x, y) = (a.forward() * FRIGATE.half_length, b.forward() * FRIGATE.half_length);
+                let (gap, _) = segment_gap(a.pos - x, a.pos + x, b.pos - y, b.pos + y);
+                let deep = 2.0 * FRIGATE.radius - gap;
+                if deep > 0.0 {
+                    let push = (a.pos - b.pos).normalized_or(vec3(0.0, 1.0, 0.0)) * (deep * 0.02).min(1.0);
+                    self.ships[i].body.pos += push;
+                    self.ships[j].body.pos += -push;
+                }
+            }
         }
     }
 
@@ -527,34 +603,68 @@ impl World {
     }
 
     fn shoot(&mut self, i: usize) {
-        let ship = &self.ships[i];
-        let sp = ship.class.specs();
+        let ship = &mut self.ships[i];
         if !ship.input.fire || self.tick < ship.ready_at || ship.weapons <= 0.0 {
             return;
         }
-        let dir = match ship.class {
-            Class::Fighter => ship.body.shot_direction(&ship.input),
-            // Turrets aim by themselves at the chosen target.
-            Class::Frigate => {
-                let Some(t) = self.ships.get(ship.input.target as usize).filter(|t| t.hull > 0.0) else { return };
-                if (t.body.pos - ship.body.pos).length() > sp.range {
-                    return;
-                }
-                let spread = self.rng.in_box(0.04);
-                (ai::lead(ship.body.pos, t.body.pos, t.body.vel, SHOT_SPEED) + spread).normalized_or(Vec3::FORWARD)
-            }
-        };
-        let ship = &mut self.ships[i];
-        ship.ready_at = self.tick + sp.fire_ticks;
+        let dir = ship.body.shot_direction(&ship.input);
+        let from = ship.body.pos + dir * (FIGHTER.radius + 5.0);
+        ship.ready_at = self.tick + FIGHTER.fire_ticks;
         ship.shots = (ship.shots + 1) & 15;
-        self.shots.push(Shot {
-            pos: ship.body.pos + dir * (sp.radius + 5.0),
-            vel: dir * SHOT_SPEED,
-            dies_at: self.tick + (sp.range / SHOT_SPEED * TICK_RATE as f32) as u32,
-            owner: i as u16,
-            team: ship.team,
-            damage: sp.damage,
-        });
+        self.add_shot(i, from, dir, SHOT_SPEED, FIGHTER.range, FIGHTER.damage);
+    }
+
+    fn add_shot(&mut self, owner: usize, pos: Vec3, dir: Vec3, speed: f32, range: f32, damage: f32) {
+        let dies_at = self.tick + (range / speed * TICK_RATE as f32) as u32;
+        self.shots.push(Shot { pos, vel: dir * speed, dies_at, owner: owner as u16, team: self.ships[owner].team, damage });
+    }
+
+    /// A frigate's turrets defend it by themselves. They prefer the target its
+    /// captain has chosen, if it is close enough.
+    fn shoot_turrets(&mut self, i: usize) {
+        let ship = &self.ships[i];
+        if self.tick < ship.ready_at || ship.weapons <= 0.0 {
+            return;
+        }
+        let (pos, team) = (ship.body.pos, ship.team);
+        let reach = |s: &Ship| {
+            let dist = (s.body.pos - pos).length();
+            (s.team != team && s.hull > 0.0 && dist < FRIGATE.range).then_some(dist)
+        };
+        let still = |t: u16| self.ships.get(t as usize).is_some_and(|s| reach(s).is_some());
+        let target = if still(ship.input.target) {
+            ship.input.target
+        } else if still(ship.turret_target) && !self.tick.is_multiple_of(5) {
+            ship.turret_target
+        } else {
+            let near = self.ships.iter().enumerate().filter_map(|(j, s)| Some((j as u16, reach(s)?)));
+            near.min_by(|a, b| a.1.total_cmp(&b.1)).map_or(NO_TARGET, |t| t.0)
+        };
+        self.ships[i].turret_target = target;
+        let Some(t) = self.ships.get(target as usize) else {
+            self.ships[i].ready_at = self.tick + TICK_RATE / 4;
+            return;
+        };
+        let dir = (ai::lead(pos, t.body.pos, t.body.vel, SHOT_SPEED) + self.rng.in_box(0.04)).normalized_or(Vec3::FORWARD);
+        let ship = &mut self.ships[i];
+        ship.ready_at = self.tick + FRIGATE.fire_ticks;
+        ship.shots = (ship.shots + 1) & 15;
+        self.add_shot(i, pos + dir * (FRIGATE.radius + 5.0), dir, SHOT_SPEED, FRIGATE.range, FRIGATE.damage);
+    }
+
+    fn shoot_volley(&mut self, i: usize) {
+        let ship = &mut self.ships[i];
+        if !ship.input.fire || self.tick < ship.volley_at || ship.weapons <= 0.0 {
+            return;
+        }
+        let Some(dir) = unpack_dir(ship.input.gun) else { return };
+        ship.volley_at = self.tick + VOLLEY_TICKS;
+        ship.volleys = (ship.volleys + 1) & 3;
+        ship.gun = ship.input.gun;
+        let body = ship.body;
+        for gun in HEAVY_GUNS {
+            self.add_shot(i, body.pos + body.rot.rotate(gun), dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE);
+        }
     }
 
     fn move_shots(&mut self) {
@@ -749,6 +859,100 @@ mod tests {
         assert!(b.vel.length() > 40.0);
         fly(&mut b, Input { throttle: 255, boost: true, ..Input::default() }, 600);
         assert!(b.vel.length() > 270.0);
+    }
+
+    /// Two frigates, blue then red, far from everyone else.
+    fn frigate_world(apart: f32) -> World {
+        let mut w = World::new(0, 2, 12, 3);
+        for (i, s) in w.ships.iter_mut().enumerate() {
+            let z = if i == 1 { apart } else { 0.0 };
+            s.body = Body { pos: vec3(if i < 2 { 0.0 } else { 14_000.0 }, 0.0, z), ..Body::default() };
+        }
+        w
+    }
+
+    #[test]
+    fn heavy_guns_outrange_the_turrets() {
+        for (apart, turrets) in [(4000.0, false), (1200.0, true)] {
+            let mut w = frigate_world(apart);
+            let red = w.ships[1].body.pos;
+            for _ in 0..60 * 10 {
+                // Both stay where they are; only blue shoots.
+                w.ships[0].body = Body::default();
+                w.ships[1].body = Body { pos: red, ..Body::default() };
+                w.ships[1].weapons = 0.0;
+                w.step();
+            }
+            println!("{apart} m: hull {}, {} shots", w.ships[1].hull, w.ships[0].shots);
+            assert!(w.ships[1].hull < FRIGATE.hull - 4.0 * SHELL_DAMAGE, "{}", w.ships[1].hull);
+            assert_eq!(w.ships[0].shots > 0, turrets);
+        }
+    }
+
+    #[test]
+    fn frigates_do_not_overlap() {
+        let mut w = frigate_world(60.0);
+        w.ships[1].body.pos.x = 5.0;
+        (0..60 * 20).for_each(|_| w.step());
+        let gap = (w.ships[0].body.pos - w.ships[1].body.pos).length();
+        assert!(gap > 60.0, "{gap}");
+    }
+
+    #[test]
+    fn a_player_boards_a_frigate_and_leaves_it() {
+        let mut w = World::new(0, 2, 24, 3);
+        let me = w.take_ship(Team::Blue).unwrap();
+        let friendly = (0..2).find(|&i| w.ships[i].team == Team::Blue).unwrap();
+        w.ships[me].kills = 5;
+        let squad = w.squad(me);
+        assert_eq!(w.change_ship(me), me);
+
+        w.ships[me].input.helm = true;
+        w.ships[friendly].body.pos = w.ships[me].body.pos + vec3(0.0, 0.0, BOARD_RANGE + 500.0);
+        assert_eq!(w.change_ship(me), me, "too far");
+        w.ships[friendly].body.pos = w.ships[me].body.pos + vec3(0.0, 0.0, 500.0);
+        let aboard = w.change_ship(me);
+        assert!(aboard == friendly && w.ships[aboard].human && !w.ships[me].human);
+        assert_eq!((w.squad(aboard), w.ships[aboard].kills), (squad, 5));
+        // Another player cannot take it.
+        let other = w.take_ship(Team::Blue).unwrap();
+        w.ships[other].input.helm = true;
+        w.ships[other].body.pos = w.ships[aboard].body.pos;
+        assert_eq!(w.change_ship(other), other);
+
+        w.ships[aboard].input.helm = false;
+        let out = w.change_ship(aboard);
+        assert!(w.ships[out].class == Class::Fighter && w.ships[out].human && !w.ships[aboard].human);
+        assert_eq!((w.squad(out).len(), w.ships[out].kills), (SQUAD, 5));
+        (0..60).for_each(|_| w.step());
+        assert!(w.ships[out].hull > 0.0, "launched into the hull");
+
+        // Destroyed, they wait like anyone, then start at the helm.
+        destroy(&mut w.ships[out], w.tick);
+        w.ships[out].input.helm = true;
+        assert_eq!(w.change_ship(out), out);
+        w.tick += RESPAWN_TICKS;
+        assert_eq!(w.change_ship(out), friendly);
+    }
+
+    #[test]
+    fn a_squad_escorts_a_frigate() {
+        let mut w = World::new(0, 2, 24, 3);
+        let me = w.take_ship(Team::Blue).unwrap();
+        w.ships[me].input.helm = true;
+        w.ships[me].body.pos = w.ships[0].body.pos;
+        let me = w.change_ship(me);
+        for s in w.ships.iter_mut().filter(|s| s.team == Team::Red) {
+            (s.hull, s.respawn_at) = (0.0, u32::MAX);
+        }
+        w.ships[me].input = Input { throttle: 255, yaw: 40, helm: true, ..Input::default() };
+        let squad = w.squad(me);
+        let lives = squad.map(|i| w.ships[i as usize].life);
+        (0..60 * 40).for_each(|_| w.step());
+        let far = squad.iter().map(|&i| (w.ships[i as usize].body.pos - w.ships[me].body.pos).length()).fold(0.0, f32::max);
+        println!("escort at {far:.0} m");
+        assert!(far < 230.0, "{far}");
+        assert_eq!(lives, squad.map(|i| w.ships[i as usize].life), "one of them crashed");
     }
 
     #[test]

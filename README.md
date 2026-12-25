@@ -3,7 +3,7 @@
 Jeu de bataille de flottes spatiales, multijoueur, hébergé par un des joueurs,
 sur un moteur maison écrit en Rust.
 
-## État : étape 3 en cours, escouades jouables, frégates à venir
+## État : étape 3 en cours, escouades, frégates et artillerie jouables
 
 - `crates/battle_core` : simulation de la bataille (vol, tirs, dégâts localisés,
   pilotes de l'ordinateur), envoi trié et compressé de son état à chaque joueur,
@@ -33,23 +33,28 @@ Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot
 
 ## Pilotage
 
-Le virage assisté est le pilotage principal. La touche C passe au pilotage mixte et
-en revient ; le menu Échap propose les cinq (`crates/game/src/pilot.rs`) :
+La souris est un manche et rien ne ramène à l'horizontale (`crates/game/src/pilot.rs`).
+Le clic droit freine d'un coup et fait pivoter plus vite ; le relâcher propulse le
+vaisseau vers l'avant (`Body::fly_agile`). Le clic de la molette zoome.
 
-1. **Viseur libre** : la souris montre où aller, le vaisseau suit et s'incline.
-2. **Virage assisté** : la souris est un manche. Rien ne ramène à l'horizontale.
-3. **Avion** : il faut s'incliner puis tirer sur le manche (`Body::fly_plane`).
-4. **Apesanteur** : la souris vise, les touches poussent dans toutes les directions,
-   et le vaisseau garde son élan.
-5. **Mixte** : la souris vise comme en 4, le vaisseau avance et s'incline comme en 2.
+Les canons pivotent jusqu'à 8° autour du nez (`AIM_CONE`). L'aide à la visée, que l'on
+peut couper, dirige les tirs vers une cible proche du viseur, et le vaisseau accompagne
+en partie le mouvement de cette cible. Le test `aiming_help_makes_shots_land` mesure
+l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FOLLOW`.
 
-En 2 et 5, le clic droit freine d'un coup et fait pivoter plus vite ; le relâcher
-propulse le vaisseau vers l'avant (`Body::fly_agile`).
+## Frégates
 
-Dans tous, les canons pivotent jusqu'à 8° autour du nez (`AIM_CONE`). L'aide à
-la visée, que l'on peut couper, dirige les tirs vers une cible proche du viseur ;
-avec un manche, le vaisseau accompagne aussi le mouvement de cette cible.
-Le test `aiming_help_makes_shots_land` mesure l'effet avec un joueur simulé.
+**E** prend la barre d'une frégate alliée à moins de 1,5 km, et la quitte
+(`World::change_ship`). L'escouade suit et escorte la frégate.
+
+- **Q / D** virent, **R / Ctrl** montent et descendent, **Z / S** règlent les gaz
+  (`Body::fly_frigate`).
+- La souris vise sans tourner le vaisseau. **Clic gauche** tire une salve de quatre obus
+  toutes les 4 s, jusqu'à 5 km (`World::shoot_volley`) ; **clic droit** zoome.
+- Les tourelles tirent seules sur les ennemis proches, la cible du capitaine d'abord.
+- **V** passe de la vue extérieure à la passerelle.
+
+Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie.
 
 ## Escouade
 

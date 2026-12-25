@@ -167,6 +167,10 @@ impl Replicator {
                             notice *= 3.0;
                         }
                         t.debt += notice;
+                        // A missed volley would leave shells nobody sees.
+                        if s.volleys != seen.volleys {
+                            t.debt += 5.0;
+                        }
                         // Players are shown who aims at them.
                         if (s.target == own) != (seen.target == own) {
                             t.debt += 5.0;

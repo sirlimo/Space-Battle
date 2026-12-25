@@ -14,6 +14,7 @@ pub struct Sounds {
     manager: AudioManager<DefaultBackend>,
     laser: StaticSoundData,
     cannon: StaticSoundData,
+    volley: StaticSoundData,
     blast: StaticSoundData,
     hit: StaticSoundData,
     tick: StaticSoundData,
@@ -59,6 +60,11 @@ impl Sounds {
             p2 += (420.0 * (-t * 9.0).exp() + 55.0) / RATE as f32;
             (p2 * TAU).sin() * 0.6 * (-t * 7.0).exp() + rumble(&mut r2, &mut s2, 0.85) * (-t * 12.0).exp()
         });
+        let (mut p5, mut s5, mut r5) = (0.0, 0.0, Rng::new(14));
+        let volley = make(1.4, |t| {
+            p5 += (150.0 * (-t * 11.0).exp() + 34.0) / RATE as f32;
+            ((p5 * TAU).sin() * 1.3 * (-t * 3.2).exp() + rumble(&mut r5, &mut s5, 0.95) * 6.0 * (-t * 5.0).exp()).tanh() * 0.9
+        });
         let mut s = 0.0;
         let blast = make(1.8, |t| {
             let smooth = 0.86 + 0.12 * (t / 0.8).min(1.0);
@@ -88,7 +94,7 @@ impl Sounds {
             let hum = |f: f32| (t * f * TAU).sin();
             (hum(52.0) * 0.5 + hum(104.0) * 0.3 + hum(157.0) * 0.15 + hum(211.0) * 0.1) * (0.85 + 0.15 * hum(7.0))
         });
-        Some(Sounds { manager, laser, cannon, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
+        Some(Sounds { manager, laser, cannon, volley, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
     }
 
     fn play(&mut self, sound: StaticSoundData, gain: f32, pan: f32, pitch: f32) {
@@ -111,6 +117,8 @@ impl Sounds {
                 Noise::MyShot => (self.laser.clone(), (volume * 0.35, 0.0)),
                 Noise::Shot(p) => (self.laser.clone(), { let (g, s) = around(p, 120.0); (g * 0.3, s) }),
                 Noise::BigShot(p) => (self.cannon.clone(), { let (g, s) = around(p, 300.0); (g * 0.4, s) }),
+                Noise::Volley(_, true) => (self.volley.clone(), (volume * 0.9, 0.0)),
+                Noise::Volley(p, false) => (self.volley.clone(), { let (g, s) = around(p, 700.0); (g * 0.6, s) }),
                 Noise::Blast(p, size) => (self.blast.clone(), around(p, 120.0 + size * 5.0)),
                 Noise::IHit => (self.tick.clone(), (volume * 0.7, 0.0)),
                 Noise::ImHit => (self.hit.clone(), (volume * 0.8, 0.0)),

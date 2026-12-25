@@ -1,7 +1,8 @@
 //! Pilots for the ships without a human.
 
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn};
+use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHELL_RANGE, SHELL_SPEED, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
+use crate::state::pack_dir;
 
 #[derive(Default)]
 pub struct Brain {
@@ -110,14 +111,27 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], tick: u32) {
             ships[i].input = Input { throttle: 128, ..Input::default() };
             continue;
         };
+        let gun = heavy_target(ships, i);
         let ship = &mut ships[i];
         let to = pos - ship.body.pos;
         let (pitch, yaw, _) = steer(ship.body.rot, to.normalized_or(Vec3::FORWARD));
         ship.input.pitch = pitch;
         ship.input.yaw = yaw;
         ship.input.throttle = if to.length() > 1500.0 { 255 } else { 60 };
-        ship.input.fire = true;
+        ship.input.fire = gun.is_some();
+        ship.input.gun = gun.map_or([0; 3], pack_dir);
     }
+}
+
+/// Where a frigate's heavy guns should shoot: at the nearest enemy frigate.
+fn heavy_target(ships: &[Ship], i: usize) -> Option<Vec3> {
+    let me = &ships[i];
+    let distance = |s: &Ship| (s.body.pos - me.body.pos).length();
+    ships
+        .iter()
+        .filter(|s| s.class == Class::Frigate && s.team != me.team && s.hull > 0.0 && distance(s) < SHELL_RANGE * 0.85)
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .map(|t| lead(me.body.pos, t.body.pos, t.body.vel, SHELL_SPEED))
 }
 
 /// Fights the ship's current target. False if it has none.
@@ -134,6 +148,8 @@ fn attack(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)]) ->
 /// Where each wingman flies, seen from the leader: on both sides and a little
 /// ahead, so that the player sees them without having them in their sights.
 const PLACES: [Vec3; SQUAD] = [vec3(-24.0, 0.0, 20.0), vec3(24.0, 0.0, 20.0), vec3(-42.0, 3.0, 38.0), vec3(42.0, 3.0, 38.0)];
+/// The same around a frigate, out of the way of its guns.
+const ESCORT: [Vec3; SQUAD] = [vec3(-110.0, 10.0, 90.0), vec3(110.0, 10.0, 90.0), vec3(-130.0, 0.0, -40.0), vec3(130.0, 0.0, -40.0)];
 /// `Task::Cover` is about enemies this close to the leader.
 const COVER: f32 = 1000.0;
 /// In formation, a wingman shoots at enemies this close, and turns its nose
@@ -145,6 +161,7 @@ const LEAN: f32 = 0.26;
 fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)], shots: &[Shot]) -> bool {
     let Some(leader) = ships.get(ships[i].leader as usize).filter(|l| l.hull > 0.0) else { return false };
     let (body, squad, team, id) = (leader.body, leader.input.squad, ships[i].team, ships[i].leader);
+    let escort = leader.class == Class::Frigate;
     let enemy = |ships: &[Ship], t: u16| ships.get(t as usize).is_some_and(|t| t.team != team && t.hull > 0.0);
     // Beside the leader, the target may not be one to leave the formation for.
     let chasing = ships[i].input.flight == Flight::Plane && enemy(ships, ships[i].input.target);
@@ -179,7 +196,19 @@ fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec
         Task::Attack(_) | Task::Formation => {}
     }
 
-    let place = PLACES[ships[i].slot as usize];
+    let slot = ships[i].slot as usize;
+    let mut place = if escort { ESCORT[slot] } else { PLACES[slot] };
+    // They stay closer to their own frigate than `around` allows.
+    let others: Vec<_> = frigates.iter().filter(|f| !escort || f.0 != body.pos).copied().collect();
+    let frigates = &others[..];
+    if escort {
+        let (me, axis) = (ships[i].body.pos, body.forward() * Class::Frigate.specs().half_length);
+        let (gap, _) = segment_gap(me, body.pos + body.rot.rotate(place), body.pos - axis, body.pos + axis);
+        if gap < 65.0 {
+            // The hull is in the way: go over it first.
+            place = vec3(place.x * 0.3, 170.0, place.z);
+        }
+    }
     if !squad.armed {
         let ship = &mut ships[i];
         ship.input = hold_place(&ship.body, &body, place, body.forward(), dodge(&ship.body, team, shots), frigates);

@@ -102,7 +102,7 @@ impl Leader {
         (grown >= 0.0).then(|| ZONE[0] + (ZONE[1] - ZONE[0]) * grown.min(1.0))
     }
 
-    fn say(&mut self, news: impl Into<String>) {
+    pub fn say(&mut self, news: impl Into<String>) {
         (self.news, self.since_news) = (news.into(), 0.0);
     }
 

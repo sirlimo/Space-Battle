@@ -4,18 +4,21 @@ use battle_core::math::{Quat, Rng, Vec3};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
 use battle_core::sim::{Body, Class, Flight, Input, Squad, Task, Team, World};
-use battle_core::state::{NetState, Pilot};
+use battle_core::state::{NetState, Pilot, pack_dir};
 
 const TICKS_PER_SEND: u32 = 3;
 
 fn random_state(r: &mut Rng) -> NetState {
     let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
     let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
-    NetState::new(
+    let class = if r.unit() < 0.5 { Class::Fighter } else { Class::Frigate };
+    let (volleys, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 3, pack_dir(r.in_box(1.0))) } else { (0, [0; 3]) };
+    let state = NetState::new(
         &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
         r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
-        Class::Fighter, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
-    )
+        class, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
+    );
+    NetState { volleys, gun, ..state }
 }
 
 #[test]
@@ -54,6 +57,7 @@ fn states_round_trip_against_any_base() {
     for i in 0..5000 {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
+        (s.class, s.volleys, s.gun) = (base.class, base.volleys, base.gun); // a ship never changes class
         if i % 2 == 0 {
             // A plausible small change.
             s = base;
@@ -74,8 +78,8 @@ fn states_round_trip_against_any_base() {
 fn orders_reach_the_host() {
     let mut squad = Squad { armed: false, tasks: [Task::Attack(7), Task::Cover, Task::Engage, Task::Formation], ..Squad::default() };
     (squad.locks[0], squad.locks[2]) = (7, 1000);
-    let now = Input { squad, target: 9, slide: [1, 2, 3], flight: Flight::Mixed, ..Input::default() };
-    let before = Input { squad: Squad::default(), ..now };
+    let now = Input { squad, target: 9, helm: true, gun: pack_dir(Vec3::FORWARD), flight: Flight::Agile, ..Input::default() };
+    let before = Input { squad: Squad::default(), helm: false, gun: [0; 3], ..now };
     let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [now, now, before, before] };
     assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
 }
@@ -176,7 +180,7 @@ fn own_ship_is_predicted_exactly() {
             let (_, p): (u32, Vec<u8>) = to_client.remove(0);
             client.receive(&p).unwrap();
         }
-        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, flight: Flight::ALL[(n / 200) as usize % 5], brake: n % 150 < 50, slide: [90, 0, -40], ..Input::default() };
+        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, flight: if n / 200 % 2 == 0 { Flight::Agile } else { Flight::Plane }, brake: n % 150 < 50, ..Input::default() };
         client.input(input);
         if client.own().is_some_and(|o| o.input_done > 0) {
             let p = client.predict().unwrap();

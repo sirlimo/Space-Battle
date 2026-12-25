@@ -43,6 +43,34 @@ pub struct NetState {
     pub pilot: Pilot,
     pub class: Class,
     pub team: Team,
+    /// For frigates: counts volleys of the heavy guns, modulo 4, and where the
+    /// last one went, see `pack_dir`.
+    pub volleys: u8,
+    pub gun: [i16; 3],
+}
+
+const DIR_BITS: u32 = 10;
+const DIR_MAX: f32 = 511.0;
+
+/// A direction in few bits, to about a tenth of a degree.
+pub fn pack_dir(v: Vec3) -> [i16; 3] {
+    let v = v.normalized_or(Vec3::FORWARD);
+    [v.x, v.y, v.z].map(|c| (c * DIR_MAX).round() as i16)
+}
+/// None for a direction that was never set.
+pub fn unpack_dir(d: [i16; 3]) -> Option<Vec3> {
+    let v = vec3(d[0] as f32, d[1] as f32, d[2] as f32);
+    (v.length() > DIR_MAX * 0.5).then(|| v.normalized_or(Vec3::FORWARD))
+}
+pub(crate) fn write_dir(w: &mut BitWriter, d: [i16; 3]) {
+    d.iter().for_each(|&c| w.write((c + 512).clamp(0, 1023) as u32, DIR_BITS));
+}
+pub(crate) fn read_dir(r: &mut BitReader) -> Option<[i16; 3]> {
+    let mut d = [0; 3];
+    for c in &mut d {
+        *c = r.read(DIR_BITS)? as i16 - 512;
+    }
+    Some(d)
 }
 
 fn quantize(v: Vec3, scale: f32, limit: i32) -> [i32; 3] {
@@ -103,6 +131,8 @@ impl NetState {
             pilot,
             class,
             team,
+            volleys: 0,
+            gun: [0; 3],
         }
     }
     pub fn alive(&self) -> bool {
@@ -144,6 +174,9 @@ impl NetState {
             self.write_misc(w);
             w.write(self.class as u32, 1);
             w.write(self.team as u32, 1);
+            if self.class == Class::Frigate {
+                self.write_volleys(w);
+            }
             return;
         };
         write_triple(w, sub(self.pos, b.pos), POS_WIDTHS);
@@ -168,6 +201,13 @@ impl NetState {
         if misc {
             self.write_misc(w);
         }
+        if self.class == Class::Frigate {
+            let shot = (self.volleys, self.gun) != (b.volleys, b.gun);
+            w.flag(shot);
+            if shot {
+                self.write_volleys(w);
+            }
+        }
     }
 
     pub fn read(r: &mut BitReader, base: Option<&NetState>) -> Option<NetState> {
@@ -185,7 +225,8 @@ impl NetState {
             let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team });
+            let (volleys, gun) = if class == Class::Frigate { read_volleys(r)? } else { (0, [0; 3]) };
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, gun });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -206,6 +247,9 @@ impl NetState {
         if r.flag()? {
             (s.life, s.shots, s.target, s.pilot) = read_misc(r)?;
         }
+        if s.class == Class::Frigate && r.flag()? {
+            (s.volleys, s.gun) = read_volleys(r)?;
+        }
         Some(s)
     }
 
@@ -220,6 +264,10 @@ impl NetState {
             w.write(h as u32, 4);
         }
     }
+    fn write_volleys(&self, w: &mut BitWriter) {
+        w.write(self.volleys as u32, 2);
+        write_dir(w, self.gun);
+    }
     fn write_misc(&self, w: &mut BitWriter) {
         w.write(self.life as u32, 2);
         w.write(self.shots as u32, 4);
@@ -233,6 +281,9 @@ fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
 }
 fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
     Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
+}
+fn read_volleys(r: &mut BitReader) -> Option<(u8, [i16; 3])> {
+    Some((r.read(2)? as u8, read_dir(r)?))
 }
 fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, Pilot)> {
     let (life, shots, target) = (r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16);

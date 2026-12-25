@@ -7,8 +7,11 @@ use battle_core::ai::lead;
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
-use battle_core::sim::{AIM_CONE, Body, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, segment_gap};
-use battle_core::state::{NetState, Pilot};
+use battle_core::sim::{
+    AIM_CONE, BOARD_RANGE, Body, Class, CHANGE_TICKS, DT, HEAVY_GUNS, Input, NO_TARGET, RESPAWN_TICKS, SHELL_RANGE, SHELL_SPEED, SHOT_SPEED, SQUAD, TICK_RATE, Team, VOLLEY_TICKS,
+    segment_gap,
+};
+use battle_core::state::{NetState, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
 
 use crate::squad::{Enemy, Field, Leader};
@@ -63,11 +66,18 @@ impl Shown {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Gun {
+    Fighter,
+    Turret,
+    Heavy,
+}
+
 pub struct Tracer {
     pub pos: Vec3,
     pub vel: Vec3,
     pub team: Team,
-    pub big: bool,
+    pub kind: Gun,
     mine: bool,
     left: f32,
 }
@@ -84,6 +94,8 @@ pub enum Noise {
     MyShot,
     Shot(Vec3),
     BigShot(Vec3),
+    /// Heavy guns, and whether they are the player's.
+    Volley(Vec3, bool),
     Blast(Vec3, f32),
     IHit,
     ImHit,
@@ -108,6 +120,8 @@ pub struct Battle {
     pos_offset: Vec3,
     rot_offset: Quat,
     next_shot: u32,
+    /// The ship flown at the last update.
+    ship: Option<usize>,
     pub died_at: Option<u32>,
     /// Thrust gathered by braking, see `Body::charge`.
     pub charge: f32,
@@ -136,6 +150,7 @@ impl Battle {
             pos_offset: Vec3::ZERO,
             rot_offset: Quat::IDENTITY,
             next_shot: 0,
+            ship: None,
             died_at: None,
             charge: 0.0,
             launching: false,
@@ -197,6 +212,12 @@ impl Battle {
         self.pos_offset = self.pos_offset * (1.0 - ease);
         self.rot_offset = blend(self.rot_offset, Quat::IDENTITY, ease);
 
+        let ship = self.my_id();
+        if ship != self.ship {
+            self.ship = ship;
+            // The host does the same, see `World::change_ship`.
+            self.next_shot = self.ticks + CHANGE_TICKS;
+        }
         // After a long pause, skip ahead rather than replay it all.
         self.clock = (self.clock + dt).min(0.2);
         while self.clock >= DT {
@@ -239,10 +260,31 @@ impl Battle {
             return;
         }
         let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
-        let (team, class) = (me.state.team, me.state.class);
-        self.next_shot = self.ticks + class.specs().fire_ticks;
+        let team = me.state.team;
+        if me.state.class == Class::Frigate {
+            if let Some(dir) = unpack_dir(input.gun) {
+                self.next_shot = self.ticks + VOLLEY_TICKS;
+                self.noises.push(Noise::Volley(body.pos, true));
+                self.fire_volley(body.pos, body.rot, dir, team, true);
+            }
+            return;
+        }
+        self.next_shot = self.ticks + Class::Fighter.specs().fire_ticks;
         self.noises.push(Noise::MyShot);
         self.fire_fighter(body.pos, body.rot, body.shot_direction(&input), team, true);
+    }
+
+    /// How ready the heavy guns are, 0 to 1.
+    pub fn reloaded(&self) -> f32 {
+        1.0 - self.next_shot.saturating_sub(self.ticks) as f32 / VOLLEY_TICKS as f32
+    }
+
+    fn fire_volley(&mut self, pos: Vec3, rot: Quat, dir: Vec3, team: Team, mine: bool) {
+        for gun in HEAVY_GUNS {
+            let pos = pos + rot.rotate(gun);
+            self.tracers.push(Tracer { pos, vel: dir * SHELL_SPEED, team, kind: Gun::Heavy, mine, left: SHELL_RANGE / SHELL_SPEED });
+            self.blasts.push(Blast { pos: pos + dir * 14.0, age: 0.0, life: 0.35, size: 9.0 });
+        }
     }
 
     /// The host counts one shot from the nose; it is drawn as two, one per wing.
@@ -252,7 +294,7 @@ impl Battle {
                 pos: pos + rot.rotate(vec3(side, -0.6, 6.0)),
                 vel: dir * SHOT_SPEED,
                 team,
-                big: false,
+                kind: Gun::Fighter,
                 mine,
                 left: Class::Fighter.specs().range / SHOT_SPEED,
             });
@@ -294,7 +336,7 @@ impl Battle {
                             self.noises.push(Noise::ImHit);
                         }
                     }
-                } else if o.state.alive() {
+                } else if o.state.alive() && !state.alive() {
                     // Destroyed. The wreck's state holds where it happened.
                     let size = if state.class == Class::Frigate { 260.0 } else { 26.0 };
                     self.explode(o.pos, size);
@@ -303,8 +345,16 @@ impl Battle {
                     }
                 }
                 let shots = state.shots.wrapping_sub(o.state.shots) & 15;
-                if same_life && state.alive() && id != mine && (1..=3).contains(&shots) {
+                // A frigate's turrets shoot by themselves, even the player's.
+                let seen = id != mine || state.class == Class::Frigate;
+                if same_life && state.alive() && seen && (1..=3).contains(&shots) {
                     self.shots_of(id, &state, pos, rot);
+                }
+                if same_life && state.alive() && id != mine && state.volleys != o.state.volleys
+                    && let Some(dir) = unpack_dir(state.gun)
+                {
+                    self.noises.push(Noise::Volley(pos, false));
+                    self.fire_volley(pos, rot, dir, state.team, false);
                 }
             }
             if id == mine && state.alive() {
@@ -340,7 +390,7 @@ impl Battle {
                     pos: turret,
                     vel: dir * SHOT_SPEED,
                     team: state.team,
-                    big: true,
+                    kind: Gun::Turret,
                     mine: false,
                     left: state.class.specs().range / SHOT_SPEED,
                 });
@@ -376,15 +426,19 @@ impl Battle {
             t.pos += t.vel * dt;
             t.left -= dt;
             for &(pos, axis, radius, team) in &targets {
-                let near = radius + axis.length() + SHOT_SPEED * dt;
+                let near = radius + axis.length() + t.vel.length() * dt;
                 let to = pos - t.pos;
                 if team == t.team || to.dot(to) > near * near {
                     continue;
                 }
                 let (gap, along) = segment_gap(from, t.pos, pos - axis, pos + axis);
                 if gap < radius {
-                    let size = if t.big { 9.0 } else { 4.0 };
-                    blasts.push(Blast { pos: from + (t.pos - from) * along, age: 0.0, life: 0.22, size });
+                    let (size, life) = match t.kind {
+                        Gun::Fighter => (4.0, 0.22),
+                        Gun::Turret => (9.0, 0.22),
+                        Gun::Heavy => (42.0, 0.7),
+                    };
+                    blasts.push(Blast { pos: from + (t.pos - from) * along, age: 0.0, life, size });
                     i_hit |= t.mine;
                     return false;
                 }
@@ -413,6 +467,19 @@ impl Battle {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(NO_TARGET, |(i, _)| i)
+    }
+
+    /// How far the nearest frigate is that the player could take the helm of.
+    pub fn frigate_near(&self) -> Option<f32> {
+        let me = self.me()?;
+        self.living()
+            .filter(|(_, s)| s.state.class == Class::Frigate && s.state.team == me.state.team && s.state.pilot != Pilot::Human)
+            .map(|(_, s)| (s.pos - me.pos).length())
+            .filter(|d| *d < BOARD_RANGE)
+            .min_by(f32::total_cmp)
+    }
+    pub fn at_helm(&self) -> bool {
+        self.me().is_some_and(|m| m.state.class == Class::Frigate)
     }
 
     pub fn field(&self, sight: Vec3) -> Field {
