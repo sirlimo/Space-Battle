@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/battle_core", "crates/loadtest", "crates/session", "crates/game"]
+members = ["crates/battle_core", "crates/loadtest", "crates/session", "crates/game", "crates/launcher"]
 
 [profile.release]
 debug = 1
