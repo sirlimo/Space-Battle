@@ -928,16 +928,22 @@ impl World {
     }
 
     fn crash_into_frigates(&mut self) {
-        let hulls: Vec<(Vec3, Vec3)> = self
+        // The hull, and the tower that stands on it.
+        let hulls: Vec<[(Vec3, Vec3, f32); 2]> = self
             .ships
             .iter()
             .filter(|s| s.class == Class::Frigate && s.hull > 0.0)
-            .map(|s| (s.body.pos, s.body.forward() * FRIGATE.half_length))
+            .map(|s| {
+                let axis = s.body.forward() * FRIGATE.half_length;
+                let head = parts(s.class, s.team).iter().find(|p| p.kind == Kind::Bridge).map_or(Vec3::ZERO, |p| p.pos);
+                let at = |y: f32| s.body.pos + s.body.rot.rotate(vec3(0.0, y, head.z));
+                [(s.body.pos - axis, s.body.pos + axis, FRIGATE.radius), (at(0.0), at(head.y), 14.0)]
+            })
             .collect();
         for ship in self.ships.iter_mut().filter(|s| s.class == Class::Fighter && s.hull > 0.0) {
             let p = ship.body.pos;
             let before = p - ship.body.rush * DT;
-            if hulls.iter().any(|&(c, axis)| segment_gap(before, p, c - axis, c + axis).0 < FRIGATE.radius) {
+            if hulls.iter().flatten().any(|&(a, b, radius)| segment_gap(before, p, a, b).0 < radius) {
                 destroy(ship, self.tick);
             }
         }
@@ -1127,7 +1133,7 @@ struct Grid {
 }
 
 /// No part of a frigate is farther than this from its axis.
-pub const FRIGATE_REACH: f32 = 52.0;
+pub const FRIGATE_REACH: f32 = 68.0;
 
 const CELL: f32 = 200.0;
 const BUCKETS: usize = 4096;

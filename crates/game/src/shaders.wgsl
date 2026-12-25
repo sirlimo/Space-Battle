@@ -70,18 +70,27 @@ struct ShipOut {
     @location(7) to_core: vec3f,
     @location(8) @interpolate(flat) lit: vec3f,
     @location(9) @interpolate(flat) wrecked: f32,
+    @location(10) bare: vec3f, // the normal as in the mesh
 }
 
 @vertex
 fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) paint: f32, s: Ship) -> ShipOut {
     var o: ShipOut;
-    // The number of the part comes with the paint, see `mark_parts`. A negative
-    // state means that all of this is destroyed.
-    let part = floor(paint / 8.0);
-    let kind = paint - part * 8.0;
+    // What the paint also tells is in `mesh/wreck.rs`. A negative state means that
+    // all of this is destroyed, a negative scale that the player is on the bridge.
+    let code = u32(paint);
+    let kind = f32(code & 7u);
+    let part = (code >> 3u) & 31u;
     let bits = u32(max(s.state.w, 0.0));
-    o.wrecked = select(0.0, 1.0, s.state.w < 0.0 || (part > 0.0 && ((bits >> u32(max(part - 1.0, 0.0))) & 1u) == 1u));
-    o.at = turn(s.rot, pos * s.place.w) + s.place.xyz;
+    let lost = part > 0u && (s.state.w < 0.0 || ((bits >> (part - 1u)) & 1u) == 1u);
+    if part > 0u && (lost != ((code & 256u) != 0u) || (s.place.w < 0.0 && (code & 512u) != 0u)) {
+        // Not in this state: all corners in one point.
+        o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    o.wrecked = f32(lost);
+    o.bare = normal;
+    o.at = turn(s.rot, pos * abs(s.place.w)) + s.place.xyz;
     // Frigates carry their black hole in their middle.
     o.to_core = turn(s.rot, -pos);
     o.clip = project(o.at);
@@ -98,8 +107,59 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
 // Kept with the image, for `lens`. 0 is infinitely far.
 fn nearness(at: vec3f) -> f32 { return 1.0 / max(length(at), 0.01); }
 
+// A screen at work: lines of text, a curve that runs, cells that blink.
+fn screen(i: ShipOut, p: vec3f) -> vec3f {
+    let n = abs(i.bare);
+    let q = select(select(p.xz, p.zy, n.x > 0.8), p.xy, n.z > 0.8) * select(7.0, 3.2, n.z > 0.8 || n.x > 0.8);
+    let t = scene.lens.w;
+    let pane = floor(q / 4.0);
+    let mood = hash(vec3f(pane, 5.0));
+    let line = floor(q.y * 2.5);
+    let text = step(0.35, hash(vec3f(floor(q.x * 5.0), line, floor(t * (0.3 + mood.x)))).x) * step(0.35, fract(q.y * 2.5));
+    let curve = 2.0 + sin(q.x * 2.1 + t * (1.0 + 2.0 * mood.y)) * 0.8 + sin(q.x * 5.3 - t * 2.3) * 0.35;
+    let wave = smoothstep(0.16, 0.0, abs(q.y - pane.y * 4.0 - curve));
+    let grid = step(0.94, max(fract(q.x), fract(q.y)));
+    let shown = select(wave * 1.4 + grid * 0.18, text * 0.55, mood.z > 0.5);
+    return i.color * (0.10 + shown);
+}
+
+// Inside the bridge. `power` is -1, less when all goes wrong there.
+fn indoors(i: ShipOut) -> vec3f {
+    let alarm = clamp(-i.power - 1.0, 0.0, 1.0);
+    let p = i.local + i.state.xyz;
+    let t = scene.lens.w;
+    let flicker = 1.0 - 0.7 * alarm * step(0.6, hash(vec3f(floor(t * 9.0), 1.0, 2.0)).x);
+    if i.kind == 5.0 {
+        // Some screens are out.
+        return screen(i, p) * 1.5 * (1.0 - alarm * step(0.55, hash(vec3f(floor(t * 5.0) * 0.1, floor(p.x / 1.2), floor(p.z / 2.0))).x));
+    }
+    if i.kind == 3.0 { return i.color * 1.5 * flicker; }
+    let n = normalize(i.bare);
+    // Lamps in the ceiling at the back, sky ahead.
+    let deep = smoothstep(0.0, -1.7, p.y);
+    var light = vec3f(0.17, 0.20, 0.26) * (0.75 + 0.25 * n.y);
+    light += vec3f(0.85, 0.92, 1.0) * max(n.y, 0.0) * mix(0.40, 0.16, smoothstep(-6.0, 4.0, p.z));
+    light += vec3f(0.35, 0.5, 0.8) * max(n.z * 0.9 + n.y * 0.4, 0.0) * smoothstep(-9.0, 9.0, p.z) * 0.6;
+    // Screens light the faces and hands of those in the pits.
+    light += vec3f(0.15, 0.75, 1.0) * max(n.z * 0.8 + 0.35, 0.0) * deep * 0.9;
+    // Strips along the edge of the walkway.
+    light += vec3f(0.7, 0.85, 1.0) * exp(-abs(abs(p.x) - 1.75) * 1.6) * smoothstep(0.1, -0.3, p.y) * 0.5;
+    light = mix(light * flicker, vec3f(1.0, 0.10, 0.05) * (0.35 + 0.35 * sin(t * 5.0)), alarm * 0.6);
+    let rim = pow(1.0 - abs(dot(normalize(i.normal), normalize(i.at))), 3.0);
+    return i.color * light * 1.5 + vec3f(0.10, 0.18, 0.28) * rim * 0.10;
+}
+
 @fragment
 fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
+    if i.power < -0.5 {
+        return vec4f(indoors(i), nearness(i.at));
+    }
+    if i.kind == 4.0 {
+        // The torn edge of a part.
+        let heat = clouds(i.local * 1.1 + 3.0, 3);
+        let glow = smoothstep(0.38, 0.62, heat) * (0.75 + 0.25 * sin(scene.lens.w * 2.6 + i.local.x * 0.7 + i.local.z));
+        return vec4f(vec3f(0.03) + vec3f(3.2, 0.75, 0.12) * glow, nearness(i.at));
+    }
     if i.kind == 2.0 && i.wrecked == 0.0 {
         return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), nearness(i.at));
     }
@@ -114,12 +174,12 @@ fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     // Burns spread as the hull is damaged.
     let burnt = smoothstep(0.62, 0.42, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - i.state.x)) * i.state.x;
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
-    let base = mix(mix(i.color, vec3f(0.02), burnt * 0.85), vec3f(0.035) * ash, i.wrecked * 0.94);
+    let base = mix(mix(i.color, vec3f(0.02), burnt * 0.85), vec3f(0.06) * ash, i.wrecked * 0.45);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
     c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - max(burnt, i.wrecked));
     if i.wrecked > 0.0 {
         // Embers.
-        let glow = smoothstep(0.60, 0.72, clouds(i.local * 0.9 + 7.0, 3));
+        let glow = smoothstep(0.66, 0.76, clouds(i.local * 0.9 + 7.0, 3));
         c += vec3f(2.4, 0.6, 0.12) * glow * (0.7 + 0.3 * sin(scene.lens.w * 3.0 + i.local.x + i.local.z));
     }
     c += vec3f(0.25, 0.4, 0.7) * rim * 0.18;

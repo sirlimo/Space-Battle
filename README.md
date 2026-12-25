@@ -58,7 +58,7 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
   900 m. Ils visent mal au début, puis de mieux en mieux tant qu'un chasseur reste à
   portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant. Ils se partagent les chasseurs
   proches : trois canons au plus sur le même, six sur la cible du capitaine.
-- **V** passe de la vue extérieure à la passerelle.
+- **V** passe de la vue extérieure au pont de commandement, avec son équipage.
 
 Un bouclier de 4000 points (`SHIELD`) prend les dégâts avant la coque et se recharge après
 6 s sans être touché. Il suit la forme du vaisseau (`mesh::Shield`) et ne se voit qu'aux
@@ -84,6 +84,11 @@ Un tir touche la première chose sur son chemin, pièce ou coque (`parts::strike
 prend tout tant qu'il tient ; ensuite la pièce prend les dégâts et la coque la moitié. Une pièce détruite le reste
 jusqu'au prochain vaisseau. Sans passerelle une frégate ne tourne plus, sans moteurs elle dérive, sans trou noir
 elle ne saute plus. L'ordinateur vise lui aussi les pièces (`ai::weak_spot`).
+
+Chaque pièce a aussi son modèle à moitié détruit, tiré du modèle neuf (`mesh/wreck.rs`) : une grande morsure aux
+bords rougeoyants, des tôles tordues, des poutres à nu. Les deux sont dans le même maillage, et `ship_vertex` ne
+garde que celui qui convient, sans rien dessiner de plus. Le pont et son équipage sont dans `mesh/bridge.rs` ;
+`scene::add_bridge` les anime.
 
 ## Trous noirs
 

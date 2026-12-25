@@ -94,7 +94,7 @@ fn slim() -> Plan {
     for x in [29.0, -29.0] {
         parts.push(part(Kind::Engine, vec3(x, -1.0, -129.0), 6.0, 300.0));
     }
-    parts.push(part(Kind::Bridge, vec3(0.0, 30.0, -90.0), 9.0, 600.0));
+    parts.push(part(Kind::Bridge, vec3(0.0, 52.5, -78.0), 11.0, 600.0));
     parts.push(part(Kind::Drive, Vec3::ZERO, 16.0, 600.0));
     let blocks = vec![
         block((-142.0, -118.0), (-23.0, 23.0), (-13.0, 13.0)),
@@ -110,7 +110,8 @@ fn slim() -> Plan {
         block((108.0, 140.0), (-12.0, 12.0), (-8.0, 8.0)),
         block((140.0, 164.0), (-6.0, 6.0), (-5.0, 5.0)),
         // Tower.
-        block((-114.0, -60.0), (-11.0, 11.0), (13.0, 25.0)),
+        block((-106.0, -64.0), (-10.0, 10.0), (13.0, 30.0)),
+        block((-94.0, -72.0), (-7.0, 7.0), (30.0, 45.0)),
     ];
     Plan { parts, blocks }
 }
@@ -124,14 +125,15 @@ fn fork() -> Plan {
     for x in [-26.0, 26.0] {
         parts.push(part(Kind::Engine, vec3(x, 0.0, -146.0), 7.0, 300.0));
     }
-    parts.push(part(Kind::Bridge, vec3(0.0, 31.5, -113.0), 9.0, 600.0));
+    parts.push(part(Kind::Bridge, vec3(0.0, 46.5, -108.0), 11.0, 600.0));
     parts.push(part(Kind::Drive, Vec3::ZERO, 18.0, 600.0));
     let mut blocks = vec![
         block((-166.0, -148.0), (-21.0, 21.0), (-9.0, 11.0)),
         block((-148.0, -131.0), (-25.0, 25.0), (-12.0, 15.0)),
         block((-131.0, -46.0), (-36.0, 36.0), (-14.0, 18.0)),
         // Tower.
-        block((-131.0, -80.0), (-10.0, 10.0), (15.0, 27.0)),
+        block((-136.0, -94.0), (-10.0, 10.0), (14.0, 26.0)),
+        block((-124.0, -102.0), (-7.0, 7.0), (26.0, 39.0)),
     ];
     // The prongs, from the body to their tips.
     for (z, x, high) in [

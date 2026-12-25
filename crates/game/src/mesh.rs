@@ -2,11 +2,15 @@
 
 use battle_core::math::{Rng, Vec3, vec3};
 use battle_core::guns::{FLAK_PIVOT, mounts};
-use battle_core::parts::{Kind, parts};
+use battle_core::parts::Kind;
 use battle_core::sim::{Class, Team};
 use bytemuck::{Pod, Zeroable};
 
+pub mod bridge;
 pub mod frigates;
+mod wreck;
+
+use wreck::{ALL, tag_of, wrecks};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -25,6 +29,10 @@ enum Paint {
     Team = 1,
     Engine = 2,
     Light = 3,
+    /// Torn metal, still glowing.
+    Hot = 4,
+    /// A screen at work.
+    Screen = 5,
 }
 
 /// The black hole that a fighter carries.
@@ -66,31 +74,11 @@ const DARK: [f32; 3] = [0.10, 0.11, 0.13];
 const PALE: [f32; 3] = [0.62, 0.64, 0.67];
 const GLASS: [f32; 3] = [0.03, 0.05, 0.08];
 
-/// Writes on each triangle which part of the ship it belongs to, so that it goes
-/// dark when that is destroyed. Turrets are drawn apart.
-fn mark_parts(mesh: &mut [Vertex], class: Class, team: Team) {
-    for t in mesh.chunks_mut(3) {
-        let middle = t.iter().map(|v| vec3(v.pos[0], v.pos[1], v.pos[2])).fold(Vec3::ZERO, |a, p| a + p) * (1.0 / 3.0);
-        let lamp = t[0].kind == Paint::Engine as i32 as f32;
-        let near = parts(class, team).iter().position(|p| {
-            let reach = match p.kind {
-                Kind::Heavy | Kind::Flak => return false,
-                // The lamps around the hole.
-                Kind::Drive if class == Class::Frigate && lamp => 1.8,
-                Kind::Drive => return false,
-                _ => 1.25,
-            };
-            (middle - p.pos).length() < p.radius * reach
-        });
-        if let Some(i) = near {
-            t.iter_mut().for_each(|v| v.kind += 8.0 * (i + 1) as f32);
-        }
-    }
-}
-
 #[derive(Default)]
 struct Builder {
     out: Vec<Vertex>,
+    /// What is built next belongs to this part of the ship, see `wreck`.
+    tag: u32,
 }
 
 impl Builder {
@@ -105,7 +93,7 @@ impl Builder {
             n = -n;
         }
         for v in p {
-            self.out.push(Vertex { pos: [v.x, v.y, v.z], normal: [n.x, n.y, n.z], color, kind: paint as i32 as f32 });
+            self.out.push(Vertex { pos: [v.x, v.y, v.z], normal: [n.x, n.y, n.z], color, kind: (paint as u32 + self.tag) as f32 });
         }
     }
     fn quad(&mut self, p: [Vec3; 4], inside: Vec3, color: [f32; 3], paint: Paint) {
@@ -163,7 +151,7 @@ fn disc(c: Vec3, r: f32) -> Vec<Vec3> {
 /// Heavy turret, its barrels, anti-aircraft gun, its barrels. Turrets stand on
 /// the origin; barrels turn around it.
 pub fn turrets() -> [Vec<Vertex>; 4] {
-    let mut heavy = Builder::default();
+    let mut heavy = Builder { tag: ALL, ..Builder::default() };
     heavy.loft(&[disc(Vec3::ZERO, 4.2), disc(vec3(0.0, 0.9, 0.0), 4.2)], DARK, Paint::Plain);
     // An armoured house: sloped front, overhanging back.
     let slab = |w: f32, front: f32, back: f32, y: f32| vec![vec3(-w, y, back), vec3(w, y, back), vec3(w * 0.8, y, front), vec3(-w * 0.8, y, front)];
@@ -172,7 +160,7 @@ pub fn turrets() -> [Vec<Vertex>; 4] {
     heavy.block(vec3(0.0, 4.7, -2.6), vec3(2.6, 0.2, 1.0), HULL, Paint::Team);
     heavy.both_sides(|b, s| b.block(vec3(s * 4.5, 3.4, -2.0), vec3(0.7, 0.5, 0.5), DARK, Paint::Plain));
 
-    let mut barrels = Builder::default();
+    let mut barrels = Builder { tag: ALL, ..Builder::default() };
     barrels.both_sides(|b, s| {
         let x = s * 1.7;
         b.loft(&[ring(x, 0.0, 1.05, 1.05, 2.0, 8), ring(x, 0.0, 0.95, 0.95, 6.8, 8)], HULL, Paint::Plain);
@@ -180,12 +168,12 @@ pub fn turrets() -> [Vec<Vertex>; 4] {
         b.loft(&[ring(x, 0.0, 0.78, 0.78, 15.4, 8), ring(x, 0.0, 0.78, 0.78, 17.0, 8)], DARK, Paint::Plain);
     });
 
-    let mut flak = Builder::default();
+    let mut flak = Builder { tag: ALL, ..Builder::default() };
     flak.loft(&[disc(Vec3::ZERO, 1.6), disc(vec3(0.0, 0.5, 0.0), 1.5)], DARK, Paint::Plain);
     flak.both_sides(|b, s| b.block(vec3(s * 1.25, FLAK_PIVOT * 0.8, 0.0), vec3(0.3, 1.1, 0.9), PALE, Paint::Plain));
     flak.block(vec3(0.0, 1.0, -1.1), vec3(1.0, 0.7, 0.3), HULL, Paint::Team);
 
-    let mut quick = Builder::default();
+    let mut quick = Builder { tag: ALL, ..Builder::default() };
     quick.block(vec3(0.0, 0.0, -0.2), vec3(0.9, 0.5, 1.1), HULL, Paint::Plain);
     quick.both_sides(|b, s| {
         for y in [-0.28, 0.28] {
@@ -196,7 +184,10 @@ pub fn turrets() -> [Vec<Vertex>; 4] {
     for v in heavy.out.iter_mut().chain(&mut barrels.out) {
         v.pos = v.pos.map(|c| c * 1.3);
     }
-    [heavy.out, barrels.out, flak.out, quick.out]
+    [heavy, barrels, flak, quick].map(|mut b| {
+        wrecks(&mut b.out);
+        b.out
+    })
 }
 
 pub fn fighter() -> Vec<Vertex> {
@@ -211,9 +202,11 @@ pub fn fighter() -> Vec<Vertex> {
         color: PALE,
     };
     body.add(&mut b);
+    b.tag = tag_of(Class::Fighter, Team::Blue, Kind::Drive, 0);
     frigates::hoop(&mut b, vec3(0.0, 1.12, well), vec3(0.0, 1.0, 0.0), [0.74, 0.92, 0.09], DARK, Paint::Plain, 20);
     frigates::hoop(&mut b, vec3(0.0, 0.2, well), vec3(0.0, 1.0, 0.0), [0.76, 0.83, 0.5], DARK, Paint::Plain, 20);
     frigates::hoop(&mut b, vec3(0.0, 0.72, well), vec3(0.0, 1.0, 0.0), [0.70, 0.78, 0.05], DARK, Paint::Engine, 20);
+    b.tag = 0;
     b.loft(
         &[
             ring(0.0, 0.8, 0.45, 0.2, -1.6, 6),
@@ -233,14 +226,18 @@ pub fn fighter() -> Vec<Vertex> {
         b.loft(&[wing(3.2, -4.8, 0.4, 0.26, -0.25), wing(4.6, -4.8, -0.9, 0.2, -0.42)], HULL, Paint::Team);
         b.loft(&[wing(4.6, -4.8, -0.9, 0.18, -0.42), wing(6.6, -4.9, -2.7, 0.06, -0.65)], HULL, Paint::Plain);
         // Cannon.
+        let side = if s < 0.0 { 0 } else { 1 };
+        b.tag = tag_of(Class::Fighter, Team::Blue, Kind::Gun, side);
         b.loft(&[ring(s * 4.2, -0.6, 0.2, 0.2, -2.6, 6), ring(s * 4.2, -0.6, 0.12, 0.12, 4.4, 6)], DARK, Paint::Plain);
         // Engine and its flame.
+        b.tag = tag_of(Class::Fighter, Team::Blue, Kind::Engine, side);
         b.loft(
             &[ring(s * 1.9, 0.15, 0.7, 0.7, -5.9, 8), ring(s * 1.9, 0.15, 0.95, 0.95, -4.0, 8), ring(s * 1.8, 0.1, 0.55, 0.5, 0.6, 8)],
             DARK,
             Paint::Plain,
         );
         b.loft(&[ring(s * 1.9, 0.15, 0.5, 0.5, -6.0, 8), ring(s * 1.9, 0.15, 0.5, 0.5, -5.8, 8)], DARK, Paint::Engine);
+        b.tag = 0;
         // Tail fin.
         b.loft(
             &[
@@ -251,7 +248,7 @@ pub fn fighter() -> Vec<Vertex> {
             Paint::Team,
         );
     });
-    mark_parts(&mut b.out, Class::Fighter, Team::Blue);
+    wrecks(&mut b.out);
     b.out
 }
 
@@ -332,16 +329,14 @@ fn slim_hull() -> Vec<Vertex> {
             }
             // Lamps in the throat, turned to the hole.
             if i % 6 == 2 {
+                b.tag = tag_of(Class::Frigate, Team::Blue, Kind::Drive, 0);
                 let lamp = |r: f32| [round(i, 9.0, r), round(i + 1, 9.0, r), round(i + 1, 3.5, r), round(i, 3.5, r)];
                 b.quad(lamp(17.8), round(i, 6.0, 60.0), DARK, Paint::Engine);
+                b.tag = 0;
             }
         }
     });
-    // Tower and bridge.
-    b.loft(&[rect(0.0, 18.0, 12.0, 7.0, -114.0), rect(0.0, 19.0, 11.0, 7.0, -74.0), rect(0.0, 17.0, 8.0, 4.0, -56.0)], PALE, Paint::Plain);
-    b.loft(&[rect(0.0, 29.0, 9.0, 4.0, -108.0), rect(0.0, 29.0, 8.0, 3.5, -84.0)], HULL, Paint::Plain);
-    b.block(vec3(0.0, 29.5, -83.6), vec3(7.0, 1.0, 0.4), [1.0, 0.86, 0.6], Paint::Light);
-    b.block(vec3(0.0, 38.0, -100.0), vec3(0.5, 6.0, 0.5), DARK, Paint::Plain);
+    frigates::tower(&mut b, Team::Blue, 14.0);
     // Coloured bands across the top.
     for z in [-128.0, 86.0] {
         b.block(vec3(0.0, frigate_size(z)[2], z), vec3(frigate_size(z)[0] * 0.55, 1.6, 3.0), HULL, Paint::Team);
@@ -351,12 +346,18 @@ fn slim_hull() -> Vec<Vertex> {
         let flank = |x: f32, w: f32, h: f32, z: f32| ring(s * x, -1.0, w, h, z, 8);
         b.loft(&[flank(29.0, 5.0, 5.5, -128.0), flank(30.0, 7.0, 7.5, -108.0), flank(29.0, 6.0, 8.0, -66.0), flank(21.0, 3.0, 5.0, -34.0)], HULL, Paint::Plain);
         b.block(vec3(s * 35.6, -1.0, -87.0), vec3(1.4, 1.8, 16.0), HULL, Paint::Team);
-        b.loft(&[ring(s * 29.0, -1.0, 4.0, 4.4, -129.0, 8), ring(s * 29.0, -1.0, 4.0, 4.4, -127.0, 8)], DARK, Paint::Engine);
+        // In the same order as the parts.
+        let engine = |n: usize| tag_of(Class::Frigate, Team::Blue, Kind::Engine, if s > 0.0 { n } else { n + 1 });
+        b.tag = engine(4);
+        b.loft(&[ring(s * 29.0, -1.0, 5.2, 5.6, -131.5, 10), ring(s * 29.0, -1.0, 4.8, 5.2, -122.0, 10)], DARK, Paint::Plain);
+        b.loft(&[ring(s * 29.0, -1.0, 4.0, 4.4, -132.0, 8), ring(s * 29.0, -1.0, 4.0, 4.4, -130.0, 8)], DARK, Paint::Engine);
         // Main engines.
-        for (x, y) in [(9.0, 5.2), (9.0, -5.6)] {
+        for (n, (x, y)) in [(9.0, 5.2), (9.0, -5.6)].into_iter().enumerate() {
+            b.tag = engine(2 * n);
             b.loft(&[ring(s * x, y, 6.2, 5.0, -150.0, 10), ring(s * x, y, 5.6, 4.6, -138.0, 10)], DARK, Paint::Plain);
             b.loft(&[ring(s * x, y, 5.0, 4.0, -150.6, 10), ring(s * x, y, 5.0, 4.0, -149.0, 10)], DARK, Paint::Engine);
         }
+        b.tag = 0;
         // Rows of windows along the walls.
         for row in 0..3 {
             for i in 0..42 {
@@ -400,7 +401,7 @@ fn slim_hull() -> Vec<Vertex> {
 /// ship's axis.
 pub fn core_ring() -> Vec<Vertex> {
     const PARTS: usize = 48;
-    let mut b = Builder::default();
+    let mut b = Builder { tag: ALL, ..Builder::default() };
     let place = |k: f32, r: f32, z: f32| {
         let a = k / PARTS as f32 * std::f32::consts::TAU;
         vec3(a.cos() * r, a.sin() * r, z)
@@ -419,6 +420,7 @@ pub fn core_ring() -> Vec<Vertex> {
             b.loft(&[slice(k - 0.6, 0.90, 1.035, 0.085), slice(k + 1.6, 0.90, 1.035, 0.085)], DARK, Paint::Plain);
         }
     }
+    wrecks(&mut b.out);
     b.out
 }
 
@@ -436,16 +438,17 @@ pub struct Shield {
 
 impl Shield {
     pub fn new(team: Team) -> Shield {
+        let frigate_top = frigates::frigate(team).bridge.y + 5.0;
         let mut reach = vec![[0.0f32; SIDES]; SLICES];
         let mut cover = |p: Vec3| {
             // The mast would only make a spike.
-            if p.y < 35.0 {
+            if p.y < frigate_top {
                 let (slice, side) = Self::cell(p);
                 let r = &mut reach[slice.round() as usize][side.round() as usize % SIDES];
                 *r = r.max(p.x.hypot(p.y));
             }
         };
-        for t in frigates::frigate(team).hull.chunks(3) {
+        for t in frigates::frigate(team).hull.chunks(3).filter(|t| t[0].kind as u32 & wreck::WRECK == 0) {
             let [a, b, c] = [0, 1, 2].map(|i| vec3(t[i].pos[0], t[i].pos[1], t[i].pos[2]));
             let steps = ((b - a).length().max((c - a).length()).max((c - b).length()) / 2.0).ceil().max(1.0) as usize;
             for i in 0..=steps {
@@ -536,13 +539,13 @@ mod tests {
         for team in [Team::Blue, Team::Red] {
             let s = Shield::new(team);
             let r = |x: f32, y: f32, z: f32| { let p = s.touch(vec3(x, y, z)); p.x.hypot(p.y) };
-            let tower = frigates::frigate(team).bridge.z - 15.0;
+            let tower = frigates::frigate(team).bridge.z;
             // Wide over the flanks, high over the tower, and thin under it.
             println!("side {:.0}, tower {:.0}, belly {:.0}", r(1.0, 0.0, -90.0), r(0.0, 1.0, tower), r(0.0, -1.0, tower));
-            assert!(r(1.0, 0.0, -90.0) > 36.0 && r(0.0, 1.0, tower) > 32.0 && r(0.0, -1.0, tower) < 28.0);
+            assert!(r(1.0, 0.0, -90.0) > 36.0 && r(0.0, 1.0, tower) > 48.0 && r(0.0, -1.0, tower) < 28.0);
             // Hardly any of the hull sticks out.
             let hull = &frigates::frigate(team).hull;
-            let out = hull.iter().filter(|v| v.pos[1] < 35.0 && v.pos[0].hypot(v.pos[1]) > r(v.pos[0], v.pos[1], v.pos[2]) + 1.0).count();
+            let out = hull.iter().filter(|v| v.pos[1] < frigates::frigate(team).bridge.y + 5.0 && v.pos[0].hypot(v.pos[1]) > r(v.pos[0], v.pos[1], v.pos[2]) + 1.0).count();
             assert!(out * 100 < hull.len(), "{out} of {}", hull.len());
         }
     }

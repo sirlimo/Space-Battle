@@ -7,7 +7,8 @@ use battle_core::sim::{BOOST, Class, Team};
 
 use crate::battle::{Battle, Gun, Mouth, Shown};
 use crate::mesh::FIGHTER_CORE;
-use crate::mesh::frigates::{facing, frigate};
+use crate::mesh::bridge::{self, Pose};
+use crate::mesh::frigates::{facing, floor, frigate};
 use crate::render::{Bubble, Camera, Frame, Glow, Hole, ShipInstance};
 
 const DUST: usize = 260;
@@ -59,16 +60,27 @@ impl Scene {
     }
 
     /// Looks at a frigate alone, to judge its shape: how far around it and above
-    /// it the camera is, in degrees, how far away, how far it is with a trip, and
-    /// its team, or 2 for a fighter.
+    /// it the camera is, in degrees, how far away, how far it is with a trip
+    /// (or -1 to stand on its bridge), and its team, or 2 for a fighter.
     pub fn show_frigate(&mut self, view: [f32; 6], dt: f32) -> Frame {
         self.seconds += dt;
         let [around, above, far, stage, team, broken] = view;
         let broken = broken as u32;
         let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), around.to_radians()) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), above.to_radians());
         self.camera = Camera { pos: Vec3::ZERO, rot: from, fov: 0.7 };
-        let at = from.rotate(Vec3::FORWARD) * far;
+        let mut at = from.rotate(Vec3::FORWARD) * far;
         let mut frame = Frame { seconds: self.seconds, ..Frame::default() };
+        if stage < 0.0 {
+            // On its bridge, looking there.
+            let team = if team > 0.5 { Team::Red } else { Team::Blue };
+            self.camera.fov = 1.1;
+            at = -frigate(team).bridge;
+            add_ship(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, 0.8, [0.0; 2], broken);
+            add_core(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, self.seconds * 0.3, 0.0, [0.0; 2], broken);
+            add_guns(&mut frame, &Guns::new(team), at, Quat::IDENTITY, team, 0.0, [0.0; 2], true);
+            add_bridge(&mut frame, at, Quat::IDENTITY, team, if broken != 0 { 1.0 } else { 0.0 });
+            return frame;
+        }
         if team > 1.5 {
             add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, 0.8, [0.0; 2], broken);
             add_damage(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, broken, Vec3::FORWARD * 100.0);
@@ -86,7 +98,7 @@ impl Scene {
         add_core(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, self.seconds * 0.3, work_of(trip), [0.0; 2], broken);
         let mut guns = Guns::new(team);
         guns.broken = broken_guns(|p| broken & 1 << p == 0);
-        add_guns(&mut frame, &guns, at, Quat::IDENTITY, team, 0.0, [0.0; 2]);
+        add_guns(&mut frame, &guns, at, Quat::IDENTITY, team, 0.0, [0.0; 2], false);
         if let Some(trip) = trip {
             add_trip(&mut frame, at, team, trip, false);
         }
@@ -105,7 +117,7 @@ impl Scene {
             add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2], 0);
             add_core(&mut frame, inv(p), rot, class, team, self.seconds * 0.3, 0.0, [0.0; 2], 0);
             if class == Class::Frigate {
-                add_guns(&mut frame, &Guns::new(team), inv(p), rot, team, 0.0, [0.0; 2]);
+                add_guns(&mut frame, &Guns::new(team), inv(p), rot, team, 0.0, [0.0; 2], false);
             }
         };
         show(vec3(150.0, -30.0, 420.0), Class::Frigate, Team::Blue);
@@ -146,6 +158,11 @@ impl Scene {
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
             let at = s.pos - eye;
             add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit], broken);
+            let aboard = own && self.helm && self.cockpit;
+            if aboard {
+                let lost = parts(s.state.class, s.state.team).iter().enumerate().any(|(i, p)| p.kind == Kind::Bridge && broken & 1 << i != 0);
+                add_bridge(&mut frame, at, s.rot, s.state.team, if lost { 1.0 } else { hit * 0.5 });
+            }
             if at.length() < if s.state.class == Class::Frigate { 5000.0 } else { 900.0 } {
                 add_damage(&mut frame, at, s.rot, s.state.class, s.state.team, broken, s.vel);
             }
@@ -167,7 +184,8 @@ impl Scene {
                 let light = team_light(s.state.team).map(|c| (c + 0.5) * 1.6 * rushing);
                 frame.glows.push(Glow { from: arr(at - s.vel * 0.09, 1.3), to: arr(at, 0.0), color: [light[0], light[1], light[2], 0.0] });
             }
-            if (s.pos - eye).length() < 6000.0 {
+            // From the bridge, one would see nothing else.
+            if !aboard && (s.pos - eye).length() < 6000.0 {
                 frame.shields[s.state.team as usize].extend(s.impacts.iter().map(|i| {
                     let light = team_light(s.state.team);
                     ShipInstance {
@@ -179,7 +197,7 @@ impl Scene {
                 }));
             }
             if let Some(guns) = &s.guns {
-                add_guns(&mut frame, guns, at, s.rot, s.state.team, battle.ticks(), [damage, hit]);
+                add_guns(&mut frame, guns, at, s.rot, s.state.team, battle.ticks(), [damage, hit], aboard);
             }
         }
         for s in battle.ships.iter().flatten() {
@@ -227,7 +245,7 @@ impl Scene {
         let speed = (me.vel.length() / me.state.class.specs().speed).min(2.2);
         let squeeze = battle.squeeze;
         let (offset, k) = match (self.helm, self.cockpit) {
-            (true, false) => (vec3(0.0, 85.0, -330.0), 1.0),
+            (true, false) => (vec3(0.0, 118.0, -345.0), 1.0),
             // On the bridge.
             (true, true) => (frigate(me.state.team).bridge, 1.0),
             (false, true) => (vec3(0.0, 1.7, 2.0), 1.0),
@@ -413,10 +431,74 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
     }
 }
 
+/// The bridge around the player, for a frigate at `at`, and its crew at work.
+/// `alarm` goes from 0 to 1.
+fn add_bridge(frame: &mut Frame, at: Vec3, rot: Quat, team: Team, alarm: f32) {
+    // The rest of the ship leaves out what the room replaces.
+    if let Some(ship) = frame.frigates[team as usize].last_mut() {
+        ship.place[3] = -1.0;
+    }
+    let light = team_light(team).map(|c| c * 0.8);
+    let origin = at + rot.rotate(floor(team));
+    let t = frame.seconds;
+    let mut put = |mesh: usize, place: Vec3, turn: Quat| {
+        let r = rot * turn;
+        frame.bridge[mesh].push(ShipInstance {
+            place: arr(origin + rot.rotate(place), 1.0),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0], light[1], light[2], -1.0 - alarm],
+            state: arr(place, 0.0),
+        });
+    };
+    put(0, Vec3::ZERO, Quat::IDENTITY);
+    let (across, upright) = (vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+    for (i, s) in bridge::crew().into_iter().enumerate() {
+        // Each has their own rhythm.
+        let own = i as f32 * 2.399;
+        let sway = |speed: f32| ((t * speed + own).sin() + (t * speed * 0.37 + own * 1.7).sin()) * 0.5;
+        // Holds a pose for a while, then moves on to the next.
+        let glance = {
+            let beat = t * 0.23 + own;
+            let at = |k: f32| (k * 12.9898 + own).sin();
+            let k = beat.floor();
+            at(k) + (at(k + 1.0) - at(k)) * ((beat - k - 0.85) / 0.15).clamp(0.0, 1.0)
+        };
+        let (mut place, mut turn, mut stride) = (s.at, s.turn, None);
+        if let Pose::Walking(far) = s.pose {
+            // Walks, stops for a moment, turns, and comes back.
+            let lap = (t * 0.055 + own).fract() * 2.0;
+            let (back, along) = (lap >= 1.0, (lap.fract() / 0.8).min(1.0));
+            let going = if back { 1.0 - along } else { along };
+            place.z += (going * 2.0 - 1.0) * far;
+            let about = ((lap.fract() - 0.8) / 0.2).max(0.0);
+            turn += std::f32::consts::PI * (about + if back { 1.0 } else { 0.0 });
+            stride = Some(if along < 1.0 { (place.z * 4.2).sin() * 0.5 } else { 0.0 });
+        }
+        let facing = Quat::from_axis_angle(upright, turn);
+        let seated = s.pose == Pose::Seated;
+        let lean = Quat::from_axis_angle(across, if seated { 0.05 + 0.04 * sway(0.5) } else { 0.015 * sway(0.7) });
+        let body = facing * lean;
+        put(if seated { 1 } else if s.officer { 6 } else { 2 }, place, body);
+        let high = usize::from(!seated);
+        let head = body * Quat::from_axis_angle(upright, glance * if seated { 0.5 } else { 0.8 }) * Quat::from_axis_angle(across, if seated { 0.16 + 0.08 * sway(0.4) } else { 0.0 });
+        put(3, place + body.rotate(vec3(0.0, bridge::NECK[high], 0.0)), head);
+        if seated {
+            let keys = body * Quat::from_axis_angle(upright, 0.10 * sway(1.9)) * Quat::from_axis_angle(across, 0.05 * sway(6.5));
+            put(4, place + body.rotate(vec3(0.0, bridge::SHOULDER[high], 0.0)), keys);
+        } else {
+            for side in [-1.0, 1.0] {
+                let swing = Quat::from_axis_angle(across, stride.unwrap_or(0.0) * side);
+                put(5, place + facing.rotate(vec3(side * 0.10, bridge::HIP, 0.0)), facing * swing);
+            }
+        }
+    }
+}
+
 /// The turrets of a frigate at `at`, seen from the camera, with their recoil
-/// and the flames of the small ones.
+/// and the flames of the small ones. `aboard`: those on the roof of the bridge
+/// are left out, they would hang into the room.
 #[allow(clippy::too_many_arguments)]
-fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2]) {
+fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2], aboard: bool) {
     let light = team_light(team);
     let part = |pos: Vec3, turn: Quat, broken: bool| {
         let r = rot * turn;
@@ -445,6 +527,9 @@ fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tic
     }
     if far < 3500.0 {
         for (i, (g, m)) in guns.flak.iter().zip(&mounts(team).flak).enumerate() {
+            if aboard && m.pos.y > floor(team).y {
+                continue;
+            }
             let heat = kick(g.fired_at, 5.0);
             let (house, barrels, to) = place(m, &g.turret, FLAK_PIVOT, heat * 0.9, guns.broken.1 & 1 << i != 0);
             if heat > 0.0 {

@@ -61,8 +61,8 @@ static MOUNTS: [Mounts; 2] = [
         flak: [
             mount(-15.0, 17.0, -120.0, ROUND),
             mount(15.0, 17.0, -120.0, ROUND),
-            mount(-5.0, 34.0, -94.0, ROUND),
-            mount(5.0, 34.0, -94.0, ROUND),
+            mount(-8.5, 56.4, -90.0, ROUND),
+            mount(8.5, 56.4, -90.0, ROUND),
             mount(-11.0, 18.0, 36.0, ROUND),
             mount(11.0, 18.0, 36.0, ROUND),
             mount(-13.0, -17.4, -108.0, ROUND),
@@ -79,8 +79,8 @@ static MOUNTS: [Mounts; 2] = [
         flak: [
             mount(-24.0, 16.5, -126.0, ROUND),
             mount(24.0, 16.5, -126.0, ROUND),
-            mount(-5.0, 34.6, -118.0, ROUND),
-            mount(5.0, 34.6, -118.0, ROUND),
+            mount(-8.5, 50.4, -120.0, ROUND),
+            mount(8.5, 50.4, -120.0, ROUND),
             mount(-31.0, 9.5, 56.0, ROUND),
             mount(31.0, 9.5, 56.0, ROUND),
             mount(-22.0, -13.0, -126.0, ROUND),

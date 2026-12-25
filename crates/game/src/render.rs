@@ -97,6 +97,9 @@ pub struct Frame {
     pub frigates: [Vec<ShipInstance>; 2],
     /// The inside of the player's ship, around the camera.
     pub cockpits: Vec<ShipInstance>,
+    /// The bridge of a frigate around the camera and its crew, in the order of
+    /// `mesh::bridge::meshes`.
+    pub bridge: [Vec<ShipInstance>; 7],
     /// Parts of turrets, in the order of `mesh::turrets`.
     pub turrets: [Vec<ShipInstance>; 4],
     /// Around the black holes of frigates, see `mesh::core_ring`.
@@ -196,6 +199,7 @@ pub struct Renderer {
     frigates: [(Mesh, Instances); 2],
     shields: [(Mesh, Instances); 2],
     cockpit_instances: Instances,
+    bridge: [(Mesh, Instances); 7],
     turrets: [(Mesh, Instances); 4],
     rings: (Mesh, Instances),
     glow_instances: Instances,
@@ -445,6 +449,7 @@ impl Renderer {
             shields: TEAMS.map(|t| (make_mesh(mesh::Shield::new(t).mesh()), Instances::new(&device))),
             cockpit_instances: Instances::new(&device),
             rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
+            bridge: mesh::bridge::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scene_buffer, scene_group, effect_buffer, holes_buffer, post_layout, sampler,
@@ -511,7 +516,7 @@ impl Renderer {
             list.fill(&self.device, &self.queue, items);
         }
         self.cockpit_instances.fill(&self.device, &self.queue, &frame.cockpits);
-        for ((_, list), items) in self.turrets.iter_mut().zip(&frame.turrets) {
+        for ((_, list), items) in self.turrets.iter_mut().zip(&frame.turrets).chain(self.bridge.iter_mut().zip(&frame.bridge)) {
             list.fill(&self.device, &self.queue, items);
         }
         self.rings.1.fill(&self.device, &self.queue, &frame.rings);
@@ -537,7 +542,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_pipeline(&self.ships);
             let ships = [(&self.fighter, &self.fighter_instances), (&self.cockpit, &self.cockpit_instances)];
-            for (mesh, list) in ships.into_iter().chain(self.frigates.iter().chain(&self.turrets).chain([&self.rings]).map(|(m, l)| (m, l))) {
+            for (mesh, list) in ships.into_iter().chain(self.frigates.iter().chain(&self.turrets).chain(&self.bridge).chain([&self.rings]).map(|(m, l)| (m, l))) {
                 if list.len > 0 {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_vertex_buffer(1, list.buffer.slice(..));
