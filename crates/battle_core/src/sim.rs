@@ -1,6 +1,7 @@
 //! The battle itself. Only the host runs this; clients see its results.
 
 use crate::ai::{self, Brain};
+use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED};
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::state::{MAX_SHIPS, NetState, Pilot, WORLD_HALF, unpack_dir};
 
@@ -11,16 +12,9 @@ pub const NO_TARGET: u16 = MAX_SHIPS as u16 - 1;
 pub const SHOT_SPEED: f32 = 1200.0;
 pub const RESPAWN_TICKS: u32 = 5 * TICK_RATE;
 
-/// A frigate's heavy guns: a volley of slow shells, far beyond the reach of its
-/// turrets.
-pub const SHELL_SPEED: f32 = 900.0;
-pub const SHELL_RANGE: f32 = 5000.0;
-pub const VOLLEY_TICKS: u32 = 4 * TICK_RATE;
 /// A player who changes ships waits this long before their first shot.
 pub const CHANGE_TICKS: u32 = 2 * TICK_RATE;
-const SHELL_DAMAGE: f32 = 220.0;
-/// Where the shells of a volley leave the ship.
-pub const HEAVY_GUNS: [Vec3; 4] = [vec3(-9.0, 18.0, 62.0), vec3(9.0, 18.0, 62.0), vec3(-9.0, 18.0, 2.0), vec3(9.0, 18.0, 2.0)];
+const SHELL_DAMAGE: f32 = 120.0;
 /// A player takes the helm of a friendly frigate this close to them.
 pub const BOARD_RANGE: f32 = 1500.0;
 
@@ -70,10 +64,10 @@ const FRIGATE: Specs = Specs {
     hull: 6000.0,
     engines: 1500.0,
     weapons: 1500.0,
-    // Its turrets; see `SHELL_DAMAGE` for the heavy guns.
-    damage: 25.0,
-    fire_ticks: 6,
-    range: 1800.0,
+    // Of each anti-aircraft gun; see `SHELL_DAMAGE` for the heavy ones.
+    damage: 8.0,
+    fire_ticks: FLAK_TICKS,
+    range: FLAK_RANGE,
 };
 
 impl Class {
@@ -157,8 +151,8 @@ pub struct Input {
     /// The player wants to be at the helm of a frigate rather than in a
     /// fighter, see `World::change_ship`.
     pub helm: bool,
-    /// Where a frigate's heavy guns point, see `pack_dir`. `fire` shoots them;
-    /// its turrets shoot by themselves.
+    /// Where a frigate's heavy guns should point, see `pack_dir`. `fire` shoots
+    /// those that do; the anti-aircraft guns shoot by themselves.
     pub gun: [i16; 3],
 }
 
@@ -329,12 +323,15 @@ pub struct Ship {
     /// Its place in that squad, below `SQUAD`.
     pub slot: u8,
     ready_at: u32,
-    /// For frigates: what the turrets shoot at, how many volleys the heavy
-    /// guns shot, where the last one went and when the next is ready.
-    pub turret_target: u16,
+    /// How well anti-aircraft gunners know its moves, see `guns::exposure`.
+    pub exposure: f32,
+    /// In reach of an enemy frigate's anti-aircraft guns during this tick.
+    hunted: bool,
+    /// For frigates: their guns, how many salvos the heavy ones shot and which
+    /// took part in the last.
+    pub guns: Box<Guns>,
     pub volleys: u8,
-    pub gun: [i16; 3],
-    volley_at: u32,
+    pub salvo: u8,
     pub(crate) brain: Brain,
 }
 
@@ -359,6 +356,8 @@ pub struct World {
     /// Ships destroyed by each team.
     pub score: [u32; 2],
     shots: Vec<Shot>,
+    /// Kept between ticks only to reuse its memory.
+    prey: Vec<Prey>,
     grid: Grid,
     rng: Rng,
 }
@@ -374,6 +373,7 @@ impl World {
             ships: Vec::with_capacity(total),
             score: [0; 2],
             shots: Vec::new(),
+            prey: Vec::new(),
             grid: Grid::default(),
             rng: Rng::new(seed),
         };
@@ -395,10 +395,11 @@ impl World {
                 leader: NO_TARGET,
                 slot: 0,
                 ready_at: 0,
-                turret_target: NO_TARGET,
+                exposure: 0.0,
+                hunted: false,
+                guns: Box::default(),
                 volleys: 0,
-                gun: [0; 3],
-                volley_at: 0,
+                salvo: 0,
                 brain: Brain::default(),
             };
             spawn(&mut ship, &mut w.rng);
@@ -424,8 +425,8 @@ impl World {
                 (false, Flight::Plane) => Pilot::Computer,
                 (false, _) => Pilot::Wingman,
             };
-            let target = if s.class == Class::Frigate { s.turret_target } else { s.input.target };
-            NetState { volleys: s.volleys, gun: s.gun, ..NetState::new(&s.body, hp, s.life, s.shots, target, s.class, s.team, pilot) }
+            let state = NetState::new(&s.body, hp, s.life, s.shots, s.input.target, s.class, s.team, pilot);
+            if s.class == Class::Frigate { NetState { volleys: s.volleys, salvo: s.salvo, gun: s.input.gun, ..state } } else { state }
         }));
     }
 
@@ -447,11 +448,13 @@ impl World {
             let engines = ship.engine_share();
             ship.body.fly(ship.class, engines, &ship.input);
             if self.ships[i].class == Class::Frigate {
-                self.shoot_turrets(i);
-                self.shoot_volley(i);
+                self.work_guns(i);
             } else {
                 self.shoot(i);
             }
+        }
+        for s in &mut self.ships {
+            s.exposure = guns::exposure(s.exposure, std::mem::take(&mut s.hunted));
         }
         self.keep_frigates_apart();
         self.crash_into_frigates();
@@ -519,7 +522,8 @@ impl World {
         }
         let ship = &mut self.ships[new];
         (ship.human, ship.leader, ship.input, ship.kills) = (true, NO_TARGET, input, kills);
-        (ship.ready_at, ship.volley_at) = (self.tick + CHANGE_TICKS, self.tick + CHANGE_TICKS);
+        ship.ready_at = self.tick + CHANGE_TICKS;
+        ship.guns.hold(self.tick + CHANGE_TICKS);
         self.recruit(new);
         new
     }
@@ -619,52 +623,39 @@ impl World {
         self.shots.push(Shot { pos, vel: dir * speed, dies_at, owner: owner as u16, team: self.ships[owner].team, damage });
     }
 
-    /// A frigate's turrets defend it by themselves. They prefer the target its
-    /// captain has chosen, if it is close enough.
-    fn shoot_turrets(&mut self, i: usize) {
-        let ship = &self.ships[i];
-        if self.tick < ship.ready_at || ship.weapons <= 0.0 {
+    /// Turns and shoots the guns of a frigate.
+    fn work_guns(&mut self, i: usize) {
+        let mut guns = std::mem::take(&mut self.ships[i].guns);
+        let ship = &mut self.ships[i];
+        let (body, tick) = (ship.body, self.tick);
+        guns.aim(&body, unpack_dir(ship.input.gun));
+        if ship.weapons <= 0.0 {
+            self.ships[i].guns = guns;
             return;
         }
-        let (pos, team) = (ship.body.pos, ship.team);
-        let reach = |s: &Ship| {
-            let dist = (s.body.pos - pos).length();
-            (s.team != team && s.hull > 0.0 && dist < FRIGATE.range).then_some(dist)
-        };
-        let still = |t: u16| self.ships.get(t as usize).is_some_and(|s| reach(s).is_some());
-        let target = if still(ship.input.target) {
-            ship.input.target
-        } else if still(ship.turret_target) && !self.tick.is_multiple_of(5) {
-            ship.turret_target
-        } else {
-            let near = self.ships.iter().enumerate().filter_map(|(j, s)| Some((j as u16, reach(s)?)));
-            near.min_by(|a, b| a.1.total_cmp(&b.1)).map_or(NO_TARGET, |t| t.0)
-        };
-        self.ships[i].turret_target = target;
-        let Some(t) = self.ships.get(target as usize) else {
-            self.ships[i].ready_at = self.tick + TICK_RATE / 4;
-            return;
-        };
-        let dir = (ai::lead(pos, t.body.pos, t.body.vel, SHOT_SPEED) + self.rng.in_box(0.04)).normalized_or(Vec3::FORWARD);
-        let ship = &mut self.ships[i];
-        ship.ready_at = self.tick + FRIGATE.fire_ticks;
-        ship.shots = (ship.shots + 1) & 15;
-        self.add_shot(i, pos + dir * (FRIGATE.radius + 5.0), dir, SHOT_SPEED, FRIGATE.range, FRIGATE.damage);
-    }
+        let salvo = if ship.input.fire { guns.shoot(tick) } else { 0 };
+        if salvo != 0 {
+            ship.volleys = (ship.volleys + 1) & 7;
+            ship.salvo = salvo;
+        }
+        for gun in (0..HEAVY).filter(|g| salvo & 1 << g != 0) {
+            let (from, dir) = guns.heavy_muzzle(gun, &body);
+            self.add_shot(i, from, dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE);
+        }
 
-    fn shoot_volley(&mut self, i: usize) {
-        let ship = &mut self.ships[i];
-        if !ship.input.fire || self.tick < ship.volley_at || ship.weapons <= 0.0 {
-            return;
+        let (team, wanted) = (self.ships[i].team, self.ships[i].input.target);
+        let mut prey = std::mem::take(&mut self.prey);
+        prey.clear();
+        prey.extend(self.ships.iter().enumerate().filter(|(_, s)| in_flak(s.class, s.team, s.body.pos, team, body.pos) && s.hull > 0.0).map(
+            |(id, s)| Prey { id: id as u16, pos: s.body.pos, vel: s.body.vel, exposure: s.exposure },
+        ));
+        for p in &prey {
+            self.ships[p.id as usize].hunted = true;
         }
-        let Some(dir) = unpack_dir(ship.input.gun) else { return };
-        ship.volley_at = self.tick + VOLLEY_TICKS;
-        ship.volleys = (ship.volleys + 1) & 3;
-        ship.gun = ship.input.gun;
-        let body = ship.body;
-        for gun in HEAVY_GUNS {
-            self.add_shot(i, body.pos + body.rot.rotate(gun), dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE);
-        }
+        let mut rng = self.rng.clone();
+        guns.defend(&body, tick, wanted, &prey, &mut rng, |r| self.add_shot(i, r.from, r.dir, SHOT_SPEED, FLAK_RANGE, FRIGATE.damage));
+        (self.rng, self.prey) = (rng, prey);
+        self.ships[i].guns = guns;
     }
 
     fn move_shots(&mut self) {
@@ -711,6 +702,11 @@ fn damage_ship(ship: &mut Ship, at: Vec3, damage: f32, tick: u32) -> bool {
     true
 }
 
+/// Can a frigate's anti-aircraft guns reach this ship?
+pub fn in_flak(class: Class, team: Team, pos: Vec3, frigate_team: Team, frigate: Vec3) -> bool {
+    class == Class::Fighter && team != frigate_team && (pos - frigate).length() < FLAK_RANGE
+}
+
 fn destroy(ship: &mut Ship, tick: u32) {
     ship.hull = 0.0;
     ship.body.vel = Vec3::ZERO;
@@ -728,6 +724,7 @@ fn spawn(ship: &mut Ship, rng: &mut Rng) {
         spin: Vec3::ZERO,
         charge: 0.0,
     };
+    ship.exposure = 0.0;
     (ship.hull, ship.engines, ship.weapons) = (sp.hull, sp.engines, sp.weapons);
 }
 
@@ -872,20 +869,57 @@ mod tests {
     }
 
     #[test]
-    fn heavy_guns_outrange_the_turrets() {
-        for (apart, turrets) in [(4000.0, false), (1200.0, true)] {
-            let mut w = frigate_world(apart);
-            let red = w.ships[1].body.pos;
+    fn heavy_guns_reach_far_and_only_from_a_good_angle() {
+        // Blue sees red ahead, or straight behind, where no turret can turn.
+        for (z, hits) in [(4000.0, true), (-4000.0, false)] {
+            let mut w = frigate_world(z);
             for _ in 0..60 * 10 {
-                // Both stay where they are; only blue shoots.
                 w.ships[0].body = Body::default();
-                w.ships[1].body = Body { pos: red, ..Body::default() };
+                w.ships[1].body = Body { pos: vec3(0.0, 0.0, z), ..Body::default() };
                 w.ships[1].weapons = 0.0;
                 w.step();
             }
-            println!("{apart} m: hull {}, {} shots", w.ships[1].hull, w.ships[0].shots);
-            assert!(w.ships[1].hull < FRIGATE.hull - 4.0 * SHELL_DAMAGE, "{}", w.ships[1].hull);
-            assert_eq!(w.ships[0].shots > 0, turrets);
+            println!("{z} m: hull {}", w.ships[1].hull);
+            assert_eq!(w.ships[1].hull < FRIGATE.hull - 6.0 * SHELL_DAMAGE, hits);
+        }
+    }
+
+    /// Seconds that a fighter lasts around a frigate, then the hull it has
+    /// left after a quick pass.
+    #[test]
+    fn staying_around_a_frigate_is_deadly_but_a_pass_is_not() {
+        let circling = |seconds: u32, weave: f32, seed: u64| {
+            let mut w = World::new(1, 1, 12, seed);
+            let frigate = w.ships.iter().position(|s| s.class == Class::Frigate).unwrap();
+            for (i, s) in w.ships.iter_mut().enumerate().filter(|(i, _)| *i != 0 && *i != frigate) {
+                (s.hull, s.respawn_at) = (0.0, u32::MAX);
+                s.body.pos.y = 9000.0 + i as f32;
+            }
+            assert!(w.ships[0].team != w.ships[frigate].team);
+            for t in 0..seconds * TICK_RATE {
+                w.ships[frigate].body = Body::default();
+                let at = |t: f32| {
+                    let (a, b) = (t * 160.0 / 700.0, t * 1.7);
+                    vec3(a.cos() * 700.0, 150.0 + b.sin() * weave, a.sin() * 700.0 + (b * 0.7).cos() * weave)
+                };
+                let now = t as f32 * DT;
+                w.ships[0].body = Body { pos: at(now), vel: (at(now + DT) - at(now)) * TICK_RATE as f32, ..Body::default() };
+                w.step();
+                if w.ships[0].hull <= 0.0 {
+                    return (t as f32 * DT, 0.0);
+                }
+            }
+            (seconds as f32, w.ships[0].hull)
+        };
+        let middle = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        for weave in [0.0, 60.0] {
+            let lasts = middle((0..15).map(|s| circling(60, weave, s).0).collect());
+            let left = middle((0..15).map(|s| circling(5, weave, s).1).collect());
+            println!("weaving {weave} m: lasts {lasts:.1} s, {left} left after 5 s");
+            assert!((11.0..40.0).contains(&lasts) && left > 80.0);
         }
     }
 

@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 
 use battle_core::ai::lead;
 use battle_core::client::ClientView;
+use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
-    AIM_CONE, BOARD_RANGE, Body, Class, CHANGE_TICKS, DT, HEAVY_GUNS, Input, NO_TARGET, RESPAWN_TICKS, SHELL_RANGE, SHELL_SPEED, SHOT_SPEED, SQUAD, TICK_RATE, Team, VOLLEY_TICKS,
-    segment_gap,
+    AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
 };
 use battle_core::state::{NetState, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
@@ -28,6 +28,10 @@ pub struct Shown {
     pub trail: VecDeque<([Vec3; 2], f32)>,
     /// Seconds before the next point of the trail.
     trail_in: f32,
+    /// Of a frigate, see `Battle::work_guns`.
+    pub guns: Option<Box<Guns>>,
+    /// How well anti-aircraft gunners know its moves, see `guns::exposure`.
+    pub exposure: f32,
 }
 
 const TRAIL_POINTS: usize = 16;
@@ -69,7 +73,7 @@ impl Shown {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Gun {
     Fighter,
-    Turret,
+    Flak,
     Heavy,
 }
 
@@ -80,6 +84,8 @@ pub struct Tracer {
     pub kind: Gun,
     mine: bool,
     left: f32,
+    /// Goes off in the air at the end.
+    bursts: bool,
 }
 
 pub struct Blast {
@@ -93,7 +99,7 @@ pub struct Blast {
 pub enum Noise {
     MyShot,
     Shot(Vec3),
-    BigShot(Vec3),
+    Flak(Vec3),
     /// Heavy guns, and whether they are the player's.
     Volley(Vec3, bool),
     Blast(Vec3, f32),
@@ -120,6 +126,9 @@ pub struct Battle {
     pos_offset: Vec3,
     rot_offset: Quat,
     next_shot: u32,
+    /// Anti-aircraft guns shoot too fast to hear every round.
+    next_flak_noise: u32,
+    prey: Vec<Prey>,
     /// The ship flown at the last update.
     ship: Option<usize>,
     pub died_at: Option<u32>,
@@ -150,6 +159,8 @@ impl Battle {
             pos_offset: Vec3::ZERO,
             rot_offset: Quat::IDENTITY,
             next_shot: 0,
+            next_flak_noise: 0,
+            prey: Vec::new(),
             ship: None,
             died_at: None,
             charge: 0.0,
@@ -217,6 +228,10 @@ impl Battle {
             self.ship = ship;
             // The host does the same, see `World::change_ship`.
             self.next_shot = self.ticks + CHANGE_TICKS;
+            let until = self.next_shot;
+            if let Some(guns) = ship.and_then(|id| self.ships.get_mut(id)?.as_mut()?.guns.as_mut()) {
+                guns.hold(until);
+            }
         }
         // After a long pause, skip ahead rather than replay it all.
         self.clock = (self.clock + dt).min(0.2);
@@ -228,6 +243,7 @@ impl Battle {
                 self.link.send(self.view.build());
             }
             self.my_shots(input);
+            self.work_guns(input);
         }
         let charge = self.view.predict().map_or(0.0, |p| p.body.charge);
         let launching = charge > 0.0 && !input.brake;
@@ -256,34 +272,99 @@ impl Battle {
 
     fn my_shots(&mut self, input: Input) {
         let Some(me) = self.me() else { return };
-        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.hp[2] == 0 {
+        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || me.state.hp[2] == 0 {
             return;
         }
         let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
         let team = me.state.team;
-        if me.state.class == Class::Frigate {
-            if let Some(dir) = unpack_dir(input.gun) {
-                self.next_shot = self.ticks + VOLLEY_TICKS;
-                self.noises.push(Noise::Volley(body.pos, true));
-                self.fire_volley(body.pos, body.rot, dir, team, true);
-            }
-            return;
-        }
         self.next_shot = self.ticks + Class::Fighter.specs().fire_ticks;
         self.noises.push(Noise::MyShot);
         self.fire_fighter(body.pos, body.rot, body.shot_direction(&input), team, true);
     }
 
-    /// How ready the heavy guns are, 0 to 1.
-    pub fn reloaded(&self) -> f32 {
-        1.0 - self.next_shot.saturating_sub(self.ticks) as f32 / VOLLEY_TICKS as f32
+    /// Turns the guns of every frigate for one tick, as the host does, and
+    /// shows the fire of the anti-aircraft ones. Those are only for the eyes:
+    /// the rounds that count are the host's, just as many and just as good.
+    fn work_guns(&mut self, input: Input) {
+        let mine = self.my_id();
+        let frigates: Vec<(usize, Vec3, Team)> =
+            self.living().filter(|(_, s)| s.state.class == Class::Frigate).map(|(i, s)| (i, s.pos, s.state.team)).collect();
+        for s in self.ships.iter_mut().flatten() {
+            let near = frigates.iter().any(|f| in_flak(s.state.class, s.state.team, s.pos, f.2, f.1));
+            s.exposure = exposure(s.exposure, near);
+        }
+        let tick = self.ticks;
+        for (id, pos, team) in frigates {
+            let Some(s) = self.ships[id].as_mut() else { continue };
+            let Some(mut guns) = s.guns.take() else { continue };
+            let (own, armed, state) = (Some(id) == mine, s.state.hp[2] > 0, s.state);
+            let body = Body { pos, vel: s.vel, rot: s.rot, ..Body::default() };
+            let dir = unpack_dir(if own { input.gun } else { state.gun });
+            guns.aim(&body, dir);
+            if own && armed && input.fire {
+                let salvo = guns.shoot(tick);
+                self.show_salvo(&guns, salvo, &body, None, team, true);
+            }
+            if armed {
+                let mut prey = std::mem::take(&mut self.prey);
+                prey.clear();
+                prey.extend(
+                    self.living()
+                        .filter(|(_, s)| in_flak(s.state.class, s.state.team, s.pos, team, pos))
+                        .map(|(i, s)| Prey { id: i as u16, pos: s.pos, vel: s.vel, exposure: s.exposure }),
+                );
+                let mut rng = self.rng.clone();
+                let mut noise = None;
+                let wanted = if own { input.target } else { state.target };
+                guns.defend(&body, tick, wanted, &prey, &mut rng, |r| {
+                    let bursts = self.rng.unit() < 0.4;
+                    let reach = if bursts { (r.distance * self.rng.range(0.9, 1.15)).min(FLAK_RANGE) } else { FLAK_RANGE };
+                    let vel = r.dir * SHOT_SPEED;
+                    self.tracers.push(Tracer { pos: r.from, vel, team, kind: Gun::Flak, mine: false, left: reach / SHOT_SPEED, bursts });
+                    noise = Some(r.from);
+                });
+                (self.rng, self.prey) = (rng, prey);
+                if let Some(at) = noise.filter(|_| tick >= self.next_flak_noise)
+                    && self.me().is_some_and(|m| (m.pos - at).length() < 2000.0)
+                {
+                    self.next_flak_noise = tick + 4;
+                    self.noises.push(Noise::Flak(at));
+                }
+            }
+            if let Some(s) = &mut self.ships[id] {
+                s.guns = Some(guns);
+            }
+        }
     }
 
-    fn fire_volley(&mut self, pos: Vec3, rot: Quat, dir: Vec3, team: Team, mine: bool) {
-        for gun in HEAVY_GUNS {
-            let pos = pos + rot.rotate(gun);
-            self.tracers.push(Tracer { pos, vel: dir * SHELL_SPEED, team, kind: Gun::Heavy, mine, left: SHELL_RANGE / SHELL_SPEED });
-            self.blasts.push(Blast { pos: pos + dir * 14.0, age: 0.0, life: 0.35, size: 9.0 });
+    /// The player's heavy turrets: whether each points where they aim, and how
+    /// far it is with loading, 0 to 1.
+    pub fn my_turrets(&self) -> Option<[(bool, f32); HEAVY]> {
+        let guns = self.me()?.guns.as_ref()?;
+        Some(std::array::from_fn(|i| (guns.heavy[i].aligned, guns.loaded(i, self.ticks))))
+    }
+    /// Counts the same ticks as `Guns`.
+    pub fn ticks(&self) -> f32 {
+        self.ticks as f32 + self.clock / DT
+    }
+
+    /// Shells of these turrets, along the barrels or in the given direction.
+    fn show_salvo(&mut self, guns: &Guns, which: u8, body: &Body, dir: Option<Vec3>, team: Team, mine: bool) {
+        if which == 0 {
+            return;
+        }
+        self.noises.push(Noise::Volley(body.pos, mine));
+        for i in (0..HEAVY).filter(|i| which & 1 << i != 0) {
+            let (from, along) = guns.heavy_muzzle(i, body);
+            let dir = dir.unwrap_or(along);
+            let aside = body.rot.rotate(vec3(0.0, 1.0, 0.0)).cross(dir).normalized_or(vec3(1.0, 0.0, 0.0));
+            // The host counts one shell; it is drawn as two, one per barrel.
+            for side in [-2.2, 2.2] {
+                let pos = from + aside * side;
+                self.tracers.push(Tracer { pos, vel: dir * SHELL_SPEED, team, kind: Gun::Heavy, mine, left: SHELL_RANGE / SHELL_SPEED, bursts: false });
+            }
+            self.blasts.push(Blast { pos: from + dir * 4.0, age: 0.0, life: 0.4, size: 11.0 });
+            self.blasts.push(Blast { pos: from + dir * 13.0, age: -0.05, life: 0.55, size: 7.0 });
         }
     }
 
@@ -297,6 +378,7 @@ impl Battle {
                 kind: Gun::Fighter,
                 mine,
                 left: Class::Fighter.specs().range / SHOT_SPEED,
+                bursts: false,
             });
         }
     }
@@ -345,16 +427,8 @@ impl Battle {
                     }
                 }
                 let shots = state.shots.wrapping_sub(o.state.shots) & 15;
-                // A frigate's turrets shoot by themselves, even the player's.
-                let seen = id != mine || state.class == Class::Frigate;
-                if same_life && state.alive() && seen && (1..=3).contains(&shots) {
-                    self.shots_of(id, &state, pos, rot);
-                }
-                if same_life && state.alive() && id != mine && state.volleys != o.state.volleys
-                    && let Some(dir) = unpack_dir(state.gun)
-                {
-                    self.noises.push(Noise::Volley(pos, false));
-                    self.fire_volley(pos, rot, dir, state.team, false);
+                if same_life && state.alive() && id != mine && (1..=3).contains(&shots) {
+                    self.shots_of(&state, pos, rot);
                 }
             }
             if id == mine && state.alive() {
@@ -364,38 +438,31 @@ impl Battle {
                 Some(o) if same_life => (std::mem::take(&mut o.trail), o.trail_in),
                 _ => (VecDeque::new(), 0.0),
             };
-            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in };
+            let known = old.as_ref().filter(|_| same_life);
+            let (seen, exposure) = known.map_or((None, 0.0), |o| (Some(o.state.volleys), o.exposure));
+            let mut guns = old.and_then(|o| o.guns);
+            if state.class == Class::Frigate {
+                let guns = guns.get_or_insert_default();
+                if state.alive() && id != mine && seen.is_some_and(|v| v != state.volleys) {
+                    guns.fired(state.salvo, self.ticks);
+                    self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
+                }
+            }
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
         }
     }
 
-    fn shots_of(&mut self, _id: usize, state: &NetState, pos: Vec3, rot: Quat) {
-        match state.class {
-            Class::Fighter => {
-                self.noises.push(Noise::Shot(pos));
-                // The guns of players and wingmen turn a little towards their target.
-                let nose = rot.rotate(Vec3::FORWARD);
-                let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.pilot != Pilot::Computer);
-                let dir = target.map(|t| lead(pos, t.pos, t.vel, SHOT_SPEED)).filter(|d| d.dot(nose) > AIM_CONE.cos());
-                self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false);
-            }
-            Class::Frigate => {
-                let Some(Some(t)) = self.ships.get(state.target as usize) else { return };
-                let turret = pos + rot.rotate(vec3(0.0, 30.0, self.rng.range(-80.0, 90.0)));
-                let dir = lead(turret, t.pos, t.vel, SHOT_SPEED);
-                self.noises.push(Noise::BigShot(pos));
-                self.tracers.push(Tracer {
-                    pos: turret,
-                    vel: dir * SHOT_SPEED,
-                    team: state.team,
-                    kind: Gun::Turret,
-                    mine: false,
-                    left: state.class.specs().range / SHOT_SPEED,
-                });
-            }
-        }
+    /// Shots of another fighter.
+    fn shots_of(&mut self, state: &NetState, pos: Vec3, rot: Quat) {
+        self.noises.push(Noise::Shot(pos));
+        // The guns of players and wingmen turn a little towards their target.
+        let nose = rot.rotate(Vec3::FORWARD);
+        let target = self.ships.get(state.target as usize).and_then(|t| t.as_ref()).filter(|_| state.pilot != Pilot::Computer);
+        let dir = target.map(|t| lead(pos, t.pos, t.vel, SHOT_SPEED)).filter(|d| d.dot(nose) > AIM_CONE.cos());
+        self.fire_fighter(pos, rot, dir.unwrap_or(nose), state.team, false);
     }
 
     fn explode(&mut self, pos: Vec3, size: f32) {
@@ -435,13 +502,16 @@ impl Battle {
                 if gap < radius {
                     let (size, life) = match t.kind {
                         Gun::Fighter => (4.0, 0.22),
-                        Gun::Turret => (9.0, 0.22),
+                        Gun::Flak => (6.0, 0.22),
                         Gun::Heavy => (42.0, 0.7),
                     };
                     blasts.push(Blast { pos: from + (t.pos - from) * along, age: 0.0, life, size });
                     i_hit |= t.mine;
                     return false;
                 }
+            }
+            if t.left <= 0.0 && t.bursts {
+                blasts.push(Blast { pos: t.pos, age: 0.0, life: 0.45, size: 7.0 });
             }
             t.left > 0.0
         });
@@ -502,7 +572,11 @@ impl Battle {
     pub fn hunters(&self) -> Vec<(Vec3, bool)> {
         let (Some(me), Some(id)) = (self.me(), self.my_id()) else { return Vec::new() };
         self.living()
-            .filter(|(_, s)| s.state.team != me.state.team && s.state.target as usize == id)
+            .filter(|(_, s)| s.state.team != me.state.team)
+            .filter(|(_, s)| match &s.guns {
+                Some(guns) => guns.flak.iter().any(|g| g.target as usize == id),
+                None => s.state.target as usize == id,
+            })
             .filter_map(|(_, s)| {
                 let to = me.pos - s.pos;
                 let (dist, range) = (to.length().max(1.0), s.state.class.specs().range);

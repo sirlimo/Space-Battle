@@ -2,7 +2,8 @@
 
 use battle_core::ai::lead;
 use battle_core::math::Vec3;
-use battle_core::sim::{Class, SHELL_RANGE, SHELL_SPEED, SHOT_SPEED, SQUAD, Task, Team};
+use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
+use battle_core::sim::{Class, SHOT_SPEED, SQUAD, Task, Team};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 use session::link::Status;
@@ -254,8 +255,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             paint.line_segment([p + d * 6.0, p + d * 15.0], Stroke::new(2.0, c));
         }
         if f.pilot.helm {
-            let ready = f.battle.reloaded();
-            gauge(&paint, p, ready, if ready >= 1.0 { AMBER } else { SOFT });
+            turrets(&paint, f, p);
         } else {
             let pull = Vec2::from(f.pilot.stick) * 110.0;
             if pull.length() > 14.0 {
@@ -268,6 +268,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             }
         }
         hunters(&paint, f, p);
+        flak_warning(&paint, me, p);
         if f.battle.since_kill < 1.6 {
             text(&paint, p + vec2(0.0, 56.0), Align2::CENTER_CENTER, 20.0, AMBER, "Ennemi détruit !");
         }
@@ -309,6 +310,38 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         };
         text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
+}
+
+/// Around the sight: an arc for each heavy turret. It fills up while the
+/// turret loads, and lights up when it points at the sight.
+fn turrets(paint: &Painter, f: &Flight, at: Pos2) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let Some(turrets) = f.battle.my_turrets() else { return };
+    let step = TAU / turrets.len() as f32;
+    for (i, (aligned, loaded)) in turrets.into_iter().enumerate() {
+        let from = i as f32 * step - FRAC_PI_2 + 0.07;
+        let arc = |share: f32| (0..=8).map(|k| at + 28.0 * Vec2::angled(from + (step - 0.14) * share * k as f32 / 8.0)).collect();
+        paint.add(egui::Shape::line(arc(1.0), Stroke::new(3.0, Color32::from_black_alpha(130))));
+        let c = if !aligned { SOFT.gamma_multiply(0.35) } else if loaded >= 1.0 { AMBER } else { SOFT };
+        paint.add(egui::Shape::line(arc(loaded), Stroke::new(3.0, c)));
+    }
+    if turrets.iter().all(|t| !t.0) {
+        text(paint, at + vec2(0.0, 44.0), Align2::CENTER_CENTER, 13.0, SOFT, "les canons tournent ou n'ont pas l'angle");
+    }
+}
+
+/// How well the anti-aircraft guns nearby have found their aim.
+fn flak_warning(paint: &Painter, me: &Shown, sight: Pos2) {
+    let e = me.exposure;
+    if e < 0.1 {
+        return;
+    }
+    let c = if e > 0.6 { RED } else { AMBER };
+    let at = sight + vec2(0.0, 100.0);
+    text(paint, at, Align2::CENTER_CENTER, 14.0, c, if e > 0.6 { "Éloigne-toi : la DCA t'a en ligne de mire" } else { "La DCA ajuste son tir" });
+    let left = at + vec2(-60.0, 14.0);
+    paint.line_segment([left, left + vec2(120.0, 0.0)], Stroke::new(4.0, Color32::from_black_alpha(150)));
+    paint.line_segment([left, left + vec2(120.0 * e, 0.0)], Stroke::new(4.0, c));
 }
 
 /// Around the sight: an arrow towards each enemy that aims at the player,

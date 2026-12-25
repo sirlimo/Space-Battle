@@ -59,6 +59,8 @@ pub struct Frame {
     pub frigates: Vec<ShipInstance>,
     /// The inside of the player's ship, around the camera.
     pub cockpits: Vec<ShipInstance>,
+    /// Parts of turrets, in the order of `mesh::turrets`.
+    pub turrets: [Vec<ShipInstance>; 4],
     pub glows: Vec<Glow>,
     /// 0 to 1: how red the edges of the screen are.
     pub hurt: f32,
@@ -139,6 +141,7 @@ pub struct Renderer {
     fighter_instances: Instances,
     frigate_instances: Instances,
     cockpit_instances: Instances,
+    turrets: [(Mesh, Instances); 4],
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
@@ -370,6 +373,7 @@ impl Renderer {
             fighter_instances: Instances::new(&device),
             frigate_instances: Instances::new(&device),
             cockpit_instances: Instances::new(&device),
+            turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scene_buffer, scene_group, effect_buffer, post_layout, sampler,
             sky, ships, glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
@@ -431,6 +435,9 @@ impl Renderer {
         self.fighter_instances.fill(&self.device, &self.queue, &frame.fighters);
         self.frigate_instances.fill(&self.device, &self.queue, &frame.frigates);
         self.cockpit_instances.fill(&self.device, &self.queue, &frame.cockpits);
+        for ((_, list), items) in self.turrets.iter_mut().zip(&frame.turrets) {
+            list.fill(&self.device, &self.queue, items);
+        }
         self.glow_instances.fill(&self.device, &self.queue, &frame.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -452,7 +459,8 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_pipeline(&self.ships);
-            for (mesh, list) in [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances), (&self.cockpit, &self.cockpit_instances)] {
+            let ships = [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances), (&self.cockpit, &self.cockpit_instances)];
+            for (mesh, list) in ships.into_iter().chain(self.turrets.iter().map(|(m, l)| (m, l))) {
                 if list.len > 0 {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_vertex_buffer(1, list.buffer.slice(..));

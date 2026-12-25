@@ -1,6 +1,7 @@
 //! Ship shapes, built from code. Units are metres; ships point towards +Z.
 
 use battle_core::math::{Rng, Vec3, vec3};
+use battle_core::guns::{FLAK_MOUNTS, FLAK_PIVOT, HEAVY_MOUNTS};
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -92,6 +93,50 @@ fn ring(x: f32, y: f32, w: f32, h: f32, z: f32, n: usize) -> Vec<Vec3> {
             vec3(x + a.cos() * w, y + a.sin() * h, z)
         })
         .collect()
+}
+
+/// A flat circle, seen from above.
+fn disc(c: Vec3, r: f32) -> Vec<Vec3> {
+    ring(0.0, 0.0, r, r, 0.0, 12).into_iter().map(|p| c + vec3(p.x, 0.0, p.y)).collect()
+}
+
+/// Heavy turret, its barrels, anti-aircraft gun, its barrels. Turrets stand on
+/// the origin; barrels turn around it.
+pub fn turrets() -> [Vec<Vertex>; 4] {
+    let mut heavy = Builder::default();
+    heavy.loft(&[disc(Vec3::ZERO, 4.2), disc(vec3(0.0, 0.9, 0.0), 4.2)], DARK, Paint::Plain);
+    // An armoured house: sloped front, overhanging back.
+    let slab = |w: f32, front: f32, back: f32, y: f32| vec![vec3(-w, y, back), vec3(w, y, back), vec3(w * 0.8, y, front), vec3(-w * 0.8, y, front)];
+    heavy.loft(&[slab(4.4, 5.2, -5.6, 0.9), slab(4.4, 5.0, -5.8, 2.6)], PALE, Paint::Plain);
+    heavy.loft(&[slab(4.4, 5.0, -5.8, 2.6), slab(3.5, 2.6, -5.0, 4.6)], PALE, Paint::Plain);
+    heavy.block(vec3(0.0, 4.7, -2.6), vec3(2.6, 0.2, 1.0), HULL, Paint::Team);
+    heavy.both_sides(|b, s| b.block(vec3(s * 4.5, 3.4, -2.0), vec3(0.7, 0.5, 0.5), DARK, Paint::Plain));
+
+    let mut barrels = Builder::default();
+    barrels.both_sides(|b, s| {
+        let x = s * 1.7;
+        b.loft(&[ring(x, 0.0, 1.05, 1.05, 2.0, 8), ring(x, 0.0, 0.95, 0.95, 6.8, 8)], HULL, Paint::Plain);
+        b.loft(&[ring(x, 0.0, 0.7, 0.7, 6.8, 8), ring(x, 0.0, 0.52, 0.52, 15.4, 8)], DARK, Paint::Plain);
+        b.loft(&[ring(x, 0.0, 0.78, 0.78, 15.4, 8), ring(x, 0.0, 0.78, 0.78, 17.0, 8)], DARK, Paint::Plain);
+    });
+
+    let mut flak = Builder::default();
+    flak.loft(&[disc(Vec3::ZERO, 1.6), disc(vec3(0.0, 0.5, 0.0), 1.5)], DARK, Paint::Plain);
+    flak.both_sides(|b, s| b.block(vec3(s * 1.25, FLAK_PIVOT * 0.8, 0.0), vec3(0.3, 1.1, 0.9), PALE, Paint::Plain));
+    flak.block(vec3(0.0, 1.0, -1.1), vec3(1.0, 0.7, 0.3), HULL, Paint::Team);
+
+    let mut quick = Builder::default();
+    quick.block(vec3(0.0, 0.0, -0.2), vec3(0.9, 0.5, 1.1), HULL, Paint::Plain);
+    quick.both_sides(|b, s| {
+        for y in [-0.28, 0.28] {
+            b.loft(&[ring(s * 0.55, y, 0.17, 0.17, 0.8, 6), ring(s * 0.55, y, 0.13, 0.13, 5.5, 6)], DARK, Paint::Plain);
+        }
+    });
+    // Drawn at a handy size, then made as big as they should look.
+    for v in heavy.out.iter_mut().chain(&mut barrels.out) {
+        v.pos = v.pos.map(|c| c * 1.3);
+    }
+    [heavy.out, barrels.out, flak.out, quick.out]
 }
 
 pub fn fighter() -> Vec<Vertex> {
@@ -219,15 +264,14 @@ pub fn frigate() -> Vec<Vertex> {
                 }
             }
         }
-        // Turrets.
-        for z in [-10.0, 50.0, 90.0] {
-            let y = if z > 60.0 { 13.0 } else { 17.0 };
-            b.loft(&[rect(s * 9.0, y, 3.6, 2.2, z - 4.0), rect(s * 9.0, y, 3.0, 1.6, z + 4.0)], DARK, Paint::Plain);
-            for dx in [-1.2, 1.2] {
-                b.block(vec3(s * 9.0 + dx, y + 0.6, z + 9.0), vec3(0.4, 0.4, 6.0), DARK, Paint::Plain);
-            }
-        }
     });
+    // What the turrets stand on. Each reaches down into the hull.
+    for (mounts, r) in [(&HEAVY_MOUNTS[..], 5.6), (&FLAK_MOUNTS[..], 1.7)] {
+        for m in mounts {
+            let inwards = if m.below { 9.0 } else { -9.0 };
+            b.loft(&[disc(m.pos, r), disc(m.pos + vec3(0.0, inwards, 0.0), r * 1.15)], HULL, Paint::Plain);
+        }
+    }
     // Machinery scattered over the hull breaks up the large flat faces.
     for _ in 0..130 {
         let z = rng.range(-125.0, 100.0);

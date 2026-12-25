@@ -1,5 +1,6 @@
 //! Turns the battle into things to draw.
 
+use battle_core::guns::{FLAK_MOUNTS, FLAK_PIVOT, Guns, HEAVY_MOUNTS, HEAVY_PIVOT, Mount, Turret};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::sim::{BOOST, Class, Team};
 
@@ -64,6 +65,9 @@ impl Scene {
         let mut show = |p: Vec3, class, team| {
             let rot = turn * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 2.3);
             add_ship(&mut frame, inv(p), rot, class, team, 1.0, 0.0, 0.0);
+            if class == Class::Frigate {
+                add_guns(&mut frame, &Guns::default(), inv(p), rot, team, 0.0, [0.0; 2]);
+            }
         };
         show(vec3(150.0, -30.0, 420.0), Class::Frigate, Team::Blue);
         for i in 0..5 {
@@ -101,13 +105,16 @@ impl Scene {
             let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST) * (0.25 + 0.75 * engines);
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
             add_ship(&mut frame, s.pos - eye, s.rot, s.state.class, s.state.team, power, damage, hit);
+            if let Some(guns) = &s.guns {
+                add_guns(&mut frame, guns, s.pos - eye, s.rot, s.state.team, battle.ticks(), [damage, hit]);
+            }
         }
         for t in &battle.tracers {
             let dir = t.vel.normalized_or(Vec3::FORWARD);
             let (length, width) = match t.kind {
                 Gun::Fighter => (18.0, 0.35),
-                Gun::Turret => (55.0, 1.5),
-                Gun::Heavy => (120.0, 4.0),
+                Gun::Flak => (26.0, 0.7),
+                Gun::Heavy => (110.0, 2.6),
             };
             let c = team_light(t.team).map(|c| (c + 0.08) * 6.0);
             let p = t.pos - eye;
@@ -200,6 +207,49 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
                 let color = [light * 0.75, light * 0.88, light, 0.0];
                 frame.glows.push(Glow { from: arr(a.0[side] - eye, 0.16), to: arr(b.0[side] - eye, 0.0), color });
             }
+        }
+    }
+}
+
+/// The turrets of a frigate at `at`, seen from the camera, with their recoil
+/// and the flames of the small ones.
+fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2]) {
+    let light = team_light(team);
+    let part = |pos: Vec3, turn: Quat| {
+        let r = rot * turn;
+        ShipInstance {
+            place: arr(at + rot.rotate(pos), 1.0),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.0],
+            state: [state[0], state[1], 0.0, 0.0],
+        }
+    };
+    // 1 when the gun shoots, back to 0 after that many ticks.
+    let kick = |fired: Option<u32>, ticks: f32| fired.map_or(0.0, |f| (1.0 - (tick - f as f32).max(0.0) / ticks).max(0.0));
+    let place = |m: &Mount, t: &Turret, pivot: f32, back: f32| {
+        let [house, barrels] = t.rotations(m);
+        let to = barrels.rotate(Vec3::FORWARD);
+        (part(m.pos, house), part(m.pos + house.rotate(vec3(0.0, pivot, 0.0)) - to * back, barrels), to)
+    };
+    let far = at.length();
+    if far < 9000.0 {
+        for (g, m) in guns.heavy.iter().zip(&HEAVY_MOUNTS) {
+            let (house, barrels, _) = place(m, &g.turret, HEAVY_PIVOT, kick(g.fired_at, 70.0).powi(2) * 4.0);
+            frame.turrets[0].push(house);
+            frame.turrets[1].push(barrels);
+        }
+    }
+    if far < 3500.0 {
+        for (g, m) in guns.flak.iter().zip(&FLAK_MOUNTS) {
+            let heat = kick(g.fired_at, 5.0);
+            let (house, barrels, to) = place(m, &g.turret, FLAK_PIVOT, heat * 0.9);
+            if heat > 0.0 {
+                let end = vec3(barrels.place[0], barrels.place[1], barrels.place[2]) + rot.rotate(to) * 5.8;
+                let c = [5.0, 3.2, 1.4].map(|c| c * heat);
+                frame.glows.push(Glow { from: arr(end, 1.5), to: arr(end + rot.rotate(to) * (4.0 * heat), 0.0), color: [c[0], c[1], c[2], 0.0] });
+            }
+            frame.turrets[2].push(house);
+            frame.turrets[3].push(barrels);
         }
     }
 }

@@ -167,7 +167,7 @@ impl Replicator {
                             notice *= 3.0;
                         }
                         t.debt += notice;
-                        // A missed volley would leave shells nobody sees.
+                        // A missed salvo would leave shells nobody sees.
                         if s.volleys != seen.volleys {
                             t.debt += 5.0;
                         }

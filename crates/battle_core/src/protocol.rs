@@ -9,7 +9,7 @@ use crate::state::{ID_BITS, read_dir, write_dir};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/7";
+pub const VERSION: &[u8] = b"space-battle/8";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;

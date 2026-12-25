@@ -13,8 +13,8 @@ const RATE: u32 = 44_100;
 pub struct Sounds {
     manager: AudioManager<DefaultBackend>,
     laser: StaticSoundData,
-    cannon: StaticSoundData,
     volley: StaticSoundData,
+    flak: StaticSoundData,
     blast: StaticSoundData,
     hit: StaticSoundData,
     tick: StaticSoundData,
@@ -55,15 +55,15 @@ impl Sounds {
             phase += (1500.0 * (-t * 14.0).exp() + 180.0) / RATE as f32;
             (phase * TAU).sin().signum() * 0.25 * (-t * 22.0).exp() + (phase * TAU).sin() * 0.4 * (-t * 16.0).exp()
         });
-        let (mut p2, mut s2, mut r2) = (0.0, 0.0, Rng::new(6));
-        let cannon = make(0.5, |t| {
-            p2 += (420.0 * (-t * 9.0).exp() + 55.0) / RATE as f32;
-            (p2 * TAU).sin() * 0.6 * (-t * 7.0).exp() + rumble(&mut r2, &mut s2, 0.85) * (-t * 12.0).exp()
-        });
         let (mut p5, mut s5, mut r5) = (0.0, 0.0, Rng::new(14));
         let volley = make(1.4, |t| {
             p5 += (150.0 * (-t * 11.0).exp() + 34.0) / RATE as f32;
             ((p5 * TAU).sin() * 1.3 * (-t * 3.2).exp() + rumble(&mut r5, &mut s5, 0.95) * 6.0 * (-t * 5.0).exp()).tanh() * 0.9
+        });
+        let (mut p6, mut s6, mut r6) = (0.0, 0.0, Rng::new(16));
+        let flak = make(0.2, |t| {
+            p6 += (260.0 * (-t * 30.0).exp() + 80.0) / RATE as f32;
+            ((p6 * TAU).sin() * 0.9 * (-t * 22.0).exp() + rumble(&mut r6, &mut s6, 0.7) * 1.3 * (-t * 32.0).exp()).tanh()
         });
         let mut s = 0.0;
         let blast = make(1.8, |t| {
@@ -94,7 +94,7 @@ impl Sounds {
             let hum = |f: f32| (t * f * TAU).sin();
             (hum(52.0) * 0.5 + hum(104.0) * 0.3 + hum(157.0) * 0.15 + hum(211.0) * 0.1) * (0.85 + 0.15 * hum(7.0))
         });
-        Some(Sounds { manager, laser, cannon, volley, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
+        Some(Sounds { manager, laser, volley, flak, blast, hit, tick, kill, launch, order, engine: None, engine_data, rng: Rng::new(10) })
     }
 
     fn play(&mut self, sound: StaticSoundData, gain: f32, pan: f32, pitch: f32) {
@@ -116,7 +116,7 @@ impl Sounds {
             let (sound, (gain, pan)) = match *n {
                 Noise::MyShot => (self.laser.clone(), (volume * 0.35, 0.0)),
                 Noise::Shot(p) => (self.laser.clone(), { let (g, s) = around(p, 120.0); (g * 0.3, s) }),
-                Noise::BigShot(p) => (self.cannon.clone(), { let (g, s) = around(p, 300.0); (g * 0.4, s) }),
+                Noise::Flak(p) => (self.flak.clone(), { let (g, s) = around(p, 260.0); (g * 0.4, s) }),
                 Noise::Volley(_, true) => (self.volley.clone(), (volume * 0.9, 0.0)),
                 Noise::Volley(p, false) => (self.volley.clone(), { let (g, s) = around(p, 700.0); (g * 0.6, s) }),
                 Noise::Blast(p, size) => (self.blast.clone(), around(p, 120.0 + size * 5.0)),

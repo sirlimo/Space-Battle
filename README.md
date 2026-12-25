@@ -49,12 +49,19 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
 
 - **Q / D** virent, **R / Ctrl** montent et descendent, **Z / S** règlent les gaz
   (`Body::fly_frigate`).
-- La souris vise sans tourner le vaisseau. **Clic gauche** tire une salve de quatre obus
-  toutes les 4 s, jusqu'à 5 km (`World::shoot_volley`) ; **clic droit** zoome.
-- Les tourelles tirent seules sur les ennemis proches, la cible du capitaine d'abord.
+- La souris vise sans tourner le vaisseau ; **clic droit** zoome.
+- **Clic gauche** tire l'artillerie : huit tourelles doubles, jusqu'à 5 km, 4 s de
+  rechargement. Elles tournent vers le viseur et chacune ne tire que si elle le peut :
+  les tourelles du dessus ne voient pas sous la coque, celles d'un bord pas de l'autre
+  côté, et aucune droit derrière. Autour du viseur, un arc par tourelle montre son état.
+- Douze canons antiaériens défendent la frégate seuls, par chargeurs entiers, jusqu'à
+  1,5 km. Ils visent mal au début, puis de mieux en mieux tant qu'un chasseur reste à
+  portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant.
 - **V** passe de la vue extérieure à la passerelle.
 
-Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie.
+Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et les joueurs
+font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
+visée du capitaine et les salves passent par le réseau.
 
 ## Escouade
 

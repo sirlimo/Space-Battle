@@ -1,7 +1,8 @@
 //! Pilots for the ships without a human.
 
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHELL_RANGE, SHELL_SPEED, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
+use crate::guns::{SHELL_RANGE, SHELL_SPEED};
+use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
 use crate::state::pack_dir;
 
 #[derive(Default)]

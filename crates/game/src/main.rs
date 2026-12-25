@@ -434,7 +434,7 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
     c.pilot.look = me.rot;
     let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
     if me.state.class == Class::Frigate {
-        return Input { throttle: 200, fire: true, gun: battle_core::state::pack_dir(lead(me.pos, t.pos, t.vel, battle_core::sim::SHELL_SPEED)), ..Input::default() };
+        return Input { throttle: 200, fire: true, gun: battle_core::state::pack_dir(lead(me.pos, t.pos, t.vel, battle_core::guns::SHELL_SPEED)), ..Input::default() };
     }
     c.pilot.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];
     input

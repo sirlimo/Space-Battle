@@ -43,9 +43,10 @@ pub struct NetState {
     pub pilot: Pilot,
     pub class: Class,
     pub team: Team,
-    /// For frigates: counts volleys of the heavy guns, modulo 4, and where the
-    /// last one went, see `pack_dir`.
+    /// For frigates: counts salvos of the heavy guns, modulo 8, which turrets
+    /// took part in the last, and where the captain aims, see `pack_dir`.
     pub volleys: u8,
+    pub salvo: u8,
     pub gun: [i16; 3],
 }
 
@@ -132,6 +133,7 @@ impl NetState {
             class,
             team,
             volleys: 0,
+            salvo: 0,
             gun: [0; 3],
         }
     }
@@ -175,7 +177,8 @@ impl NetState {
             w.write(self.class as u32, 1);
             w.write(self.team as u32, 1);
             if self.class == Class::Frigate {
-                self.write_volleys(w);
+                self.write_salvo(w);
+                write_dir(w, self.gun);
             }
             return;
         };
@@ -202,10 +205,14 @@ impl NetState {
             self.write_misc(w);
         }
         if self.class == Class::Frigate {
-            let shot = (self.volleys, self.gun) != (b.volleys, b.gun);
+            let shot = (self.volleys, self.salvo) != (b.volleys, b.salvo);
             w.flag(shot);
             if shot {
-                self.write_volleys(w);
+                self.write_salvo(w);
+            }
+            w.flag(self.gun != b.gun);
+            if self.gun != b.gun {
+                write_dir(w, self.gun);
             }
         }
     }
@@ -225,8 +232,8 @@ impl NetState {
             let (life, shots, target, pilot) = read_misc(r)?;
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
-            let (volleys, gun) = if class == Class::Frigate { read_volleys(r)? } else { (0, [0; 3]) };
-            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, gun });
+            let ((volleys, salvo), gun) = if class == Class::Frigate { (read_salvo(r)?, read_dir(r)?) } else { ((0, 0), [0; 3]) };
+            return Some(NetState { pos, vel, rot, hp, life, shots, target, pilot, class, team, volleys, salvo, gun });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -247,8 +254,13 @@ impl NetState {
         if r.flag()? {
             (s.life, s.shots, s.target, s.pilot) = read_misc(r)?;
         }
-        if s.class == Class::Frigate && r.flag()? {
-            (s.volleys, s.gun) = read_volleys(r)?;
+        if s.class == Class::Frigate {
+            if r.flag()? {
+                (s.volleys, s.salvo) = read_salvo(r)?;
+            }
+            if r.flag()? {
+                s.gun = read_dir(r)?;
+            }
         }
         Some(s)
     }
@@ -264,9 +276,9 @@ impl NetState {
             w.write(h as u32, 4);
         }
     }
-    fn write_volleys(&self, w: &mut BitWriter) {
-        w.write(self.volleys as u32, 2);
-        write_dir(w, self.gun);
+    fn write_salvo(&self, w: &mut BitWriter) {
+        w.write(self.volleys as u32, 3);
+        w.write(self.salvo as u32, 8);
     }
     fn write_misc(&self, w: &mut BitWriter) {
         w.write(self.life as u32, 2);
@@ -282,8 +294,8 @@ fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
 fn read_hp(r: &mut BitReader) -> Option<[u8; 3]> {
     Some([r.read(4)? as u8, r.read(4)? as u8, r.read(4)? as u8])
 }
-fn read_volleys(r: &mut BitReader) -> Option<(u8, [i16; 3])> {
-    Some((r.read(2)? as u8, read_dir(r)?))
+fn read_salvo(r: &mut BitReader) -> Option<(u8, u8)> {
+    Some((r.read(3)? as u8, r.read(8)? as u8))
 }
 fn read_misc(r: &mut BitReader) -> Option<(u8, u8, u16, Pilot)> {
     let (life, shots, target) = (r.read(2)? as u8, r.read(4)? as u8, r.read(ID_BITS)? as u16);
