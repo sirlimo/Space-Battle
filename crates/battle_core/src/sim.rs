@@ -21,10 +21,13 @@ pub const SHIELD: f32 = 4000.0;
 const SHIELD_GAIN: f32 = 200.0;
 const SHIELD_REST: u32 = 6 * TICK_RATE;
 const SHELL_DAMAGE: f32 = 200.0;
-/// A frigate folds space to travel: a black hole opens where it wants to go,
-/// this long before it comes out there. It then has to rest.
+/// A frigate folds space to travel. It is seen where it goes this long before it
+/// comes out there. The rest after that is long: folds are for great distances,
+/// not for every move.
 pub const FOLD_TICKS: u32 = 4 * TICK_RATE;
-pub const FOLD_REST: u32 = 20 * TICK_RATE;
+pub const FOLD_REST: u32 = 120 * TICK_RATE;
+/// For one that has just come into the battle.
+const FOLD_FRESH: u32 = 30 * TICK_RATE;
 /// How near and how far it can go that way.
 pub const FOLD_REACH: (f32, f32) = (1000.0, 9000.0);
 /// It comes out this fast, then slows down.
@@ -38,7 +41,7 @@ pub const RUSH_SPEED: f32 = 2400.0;
 /// Seconds to gather it and to stop, and before it can be used again.
 const RUSH_START: f32 = 1.0;
 const RUSH_STOP: f32 = 0.45;
-const RUSH_REST: f32 = 4.0;
+pub const RUSH_REST: f32 = 45.0;
 /// Wingmen in formation this close are drawn along.
 const RUSH_CARRY: f32 = 400.0;
 
@@ -462,9 +465,10 @@ impl World {
         };
         for i in 0..total {
             let class = if (humans..humans + frigates).contains(&i) { Class::Frigate } else { Class::Fighter };
+            let team = if i % 2 == 0 { Team::Blue } else { Team::Red };
             let mut ship = Ship {
                 class,
-                team: if i % 2 == 0 { Team::Blue } else { Team::Red },
+                team,
                 human: i < humans,
                 body: Body::default(),
                 hull: 0.0,
@@ -480,7 +484,7 @@ impl World {
                 ready_at: 0,
                 exposure: 0.0,
                 hunted: false,
-                guns: Box::default(),
+                guns: Box::new(Guns::new(team)),
                 volleys: 0,
                 salvo: 0,
                 shield: 0.0,
@@ -708,7 +712,7 @@ impl World {
         let ship = &mut self.ships[i];
         ship.life = (ship.life + 1) & 3;
         renew(ship, body);
-        ship.fold_ready = self.tick + FOLD_REST;
+        ship.fold_ready = self.tick + FOLD_FRESH;
         if ship.human {
             self.recruit(i);
             self.muster(i);
@@ -1403,13 +1407,13 @@ mod tests {
         assert_eq!(there(&w), 6);
         // The computer uses them to reach a fight that is far.
         let mut jumps = 0;
-        for _ in 0..TICK_RATE * 120 {
+        for _ in 0..TICK_RATE * 240 {
             let before: Vec<bool> = w.ships[..6].iter().map(|s| s.hull > 0.0 && s.fold.is_some()).collect();
             w.step();
             jumps += w.ships[..6].iter().zip(before).filter(|(s, b)| s.hull > 0.0 && s.fold.is_none() && *b).count();
         }
-        println!("{jumps} jumps in two minutes");
-        assert!((1..40).contains(&jumps));
+        println!("{jumps} jumps in four minutes");
+        assert!((1..=12).contains(&jumps));
     }
 
     #[test]

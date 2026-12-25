@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use battle_core::math::{Quat, Vec3, vec3};
+use battle_core::sim::Team;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::mesh::frigates::frigate;
 use crate::mesh::{self, Vertex};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -64,6 +66,21 @@ pub struct Hole {
     pub color: [f32; 3],
 }
 
+/// Space folded around a ship: a ball in which everything seen is drawn in
+/// towards the middle. Or a ripple of it, which only shakes what it passes.
+#[derive(Clone, Copy)]
+pub struct Bubble {
+    /// From the camera.
+    pub at: Vec3,
+    pub radius: f32,
+    /// How far things are drawn in, 0 to 1. For a ripple, how strong it is.
+    pub pinch: f32,
+    /// Light of its edge.
+    pub glow: f32,
+    pub color: [f32; 3],
+    pub ripple: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Glow {
@@ -76,7 +93,8 @@ pub struct Glow {
 #[derive(Default)]
 pub struct Frame {
     pub fighters: Vec<ShipInstance>,
-    pub frigates: Vec<ShipInstance>,
+    /// Of each team.
+    pub frigates: [Vec<ShipInstance>; 2],
     /// The inside of the player's ship, around the camera.
     pub cockpits: Vec<ShipInstance>,
     /// Parts of turrets, in the order of `mesh::turrets`.
@@ -85,9 +103,10 @@ pub struct Frame {
     pub rings: Vec<ShipInstance>,
     /// The shield of a frigate where something hits it: `tint` is its colour
     /// and how fresh the hit is, `state` where it is and how far it spreads.
-    pub shields: Vec<ShipInstance>,
+    pub shields: [Vec<ShipInstance>; 2],
     pub glows: Vec<Glow>,
     pub holes: Vec<Hole>,
+    pub bubbles: Vec<Bubble>,
     /// Where the player rushes, and at what share of the speed of light the sky
     /// should look.
     pub rush: (Vec3, f32),
@@ -171,14 +190,14 @@ pub struct Renderer {
     finish: wgpu::RenderPipeline,
     targets: Targets,
     fighter: Mesh,
-    frigate: Mesh,
     cockpit: Mesh,
     fighter_instances: Instances,
-    frigate_instances: Instances,
+    /// Of each team, with their shields after them.
+    frigates: [(Mesh, Instances); 2],
+    shields: [(Mesh, Instances); 2],
     cockpit_instances: Instances,
     turrets: [(Mesh, Instances); 4],
     rings: (Mesh, Instances),
-    shield: (Mesh, Instances),
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
@@ -243,7 +262,7 @@ impl Gpu {
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>, frigate: Vec<mesh::Vertex>) -> Result<Renderer, String> {
+    pub fn new(window: Arc<Window>) -> Result<Renderer, String> {
         let size = window.inner_size();
         let Gpu { surface, adapter, device, queue } = Gpu::open(&window)?;
         let info = adapter.get_info();
@@ -416,19 +435,20 @@ impl Renderer {
             }),
             count: v.len() as u32,
         };
-        let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(frigate), make_mesh(mesh::cockpit()));
+        let (fighter, cockpit) = (make_mesh(mesh::fighter()), make_mesh(mesh::cockpit()));
+        const TEAMS: [Team; 2] = [Team::Blue, Team::Red];
         let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
             fighter_instances: Instances::new(&device),
-            frigate_instances: Instances::new(&device),
+            frigates: TEAMS.map(|t| (make_mesh(frigate(t).hull.clone()), Instances::new(&device))),
+            shields: TEAMS.map(|t| (make_mesh(mesh::Shield::new(t).mesh()), Instances::new(&device))),
             cockpit_instances: Instances::new(&device),
-            shield: (make_mesh(mesh::Shield::new().mesh()), Instances::new(&device)),
             rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scene_buffer, scene_group, effect_buffer, holes_buffer, post_layout, sampler,
-            sky, ships, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
+            sky, ships, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, cockpit, egui, card,
         })
     }
 
@@ -487,13 +507,14 @@ impl Renderer {
         let gamma = if self.config.format.is_srgb() { 0.0f32 } else { 1.0 };
         self.queue.write_buffer(&self.effect_buffer, 0, bytemuck::cast_slice(&[frame.hurt, gamma, 0.0, 0.0]));
         self.fighter_instances.fill(&self.device, &self.queue, &frame.fighters);
-        self.frigate_instances.fill(&self.device, &self.queue, &frame.frigates);
+        for ((_, list), items) in self.frigates.iter_mut().zip(&frame.frigates).chain(self.shields.iter_mut().zip(&frame.shields)) {
+            list.fill(&self.device, &self.queue, items);
+        }
         self.cockpit_instances.fill(&self.device, &self.queue, &frame.cockpits);
         for ((_, list), items) in self.turrets.iter_mut().zip(&frame.turrets) {
             list.fill(&self.device, &self.queue, items);
         }
         self.rings.1.fill(&self.device, &self.queue, &frame.rings);
-        self.shield.1.fill(&self.device, &self.queue, &frame.shields);
         self.glow_instances.fill(&self.device, &self.queue, &frame.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -515,8 +536,8 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_pipeline(&self.ships);
-            let ships = [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances), (&self.cockpit, &self.cockpit_instances)];
-            for (mesh, list) in ships.into_iter().chain(self.turrets.iter().chain([&self.rings]).map(|(m, l)| (m, l))) {
+            let ships = [(&self.fighter, &self.fighter_instances), (&self.cockpit, &self.cockpit_instances)];
+            for (mesh, list) in ships.into_iter().chain(self.frigates.iter().chain(&self.turrets).chain([&self.rings]).map(|(m, l)| (m, l))) {
                 if list.len > 0 {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_vertex_buffer(1, list.buffer.slice(..));
@@ -526,11 +547,11 @@ impl Renderer {
             // After the ships, so that hidden sky costs nothing.
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            if self.shield.1.len > 0 {
-                pass.set_pipeline(&self.shield_glow);
-                pass.set_vertex_buffer(0, self.shield.0.vertices.slice(..));
-                pass.set_vertex_buffer(1, self.shield.1.buffer.slice(..));
-                pass.draw(0..self.shield.0.count, 0..self.shield.1.len);
+            pass.set_pipeline(&self.shield_glow);
+            for (mesh, list) in self.shields.iter().filter(|s| s.1.len > 0) {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_vertex_buffer(1, list.buffer.slice(..));
+                pass.draw(0..mesh.count, 0..list.len);
             }
             if self.glow_instances.len > 0 {
                 pass.set_pipeline(&self.glow);
@@ -591,10 +612,18 @@ fn pack_holes(camera: &Camera, frame: &Frame, lens: [f32; 2]) -> Vec<[f32; 4]> {
     let view = |v: Vec3| camera.rot.conjugate().rotate(v);
     let mut list: Vec<&Hole> = frame.holes.iter().filter(|h| h.radius > 0.0 && view(h.at).z > -h.reach).collect();
     list.sort_by(|a, b| (b.radius / b.at.length()).total_cmp(&(a.radius / a.at.length())));
-    list.truncate(HOLES);
+    let mut bubbles: Vec<&Bubble> = frame.bubbles.iter().filter(|b| b.radius > 0.0 && view(b.at).z > -b.radius).collect();
+    bubbles.sort_by(|a, b| (b.radius / b.at.length()).total_cmp(&(a.radius / a.at.length())));
+    bubbles.truncate(HOLES / 3);
+    list.truncate(HOLES - bubbles.len());
     list.sort_by(|a, b| a.at.length().total_cmp(&b.at.length()));
     let four = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
-    let mut out = vec![[lens[0], lens[1], frame.seconds, list.len() as f32]];
+    let mut out = vec![[lens[0], lens[1], frame.seconds, (bubbles.len() + list.len()) as f32]];
+    // `lens` tells these from holes by their third number.
+    for b in bubbles {
+        let kind = if b.ripple { -2.0 } else { -1.0 };
+        out.extend([four(view(b.at), b.radius), [0.0, 0.0, 0.0, kind], [0.0, 0.0, 0.0, b.pinch], [b.color[0], b.color[1], b.color[2], b.glow]]);
+    }
     for h in list {
         out.extend([four(view(h.at), h.radius), four(view(h.axis), h.disc), four(view(h.side), h.reach), [h.color[0], h.color[1], h.color[2], h.ring]]);
     }

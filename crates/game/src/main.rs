@@ -40,7 +40,8 @@ const FRIGATE_SHARE: usize = 30;
 
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
 /// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
-/// shows a frigate alone; a fifth number shows a sketch from `mesh::concepts`.
+/// shows a frigate alone; the fourth number goes to 1 as it folds space and to 2 as
+/// it comes out, and the fifth is its team.
 #[derive(Default)]
 struct Arguments {
     start: Option<Start>,
@@ -340,7 +341,7 @@ impl App {
                 }
             } else if c.rush.take().is_none() {
                 if game.battle.warp < 0.0 {
-                    c.leader.say("Le trou noir se recharge");
+                    c.leader.say(&format!("Le trou noir se recharge : {:.0} s", game.battle.rush_rest().ceil()));
                 } else {
                     c.rush = Some(Rush { goal: game.battle.rush_goal(c.pilot.sight(me.rot)).map(|g| g.0), since: 0.0 });
                 }
@@ -530,10 +531,7 @@ impl ApplicationHandler for App {
             .with_title("Space Battle")
             .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("no window"));
-        let sketch = self.arguments.model.and_then(|v| mesh::concepts::concept(v[4] as usize));
-        let frigate = sketch.as_ref().map_or_else(mesh::frigate, |s| s.hull.clone());
-        self.scene.sketch = sketch;
-        let renderer = match Renderer::new(window.clone(), frigate) {
+        let renderer = match Renderer::new(window.clone()) {
             Ok(r) => r,
             Err(why) => fail(&format!("Le jeu ne peut pas utiliser la carte graphique : {why}")),
         };

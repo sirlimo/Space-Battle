@@ -6,7 +6,7 @@
 
 use crate::ai::lead;
 use crate::math::{Quat, Rng, Vec3, vec3};
-use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE, Team};
 
 pub const HEAVY: usize = 4;
 pub const FLAK: usize = 12;
@@ -39,30 +39,58 @@ const fn mount(x: f32, y: f32, z: f32, arc: (f32, f32)) -> Mount {
     Mount { pos: vec3(x, y, z), below: y < 0.0, arc }
 }
 
-/// Each row stands higher than the one ahead, to shoot over it. Those side by
-/// side do not turn towards each other.
-pub const HEAVY_MOUNTS: [Mount; HEAVY] = [
-    mount(-7.5, 12.8, 102.0, (-2.4, 0.35)),
-    mount(7.5, 12.8, 102.0, (-0.35, 2.4)),
-    mount(-9.0, 19.2, 68.0, (-2.4, 0.35)),
-    mount(9.0, 19.2, 68.0, (-0.35, 2.4)),
-];
+/// The turrets of each team's frigates, whose hulls differ. Of the heavy ones,
+/// each row stands higher than the one ahead, to shoot over it, and those side
+/// by side do not turn towards each other.
+pub struct Mounts {
+    pub heavy: [Mount; HEAVY],
+    pub flak: [Mount; FLAK],
+}
+
+pub fn mounts(team: Team) -> &'static Mounts {
+    &MOUNTS[team as usize]
+}
 
 const HALF_TURN: f32 = std::f32::consts::PI;
 const ROUND: (f32, f32) = (-HALF_TURN, HALF_TURN);
-pub const FLAK_MOUNTS: [Mount; FLAK] = [
-    mount(-15.0, 17.0, -120.0, ROUND),
-    mount(15.0, 17.0, -120.0, ROUND),
-    mount(-5.0, 34.0, -94.0, ROUND),
-    mount(5.0, 34.0, -94.0, ROUND),
-    mount(-11.0, 18.0, 36.0, ROUND),
-    mount(11.0, 18.0, 36.0, ROUND),
-    mount(-13.0, -17.4, -108.0, ROUND),
-    mount(13.0, -17.4, -108.0, ROUND),
-    mount(-13.0, -18.4, -50.0, ROUND),
-    mount(13.0, -18.4, -50.0, ROUND),
-    mount(-9.0, -15.5, 66.0, ROUND),
-    mount(9.0, -15.5, 66.0, ROUND),
+const LEFT: (f32, f32) = (-2.4, 0.35);
+const RIGHT: (f32, f32) = (-0.35, 2.4);
+static MOUNTS: [Mounts; 2] = [
+    Mounts {
+        heavy: [mount(-7.5, 12.8, 102.0, LEFT), mount(7.5, 12.8, 102.0, RIGHT), mount(-9.0, 19.2, 68.0, LEFT), mount(9.0, 19.2, 68.0, RIGHT)],
+        flak: [
+            mount(-15.0, 17.0, -120.0, ROUND),
+            mount(15.0, 17.0, -120.0, ROUND),
+            mount(-5.0, 34.0, -94.0, ROUND),
+            mount(5.0, 34.0, -94.0, ROUND),
+            mount(-11.0, 18.0, 36.0, ROUND),
+            mount(11.0, 18.0, 36.0, ROUND),
+            mount(-13.0, -17.4, -108.0, ROUND),
+            mount(13.0, -17.4, -108.0, ROUND),
+            mount(-13.0, -18.4, -50.0, ROUND),
+            mount(13.0, -18.4, -50.0, ROUND),
+            mount(-9.0, -15.5, 66.0, ROUND),
+            mount(9.0, -15.5, 66.0, ROUND),
+        ],
+    },
+    // Two on each prong, the others on the body.
+    Mounts {
+        heavy: [mount(-38.0, 13.4, 8.0, LEFT), mount(38.0, 13.4, 8.0, RIGHT), mount(-16.0, 19.5, -70.0, LEFT), mount(16.0, 19.5, -70.0, RIGHT)],
+        flak: [
+            mount(-24.0, 16.5, -126.0, ROUND),
+            mount(24.0, 16.5, -126.0, ROUND),
+            mount(-5.0, 34.6, -118.0, ROUND),
+            mount(5.0, 34.6, -118.0, ROUND),
+            mount(-31.0, 9.5, 56.0, ROUND),
+            mount(31.0, 9.5, 56.0, ROUND),
+            mount(-22.0, -13.0, -126.0, ROUND),
+            mount(22.0, -13.0, -126.0, ROUND),
+            mount(-14.0, -15.0, -76.0, ROUND),
+            mount(14.0, -15.0, -76.0, ROUND),
+            mount(-31.0, -9.5, 56.0, ROUND),
+            mount(31.0, -9.5, 56.0, ROUND),
+        ],
+    },
 ];
 
 impl Mount {
@@ -197,6 +225,7 @@ pub struct Round {
 
 #[derive(Clone, Debug)]
 pub struct Guns {
+    team: Team,
     pub heavy: [Heavy; HEAVY],
     pub flak: [Flak; FLAK],
     salvo_at: u32,
@@ -204,15 +233,20 @@ pub struct Guns {
 
 impl Default for Guns {
     fn default() -> Self {
+        Guns::new(Team::Blue)
+    }
+}
+
+impl Guns {
+    pub fn new(team: Team) -> Guns {
         Guns {
+            team,
             heavy: [Heavy { turret: Turret::default(), aligned: false, ready_at: 0, fired_at: None }; HEAVY],
             flak: [Flak { turret: Turret::default(), target: NO_TARGET, rounds: MAGAZINE, ready_at: 0, fired_at: None }; FLAK],
             salvo_at: 0,
         }
     }
-}
 
-impl Guns {
     /// No heavy gun shoots before this tick.
     pub fn hold(&mut self, until: u32) {
         self.heavy.iter_mut().for_each(|g| g.ready_at = g.ready_at.max(until));
@@ -221,7 +255,7 @@ impl Guns {
     /// Turns the heavy turrets for one tick towards a direction in the world.
     pub fn aim(&mut self, body: &Body, dir: Option<Vec3>) {
         let local = dir.map(|d| body.rot.conjugate().rotate(d));
-        for (g, m) in self.heavy.iter_mut().zip(&HEAVY_MOUNTS) {
+        for (g, m) in self.heavy.iter_mut().zip(&mounts(self.team).heavy) {
             g.aligned = g.turret.aim(m, &HEAVY_DRIVE, local);
         }
     }
@@ -250,7 +284,7 @@ impl Guns {
 
     /// Where the shells of a heavy turret leave, and where to.
     pub fn heavy_muzzle(&self, i: usize, body: &Body) -> (Vec3, Vec3) {
-        self.heavy[i].turret.muzzle(&HEAVY_MOUNTS[i], &HEAVY_DRIVE, body)
+        self.heavy[i].turret.muzzle(&mounts(self.team).heavy[i], &HEAVY_DRIVE, body)
     }
 
     /// How far a heavy gun is with reloading, 0 to 1.
@@ -262,7 +296,7 @@ impl Guns {
     pub fn defend(&mut self, body: &Body, tick: u32, wanted: u16, prey: &[Prey], rng: &mut Rng, mut fire: impl FnMut(Round)) {
         let back = body.rot.conjugate();
         for i in 0..FLAK {
-            let mount = &FLAK_MOUNTS[i];
+            let mount = &mounts(self.team).flak[i];
             let foot = body.pos + body.rot.rotate(mount.pos);
             let aim_at = |p: &Prey| lead(foot, p.pos, p.vel, SHOT_SPEED);
             let current = prey.iter().find(|p| p.id == self.flak[i].target);
@@ -324,50 +358,56 @@ fn spread(exposure: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn settle(dir: Vec3) -> Guns {
-        let mut g = Guns::default();
+    fn settle(team: Team, dir: Vec3) -> Guns {
+        let mut g = Guns::new(team);
         (0..60 * 8).for_each(|_| g.aim(&Body::default(), Some(dir)));
         g
     }
 
     #[test]
     fn heavy_turrets_turn_before_they_shoot() {
-        let right = vec3(1.0, 0.05, 0.0).normalized_or(Vec3::FORWARD);
-        let mut g = Guns::default();
-        g.aim(&Body::default(), Some(right));
-        assert_eq!(g.shoot(1), 0);
-        let mut g = settle(right);
-        for i in [1, 3] {
-            assert!(g.heavy_muzzle(i, &Body::default()).1.dot(right) > 0.9999, "{i}");
+        for team in [Team::Blue, Team::Red] {
+            let right = vec3(1.0, 0.05, 0.0).normalized_or(Vec3::FORWARD);
+            let mut g = Guns::new(team);
+            g.aim(&Body::default(), Some(right));
+            assert_eq!(g.shoot(1), 0);
+            let mut g = settle(team, right);
+            for i in [1, 3] {
+                assert!(g.heavy_muzzle(i, &Body::default()).1.dot(right) > 0.9999, "{i}");
+            }
+            assert_eq!(g.shoot(500), 0b1010, "not over the turrets next to them");
+            assert_eq!(g.shoot(500 + RELOAD_TICKS - 1), 0);
+            assert_eq!(g.shoot(500 + RELOAD_TICKS), 0b1010);
         }
-        assert_eq!(g.shoot(500), 0b1010, "not over the turrets next to them");
-        assert_eq!(g.shoot(500 + RELOAD_TICKS - 1), 0);
-        assert_eq!(g.shoot(500 + RELOAD_TICKS), 0b1010);
     }
 
     #[test]
     fn heavy_turrets_do_not_shoot_through_their_ship() {
-        assert_eq!(settle(vec3(0.0, 0.8, 0.6)).shoot(1), 0b1111);
-        assert_eq!(settle(vec3(0.0, -0.8, 0.6)).shoot(1), 0);
-        // Over the side, they reach lower.
-        assert_eq!(settle(vec3(0.0, -0.3, 1.0).normalized_or(Vec3::FORWARD)).shoot(1), 0);
-        assert_eq!(settle(vec3(1.0, -0.4, 0.0).normalized_or(Vec3::FORWARD)).shoot(1), 0b1010);
-        assert_eq!(settle(vec3(0.0, 0.0, -1.0)).shoot(1), 0);
-        assert_eq!(settle(Vec3::FORWARD).shoot(1), 0b1111);
+        for team in [Team::Blue, Team::Red] {
+            assert_eq!(settle(team, vec3(0.0, 0.8, 0.6)).shoot(1), 0b1111);
+            assert_eq!(settle(team, vec3(0.0, -0.8, 0.6)).shoot(1), 0);
+            // Over the side, they reach lower.
+            assert_eq!(settle(team, vec3(0.0, -0.3, 1.0).normalized_or(Vec3::FORWARD)).shoot(1), 0);
+            assert_eq!(settle(team, vec3(1.0, -0.4, 0.0).normalized_or(Vec3::FORWARD)).shoot(1), 0b1010);
+            assert_eq!(settle(team, vec3(0.0, 0.0, -1.0)).shoot(1), 0);
+            assert_eq!(settle(team, Vec3::FORWARD).shoot(1), 0b1111);
+        }
     }
 
     #[test]
     fn small_guns_share_out_the_fighters() {
-        let around = |n: u16| -> Vec<Prey> {
-            let place = |i: u16| { let a = i as f32 * 1.3; vec3(a.cos() * 600.0, 200.0 * (i as f32 % 3.0 - 1.0), a.sin() * 600.0) };
-            (0..n).map(|id| Prey { id, pos: place(id), vel: Vec3::ZERO, exposure: 0.0 }).collect()
-        };
-        for (n, most) in [(1, GUNNERS), (6, 2)] {
-            let (mut g, mut rng) = (Guns::default(), Rng::new(1));
-            (0..200).for_each(|t| g.defend(&Body::default(), t, NO_TARGET, &around(n), &mut rng, |_| {}));
-            let on: Vec<usize> = (0..n).map(|id| g.flak.iter().filter(|f| f.target == id).count()).collect();
-            println!("{n} fighters: {on:?} guns each");
-            assert!(on.iter().all(|&c| (1..=most).contains(&c)));
+        for team in [Team::Blue, Team::Red] {
+            let around = |n: u16| -> Vec<Prey> {
+                let place = |i: u16| { let a = i as f32 * 1.3; vec3(a.cos() * 600.0, 200.0 * (i as f32 % 3.0 - 1.0), a.sin() * 600.0) };
+                (0..n).map(|id| Prey { id, pos: place(id), vel: Vec3::ZERO, exposure: 0.0 }).collect()
+            };
+            for (n, most) in [(1, GUNNERS), (6, 2)] {
+                let (mut g, mut rng) = (Guns::new(team), Rng::new(1));
+                (0..200).for_each(|t| g.defend(&Body::default(), t, NO_TARGET, &around(n), &mut rng, |_| {}));
+                let on: Vec<usize> = (0..n).map(|id| g.flak.iter().filter(|f| f.target == id).count()).collect();
+                println!("{n} fighters: {on:?} guns each");
+                assert!(on.iter().all(|&c| (1..=most).contains(&c)));
+            }
         }
     }
 

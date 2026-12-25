@@ -9,7 +9,7 @@ use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED,
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
-    AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_REST, FOLD_TICKS, Input, NO_TARGET, RESPAWN_TICKS, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
+    AIM_CONE, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RESPAWN_TICKS, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
 };
 use battle_core::state::{Fold, NetState, Pilot, unpack_dir};
 use session::link::{GuestLink, Status};
@@ -35,16 +35,14 @@ pub struct Shown {
     pub exposure: f32,
     /// Where its shield was hit lately, oldest first.
     pub impacts: VecDeque<Impact>,
-    /// For frigates: seconds since it came out of a fold, and the tick from
-    /// which it can fold space again.
+    /// For frigates: seconds since it came out of a fold.
     pub emerged: f32,
-    pub fold_ready: u32,
     /// How far its rings have turned, in radians.
     pub spin: f32,
     rushing: bool,
 }
 
-/// A fold that closes.
+/// Where a ship has just gone through folded space.
 pub struct Mouth {
     pub pos: Vec3,
     pub team: Team,
@@ -52,6 +50,8 @@ pub struct Mouth {
     pub life: f32,
     /// 1 for a frigate.
     pub size: f32,
+    /// The ship left from here: the space it folded is still to close.
+    pub left: bool,
 }
 
 /// Something that a shield has just stopped.
@@ -165,7 +165,7 @@ pub struct Battle {
     /// Anti-aircraft guns shoot too fast to hear every round.
     next_flak_noise: u32,
     prey: Vec<Prey>,
-    shield: Shield,
+    shields: [Shield; 2],
     /// The ship flown at the last update.
     ship: Option<usize>,
     pub died_at: Option<u32>,
@@ -202,7 +202,7 @@ impl Battle {
             next_shot: 0,
             next_flak_noise: 0,
             prey: Vec::new(),
-            shield: Shield::new(),
+            shields: [Team::Blue, Team::Red].map(Shield::new),
             ship: None,
             died_at: None,
             charge: 0.0,
@@ -248,7 +248,11 @@ impl Battle {
     }
     /// Seconds before the player's frigate can fold space again.
     pub fn fold_rest(&self) -> f32 {
-        self.me().map_or(0.0, |m| m.fold_ready.saturating_sub(self.view.tick) as f32 * DT)
+        self.view.own().map_or(0.0, |o| o.fold_rest as f32)
+    }
+    /// Seconds before the player's fighter can rush again.
+    pub fn rush_rest(&self) -> f32 {
+        (-self.warp).max(0.0) * RUSH_REST
     }
     /// Seconds before the player gets a new ship.
     pub fn respawn_in(&self) -> f32 {
@@ -503,20 +507,20 @@ impl Battle {
             if id == mine && state.alive() {
                 self.died_at = None;
             }
-            let (mut emerged, mut fold_ready, was_rushing) = old.as_ref().map_or((NOT_YET, 0, false), |o| (o.emerged + dt, o.fold_ready, o.rushing));
+            let (mut emerged, was_rushing) = old.as_ref().map_or((NOT_YET, false), |o| (o.emerged + dt, o.rushing));
             let work = state.fold.filter(|_| state.alive()).map_or(0.0, |f| self.opened(&f));
             let spin = old.as_ref().map_or(0.0, |o| o.spin) + dt * (0.3 + 4.0 * work * work);
             let before = old.as_ref().and_then(|o| o.state.fold);
             if before != state.fold {
                 if let Some(f) = before {
-                    let mouth = |pos: Vec3| Mouth { pos, team: state.team, age: 0.0, life: 1.3, size: 1.0 };
-                    self.mouths.push(mouth(f.place()));
+                    let mouth = |pos: Vec3, left| Mouth { pos, team: state.team, age: 0.0, life: 1.3, size: 1.0, left };
+                    self.mouths.push(mouth(f.place(), false));
                     let at = f.arrival(self.view.tick);
                     if state.alive() && self.view.tick + 30 >= at {
-                        (emerged, fold_ready) = (0.0, at + FOLD_REST);
+                        emerged = 0.0;
                         self.noises.push(Noise::Emerge(f.place()));
                         if let Some(o) = old.as_ref().filter(|o| o.state.alive()) {
-                            self.mouths.push(mouth(o.pos + o.rot.rotate(vec3(0.0, 0.0, 250.0))));
+                            self.mouths.push(mouth(o.pos, true));
                         }
                     }
                 }
@@ -529,7 +533,7 @@ impl Battle {
             }
             let rushing = state.class == Class::Fighter && vel.length() > 900.0;
             if rushing != was_rushing && same_life {
-                self.mouths.push(Mouth { pos, team: state.team, age: 0.0, life: 0.5, size: 0.06 });
+                self.mouths.push(Mouth { pos, team: state.team, age: 0.0, life: 0.6, size: 0.06, left: true });
             }
             let (trail, trail_in) = match &mut old {
                 Some(o) if same_life => (std::mem::take(&mut o.trail), o.trail_in),
@@ -551,13 +555,13 @@ impl Battle {
                 impacts.push_back(Impact { at: Vec3::ZERO, age: 0.0, life: 1.4, size: 330.0 });
             }
             if state.class == Class::Frigate {
-                let guns = guns.get_or_insert_default();
+                let guns = guns.get_or_insert_with(|| Box::new(Guns::new(state.team)));
                 if state.alive() && id != mine && seen.is_some_and(|v| v != state.volleys) {
                     guns.fired(state.salvo, self.ticks);
                     self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, unpack_dir(state.gun), state.team, false);
                 }
             }
-            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, fold_ready, spin, rushing };
+            let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, spin, rushing };
             let near = (pos - predicted.body.pos).length() < TRAIL_REACH;
             ship.leave_trail(dt, near && state.alive() && state.class == Class::Fighter);
             self.ships[id] = Some(ship);
@@ -633,7 +637,7 @@ impl Battle {
         });
         for (id, at, kind) in stopped {
             let Some(s) = self.ships[id].as_mut() else { continue };
-            let at = self.shield.touch(s.rot.conjugate().rotate(at - s.pos));
+            let at = self.shields[s.state.team as usize].touch(s.rot.conjugate().rotate(at - s.pos));
             let (size, life) = if kind == Gun::Heavy { (70.0, 1.3) } else { (24.0, 0.7) };
             // Two barrels, one mark.
             if s.impacts.iter().any(|i| i.age < 0.05 && i.size == size && (i.at - at).length() < size * 0.3) {

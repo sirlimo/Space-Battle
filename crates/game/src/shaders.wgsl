@@ -56,7 +56,7 @@ struct Ship {
     @location(4) place: vec4f, // position, scale
     @location(5) rot: vec4f,
     @location(6) tint: vec4f,  // team colour, engine power
-    @location(7) state: vec4f, // damage, recent hit, light of its black hole, stretch
+    @location(7) state: vec4f, // damage, recent hit, light of its black hole
 }
 struct ShipOut {
     @builtin(position) clip: vec4f,
@@ -71,16 +71,12 @@ struct ShipOut {
     @location(8) @interpolate(flat) lit: vec3f,
 }
 
-// Where a frigate carries its black hole, see `FRIGATE_CORE`.
-const CORE = vec3f(0.0, 0.0, 0.0);
-
 @vertex
 fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32, s: Ship) -> ShipOut {
     var o: ShipOut;
-    // Close to a black hole, tides pull a ship longer and thinner.
-    let pulled = vec3f(pos.xy / sqrt(1.0 + s.state.w), pos.z * (1.0 + s.state.w));
-    o.at = turn(s.rot, pulled * s.place.w) + s.place.xyz;
-    o.to_core = turn(s.rot, CORE - pos);
+    o.at = turn(s.rot, pos * s.place.w) + s.place.xyz;
+    // Frigates carry their black hole in their middle.
+    o.to_core = turn(s.rot, -pos);
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
     o.color = select(color, s.tint.rgb, kind == 1.0 || kind == 2.0);
@@ -386,22 +382,70 @@ fn orbit(from_: vec3f, dir: vec3f, hole: Hole) -> vec4f {
 
 fn on_screen(p: vec3f) -> vec2f { return p.xy / max(p.z, 0.001) * holes.view.xy; }
 
+// Follows a ray back through the space that ships fold around themselves. Within
+// a bubble, all that is seen is drawn in towards the middle, the ship too, and
+// turns with it; what lay outside closes over it. `near` tells what stands before
+// a bubble, which is left alone.
+struct Folded { dir: vec3f, light: vec3f }
+fn unfold(from_: vec3f, near: f32) -> Folded {
+    var o = Folded(from_, vec3f(0.0));
+    for (var k = 0; k < i32(holes.view.w); k++) {
+        let b = holes.list[k];
+        if b.axis.w >= 0.0 { break; }
+        let r = b.place.w;
+        let far = length(b.place.xyz);
+        if far > r && near * (far - r) > 1.0 { continue; }
+        let centre = b.place.xyz / max(far, 0.001);
+        let edge = min(asin(min(r / max(far, 0.001), 1.0)), 1.3);
+        let along = clamp(dot(o.dir, centre), -1.0, 1.0);
+        let off = acos(along);
+        let x = off / edge;
+        let pinch = b.side.w;
+        var to = off;
+        var spin = 0.0;
+        if b.axis.w < -1.5 {
+            if x > 1.3 { continue; }
+            let front = exp(-pow((x - 1.0) / 0.09, 2.0));
+            to = off * (1.0 - 0.3 * pinch * front);
+            o.light += b.color.rgb * front * b.color.a;
+        } else {
+            if x >= 1.6 { continue; }
+            // Light that only passes by bends too, less and less.
+            let aside = edge * 0.22 * pinch * pow(min((1.6 - x) / 0.6, 1.0), 2.0);
+            to = edge * pow(clamp(x, 0.0001, 1.0), 1.0 - pinch) + max(off - edge, 0.0) - aside * min(x, 1.0);
+            let in_ = max(1.0 - x, 0.0);
+            spin = pinch * pinch * 2.2 * in_ * in_;
+            // Light gathers at the edge, and in the middle as it closes.
+            let rim = (0.15 + 0.75 * noise(normalize(o.dir - centre * along) * 3.0 + holes.view.z * 0.9)) * exp(-pow((x - 1.0) / 0.014, 2.0)) + 0.16 * exp(-abs(x - 1.0) * 9.0) + 0.5 * pinch * pinch * exp(-x * x * 14.0);
+            o.light += mix(b.color.rgb, vec3f(1.0), 0.35) * rim * b.color.a;
+        }
+        let out_ = normalize(o.dir - centre * along + vec3f(0.00001, 0.0, 0.0));
+        let turned = out_ * cos(spin) + cross(centre, out_) * sin(spin);
+        o.dir = centre * cos(to) + turned * sin(to);
+    }
+    o.dir = normalize(vec3f(o.dir.xy, max(o.dir.z, 0.05)));
+    return o;
+}
+
 // Bends the finished image around black holes. The image keeps how near each
 // point is, so that what stands before a hole is left alone, and that light
 // from far behind it bends more than light from just behind, as it should.
 @fragment
 fn lens(i: Full) -> @location(0) vec4f {
-    let here = textureSampleLevel(image, smooth_, i.uv, 0.0);
     let flat_ = vec2f(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
-    let dir = normalize(vec3f(flat_ / holes.view.xy, 1.0));
+    let folded = unfold(normalize(vec3f(flat_ / holes.view.xy, 1.0)), textureSampleLevel(image, smooth_, i.uv, 0.0).a);
+    let dir = folded.dir;
+    let uv = on_screen(dir) * vec2f(0.5, -0.5) + 0.5;
+    let here = textureSampleLevel(image, smooth_, uv, 0.0);
     let pixel = 2.0 / (holes.view.y * f32(textureDimensions(image).y));
-    var light = vec3f(0.0);
+    var light = folded.light;
     var clear = 1.0;
     var moved = vec2f(0.0);
     var front = 0.0;
     var most_moved = -1.0;
     for (var k = 0; k < i32(holes.view.w); k++) {
         let hole = holes.list[k];
+        if hole.axis.w < 0.0 { continue; }
         let r = hole.place.w;
         let along = dot(hole.place.xyz, dir);
         if along <= 0.0 { continue; }
@@ -437,10 +481,18 @@ fn lens(i: Full) -> @location(0) vec4f {
         }
     }
     var c = here;
+    var at = uv;
     if front > 0.0 {
-        c = textureSampleLevel(image, smooth_, i.uv + moved * vec2f(0.5, -0.5), 0.0);
+        at = uv + moved * vec2f(0.5, -0.5);
+        c = textureSampleLevel(image, smooth_, at, 0.0);
         // What stands before the hole has no image behind it.
-        if c.a > front { c = here; }
+        if c.a > front { c = here; at = uv; }
+    }
+    // Folded space bends blue light a little more than red.
+    let split = (uv - i.uv) * 0.035;
+    if dot(split, split) > 1e-9 {
+        c.r = mix(c.r, textureSampleLevel(image, smooth_, at - split, 0.0).r, 0.8);
+        c.b = mix(c.b, textureSampleLevel(image, smooth_, at + split, 0.0).b, 0.8);
     }
     return vec4f(light + clear * c.rgb, 1.0);
 }

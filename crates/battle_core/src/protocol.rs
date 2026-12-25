@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, Task, World};
+use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
 use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/11";
+pub const VERSION: &[u8] = b"space-battle/12";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -188,6 +188,8 @@ pub struct Own {
     pub score: [u32; 2],
     /// The player's wingmen; `NO_TARGET` marks an empty place.
     pub squad: [u16; SQUAD],
+    /// At the helm of a frigate: seconds before it can fold space again.
+    pub fold_rest: u8,
 }
 
 impl Own {
@@ -201,6 +203,7 @@ impl Own {
             kills: s.kills,
             score: world.score,
             squad: world.squad(ship),
+            fold_rest: s.fold_ready.saturating_sub(world.tick).div_ceil(TICK_RATE).min(127) as u8,
         }
     }
 
@@ -223,6 +226,7 @@ impl Own {
         for id in self.squad {
             w.write(id as u32, ID_BITS);
         }
+        w.write(self.fold_rest as u32, 7);
     }
     pub fn read(r: &mut BitReader) -> Option<Own> {
         let ship = r.read(ID_BITS)? as u16;
@@ -260,6 +264,7 @@ impl Own {
                 }
                 squad
             },
+            fold_rest: r.read(7)? as u8,
         })
     }
 }

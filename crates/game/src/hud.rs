@@ -347,6 +347,7 @@ fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<P
         paint.circle_stroke(p, 22.0, Stroke::new(2.0, GREEN));
         text(paint, p + vec2(0.0, -28.0), Align2::CENTER_BOTTOM, 15.0, GREEN, &format!("Arrivée à {}  (relâche G)", metres(reach)));
     }
+    let corner = |c, what: &str| text(paint, pos2(area.right() - 24.0, area.bottom() - 124.0), Align2::RIGHT_CENTER, 15.0, c, what);
     if f.pilot.helm {
         let rest = f.battle.fold_rest();
         let (c, what) = match me.state.fold {
@@ -354,12 +355,15 @@ fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<P
             None if rest > 0.0 => (SOFT, format!("Trou noir prêt dans {:.0} s", rest.ceil())),
             None => (GREEN, "G maintenu : plier l'espace".to_owned()),
         };
-        text(paint, pos2(area.right() - 24.0, area.bottom() - 124.0), Align2::RIGHT_CENTER, 15.0, c, &what);
+        corner(c, &what);
         return;
     }
     let goal = match f.rush {
         Some(goal) => goal.and_then(|id| Some((id, (f.battle.alive_target(id as u16)?.pos - me.pos).length()))),
-        None if f.battle.warp < 0.0 => return,
+        None if f.battle.warp < 0.0 => {
+            corner(SOFT, &format!("Trou noir prêt dans {:.0} s", f.battle.rush_rest().ceil()));
+            return;
+        }
         None => f.battle.rush_goal(sight),
     };
     if let Some((id, dist)) = goal
