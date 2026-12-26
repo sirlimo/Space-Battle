@@ -97,6 +97,10 @@ struct Ship {
     @location(5) rot: vec4f,
     @location(6) tint: vec4f,  // team colour, engine power
     @location(7) state: vec4f, // damage, recent hit, light of its black hole, parts destroyed
+    // How much is left of each zone of its hull, 3 bits each, port then starboard;
+    // then 1 for a frigate, 2 for a piece of one, 3 for one of a fighter, 0 for the rest;
+    // then its stern.
+    @location(8) hull: vec4f,
 }
 struct ShipOut {
     @builtin(position) clip: vec4f,
@@ -112,7 +116,16 @@ struct ShipOut {
     @location(9) @interpolate(flat) wrecked: f32,
     @location(10) bare: vec3f, // the normal as in the mesh
     @location(11) @interpolate(flat) part: f32,
+    @location(12) @interpolate(flat) hull: vec4f,
+    @location(13) ray: vec3f, // from the eye, in the ship's axes
 }
+
+fn zone_left(hull: vec4f, side: u32, slice: i32) -> f32 {
+    let all = u32(select(hull.x, hull.y, side == 1u));
+    return f32((all >> (3u * u32(clamp(slice, 0, 7)))) & 7u) / 7.0;
+}
+
+fn o_at(s: Ship, pos: vec3f) -> vec3f { return turn(s.rot, pos * abs(s.place.w)) + s.place.xyz; }
 
 @vertex
 fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) paint: f32, s: Ship) -> ShipOut {
@@ -129,10 +142,17 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
         o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
         return o;
     }
+    let zone = code >> 10u;
+    if zone > 0u && (s.hull.z < 0.5 || zone_left(s.hull, (zone - 1u) / 8u, i32((zone - 1u) % 8u)) > 0.0) {
+        o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    o.hull = s.hull;
+    o.ray = turn(vec4f(-s.rot.xyz, s.rot.w), o_at(s, pos));
     o.part = f32(part);
     o.wrecked = f32(lost);
     o.bare = normal;
-    o.at = turn(s.rot, pos * abs(s.place.w)) + s.place.xyz;
+    o.at = o_at(s, pos);
     // Frigates carry their black hole in their middle.
     o.to_core = turn(s.rot, -pos);
     o.clip = project(o.at);
@@ -239,6 +259,7 @@ fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
     let rim = 1.0 - abs(dot(n, normalize(i.at)));
     let shape = 0.05 + 0.40 * rim * rim + 0.08 * max(n.y, 0.0);
     var left = i.state.y;
+    if i.hull.z > 0.5 { left = 1.0 - wear(i); }
     var strength = 1.0;
     let part = u32(i.part);
     if part > 0u && part <= 24u {
@@ -249,6 +270,48 @@ fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
     var c = mix(vec3f(1.0, 0.45, 0.05), vec3f(0.12, 0.62, 1.0), smoothstep(0.45, 0.75, left));
     c = mix(vec3f(1.0, 0.06, 0.03), c, smoothstep(0.05, 0.36, left));
     return vec4f(c * shape * strength * i.power * ripple * flicker, 0.0);
+}
+
+// How worn the hull is here, 0 to 1: zones run into each other.
+fn wear(i: ShipOut) -> f32 {
+    let along = (i.local.z - i.hull.w) / 40.0 - 0.5;
+    let slice = i32(floor(along));
+    let t = smoothstep(0.15, 0.85, fract(along));
+    let port = mix(zone_left(i.hull, 0u, slice), zone_left(i.hull, 0u, slice + 1), t);
+    let starboard = mix(zone_left(i.hull, 1u, slice), zone_left(i.hull, 1u, slice + 1), t);
+    return 1.0 - mix(port, starboard, smoothstep(-5.0, 5.0, i.local.x));
+}
+
+// What shows through a hole in the hull: decks and walls, lit by fires.
+fn insides(i: ShipOut, heat: f32) -> vec3f {
+    let cell = select(vec3f(9.0, 4.6, 11.0), vec3f(1.1, 0.7, 1.3), i.hull.z > 2.5);
+    let d = normalize(i.ray) + vec3f(0.00013, 0.00017, 0.00011);
+    var p = i.local + d * 0.02;
+    var gone = 0.0;
+    var c = vec3f(0.0);
+    let t = scene.lens.w;
+    // Through three rooms at most: some walls are torn away.
+    for (var k = 0; k < 3; k++) {
+        let room = floor(p / cell);
+        let ahead = ((room + select(vec3f(0.0), vec3f(1.0), d > vec3f(0.0))) * cell - p) / d;
+        let far = min(ahead.x, min(ahead.y, ahead.z));
+        let h = p + d * far;
+        gone += far;
+        let luck = hash(room + 19.0);
+        let fire = step(0.74, luck.x) * heat;
+        let grain = clouds(h * 0.9, 2);
+        let flame = smoothstep(0.30, 0.62, clouds(h * 0.45 + vec3f(0.0, -t * 0.7, t * 0.2), 3));
+        let deck = select(0.045, 0.085, far == ahead.y);
+        let beam = 0.6 + 0.9 * step(0.90, max(fract(h.x / 3.0), fract(h.z / 3.0)));
+        var lit = vec3f(0.22, 0.27, 0.36) + fire * vec3f(3.4, 1.1, 0.25) * (0.25 + 1.1 * flame) * (0.8 + 0.2 * sin(t * 13.0 + luck.y * 40.0));
+        // A lamp still burns here and there.
+        lit += vec3f(0.5, 0.8, 1.2) * step(0.93, luck.y) * step(0.25, fract(t * (0.4 + luck.z) + luck.x));
+        c = lit * (deck * beam * (0.6 + grain)) + vec3f(2.2, 0.62, 0.10) * fire * flame * flame * 0.25;
+        c *= exp(-gone * 0.035);
+        if hash(floor(h / (cell * 0.31)) + 5.0).x > 0.38 { break; }
+        p = h + d * 0.02;
+    }
+    return c;
 }
 
 fn painted(i: ShipOut) -> vec4f {
@@ -262,12 +325,31 @@ fn painted(i: ShipOut) -> vec4f {
         // The torn edge of a part.
         let heat = clouds(i.local * 1.1 + 3.0, 3);
         let glow = smoothstep(0.38, 0.62, heat) * (0.75 + 0.25 * sin(scene.lens.w * 2.6 + i.local.x * 0.7 + i.local.z));
-        return vec4f(vec3f(0.03) + vec3f(3.2, 0.75, 0.12) * glow, nearness(i.at));
+        let cooled = select(1.0, i.power, i.hull.z > 1.5);
+        return vec4f(vec3f(0.03) + vec3f(3.2, 0.75, 0.12) * glow * cooled, nearness(i.at));
+    }
+    // Pieces cool down, and show their inside.
+    let heat = select(1.0, i.power, i.hull.z > 1.5);
+    if i.hull.z > 1.5 && i.part == 0.0 && dot(i.normal, i.at) > 0.0 {
+        return vec4f(insides(i, heat), nearness(i.at));
+    }
+    var worn = i.state.x;
+    var hole = 0.0;
+    if i.hull.z > 0.5 && i.hull.z < 2.5 && i.part == 0.0 {
+        worn = wear(i);
+        // Above 0, the plates are gone.
+        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 + 11.0, 5);
+        hole = select(-1.0, hole, worn > 0.3);
+        if hole > 0.0 {
+            let edge = smoothstep(0.010, 0.0, hole);
+            return vec4f(insides(i, heat) + vec3f(3.0, 0.75, 0.12) * edge * heat * (0.6 + 0.4 * sin(scene.lens.w * 2.3 + i.local.z)), nearness(i.at));
+        }
     }
     if i.kind == 2.0 && i.wrecked == 0.0 {
         return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), nearness(i.at));
     }
-    if i.kind == 3.0 && i.wrecked == 0.0 {
+    // Lamps go out around the damage.
+    if i.kind == 3.0 && i.wrecked == 0.0 && hash(floor(i.local * 0.4)).x > worn * 1.3 * f32(i.hull.z > 0.5) {
         return vec4f(i.color * 2.2, nearness(i.at));
     }
     let n = normalize(i.normal);
@@ -276,9 +358,11 @@ fn painted(i: ShipOut) -> vec4f {
     let gleam = pow(max(dot(reflect(-scene.sun.xyz, n), eye), 0.0), 24.0);
     let rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0);
     // Burns spread as the hull is damaged.
-    let burnt = smoothstep(0.62, 0.42, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - i.state.x)) * i.state.x;
+    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - worn)) * worn;
+    // Soot around the holes.
+    let soot = smoothstep(-0.085, -0.003, hole) * 0.92;
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
-    let base = mix(mix(i.color, vec3f(0.02), burnt * 0.85), vec3f(0.06) * ash, i.wrecked * 0.45);
+    let base = mix(mix(i.color, vec3f(0.02), max(burnt * 0.85, soot)), vec3f(0.06) * ash, i.wrecked * 0.45);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
     c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - max(burnt, i.wrecked));
     if i.wrecked > 0.0 {

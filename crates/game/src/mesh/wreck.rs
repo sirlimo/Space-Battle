@@ -38,12 +38,12 @@ pub(super) fn wrecks(mesh: &mut Vec<Vertex>) {
     }
 }
 
-fn at(v: &Vertex) -> Vec3 {
+pub(super) fn at(v: &Vertex) -> Vec3 {
     vec3(v.pos[0], v.pos[1], v.pos[2])
 }
 
 /// Smooth noise around 0, from about -1 to 1.
-fn wave(p: Vec3, seed: f32) -> f32 {
+pub(super) fn wave(p: Vec3, seed: f32) -> f32 {
     let a = (p.x * 1.7 + p.y * 2.3 + seed).sin() + (p.y * 1.9 - p.z * 2.6 + seed * 1.7).sin();
     let b = (p.z * 1.3 + p.x * 3.1 - seed * 0.6).sin() * (p.y * 3.7 + p.z * 2.1 + seed).cos();
     (a + b) / 2.4
@@ -134,7 +134,7 @@ fn tear(b: &mut Builder, part: &[[Vertex; 3]], seed: u64) {
 }
 
 /// A thin beam from one point to another.
-fn rib(b: &mut Builder, from: Vec3, to: Vec3, half: f32) {
+pub(super) fn rib(b: &mut Builder, from: Vec3, to: Vec3, half: f32) {
     let along = (to - from).normalized_or(Vec3::FORWARD);
     let aside = along.cross(if along.y.abs() > 0.8 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }).normalized_or(Vec3::FORWARD);
     let up = aside.cross(along);

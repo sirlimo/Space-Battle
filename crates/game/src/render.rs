@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::mesh::frigates::frigate;
+use crate::mesh::pieces::MESHES as PIECES;
 use crate::mesh::displays::{Display, SHEET};
 use crate::mesh::{self, Vertex};
 
@@ -44,12 +45,14 @@ impl Camera {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct ShipInstance {
     pub place: [f32; 4],
     pub rot: [f32; 4],
     pub tint: [f32; 4],
     pub state: [f32; 4],
+    /// For the hull of a frigate, see `Ship` in the shaders.
+    pub hull: [f32; 4],
 }
 
 /// A black hole. Light bends around it, see `lens` in the shaders.
@@ -108,6 +111,8 @@ pub struct Layer {
     pub turrets: [Vec<ShipInstance>; 4],
     /// Around the black holes of frigates, see `mesh::core_ring`.
     pub rings: Vec<ShipInstance>,
+    /// Of ships that have broken up, in the order of `mesh::pieces::all`.
+    pub pieces: [Vec<ShipInstance>; PIECES],
     pub glows: Vec<Glow>,
 }
 
@@ -260,6 +265,7 @@ pub struct Renderer {
     bridge: [(Mesh, Instances); 7],
     turrets: [(Mesh, Instances); 4],
     rings: (Mesh, Instances),
+    pieces: [(Mesh, Instances); PIECES],
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
@@ -449,7 +455,7 @@ impl Renderer {
         let ship_instance = wgpu::VertexBufferLayout {
             array_stride: size_of::<ShipInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4],
         };
         let glow_instance = wgpu::VertexBufferLayout {
             array_stride: size_of::<Glow>() as u64,
@@ -555,6 +561,7 @@ impl Renderer {
             sheet_painter: egui_wgpu::Renderer::new(&device, SHEET_FORMAT, Default::default()),
             holo, systems, sheet,
             rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
+            pieces: mesh::pieces::all().map(|m| (make_mesh(m), Instances::new(&device))),
             bridge: mesh::bridge::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
@@ -620,7 +627,7 @@ impl Renderer {
 
     fn meshes(&self) -> impl Iterator<Item = (&Mesh, &Instances)> {
         let one = [(&self.fighter, &self.fighter_instances)];
-        one.into_iter().chain(self.cockpit.iter().chain(&self.frigates).chain(&self.turrets).chain(&self.bridge).chain([&self.rings]).map(|(m, l)| (m, l)))
+        one.into_iter().chain(self.cockpit.iter().chain(&self.frigates).chain(&self.turrets).chain(&self.bridge).chain(&self.pieces).chain([&self.rings]).map(|(m, l)| (m, l)))
     }
 
     fn draw_ships(&self, pass: &mut wgpu::RenderPass, near: bool) {
@@ -706,6 +713,9 @@ impl Renderer {
         }
         for (i, (_, list)) in self.bridge.iter_mut().enumerate() {
             list.fill(d, q, &world.bridge[i], &near.bridge[i]);
+        }
+        for (i, (_, list)) in self.pieces.iter_mut().enumerate() {
+            list.fill(d, q, &world.pieces[i], &near.pieces[i]);
         }
         self.rings.1.fill(d, q, &world.rings, &near.rings);
         self.glow_instances.fill(d, q, &world.glows, &near.glows);

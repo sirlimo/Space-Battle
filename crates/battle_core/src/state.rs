@@ -4,7 +4,7 @@
 use crate::bits::{BitReader, BitWriter};
 use crate::guns::HEAVY;
 use crate::math::{Quat, Vec3, vec3};
-use crate::parts::{PARTS, parts};
+use crate::parts::{PARTS, ZONES, parts};
 use crate::sim::{Body, Class, TICK_RATE, Team};
 
 pub const MAX_SHIPS: usize = 1 << ID_BITS;
@@ -85,6 +85,8 @@ pub struct NetState {
     pub hull: u8,
     /// Each part, see `parts`: 0 (destroyed) to `PART_LEVELS` (intact).
     pub parts: [u8; PARTS],
+    /// The same for each zone of a frigate's hull, see `parts::zone_at`.
+    pub zones: [u8; ZONES],
     /// Changes at each respawn, so a client never glides a ship to its new spot.
     pub life: u8,
     /// Counts shots, modulo 16. Clients draw the shots from this and the target.
@@ -184,6 +186,7 @@ impl NetState {
             rot: pack_rot(body.rot),
             hull,
             parts,
+            zones: [PART_LEVELS; ZONES],
             life: life & 3,
             shots: shots & 15,
             target,
@@ -242,6 +245,7 @@ impl NetState {
                 write_dir(w, self.gun);
                 w.write(self.shield as u32, 4);
                 self.write_fold(w);
+                write_levels(w, &self.zones, &[PART_LEVELS; ZONES]);
             }
             return;
         };
@@ -289,6 +293,10 @@ impl NetState {
             if self.fold != b.fold {
                 self.write_fold(w);
             }
+            w.flag(self.zones != b.zones);
+            if self.zones != b.zones {
+                write_levels(w, &self.zones, &b.zones);
+            }
         }
     }
 
@@ -308,12 +316,12 @@ impl NetState {
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
             let parts = read_parts(r, class, team, None)?;
-            let ((volleys, salvo), gun, shield, fold) = if class == Class::Frigate {
-                (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8, read_fold(r)?)
+            let ((volleys, salvo), gun, shield, fold, zones) = if class == Class::Frigate {
+                (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8, read_fold(r)?, read_levels(r, &[PART_LEVELS; ZONES], ZONES)?)
             } else {
-                ((0, 0), [0; 3], 0, None)
+                ((0, 0), [0; 3], 0, None, [PART_LEVELS; ZONES])
             };
-            return Some(NetState { pos, vel, rot, hull, parts, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
+            return Some(NetState { pos, vel, rot, hull, parts, zones, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -350,6 +358,9 @@ impl NetState {
             if r.flag()? {
                 s.fold = read_fold(r)?;
             }
+            if r.flag()? {
+                s.zones = read_levels(r, &s.zones, ZONES)?;
+            }
         }
         Some(s)
     }
@@ -360,15 +371,9 @@ impl NetState {
             w.write(*c, ROT_BITS);
         }
     }
-    /// Only those that changed.
     fn write_parts(&self, w: &mut BitWriter, base: Option<&NetState>) {
-        for i in 0..parts(self.class, self.team).len() {
-            let changed = self.parts[i] != base.map_or(PART_LEVELS, |b| b.parts[i]);
-            w.flag(changed);
-            if changed {
-                w.write(self.parts[i] as u32, PART_BITS);
-            }
-        }
+        let count = parts(self.class, self.team).len();
+        write_levels(w, &self.parts[..count], &base.map_or([PART_LEVELS; PARTS], |b| b.parts));
     }
     fn write_salvo(&self, w: &mut BitWriter) {
         w.write(self.volleys as u32, 3);
@@ -394,12 +399,23 @@ fn read_rot(r: &mut BitReader) -> Option<[u32; 4]> {
 }
 fn read_parts(r: &mut BitReader, class: Class, team: Team, base: Option<&[u8; PARTS]>) -> Option<[u8; PARTS]> {
     let count = parts(class, team).len();
-    let mut all = base.copied().unwrap_or([0; PARTS]);
+    let new = std::array::from_fn(|i| if i < count { PART_LEVELS } else { 0 });
+    read_levels(r, base.unwrap_or(&new), count)
+}
+/// Only those that changed.
+fn write_levels(w: &mut BitWriter, all: &[u8], base: &[u8]) {
+    for (now, before) in all.iter().zip(base) {
+        w.flag(now != before);
+        if now != before {
+            w.write(*now as u32, PART_BITS);
+        }
+    }
+}
+fn read_levels<const N: usize>(r: &mut BitReader, base: &[u8; N], count: usize) -> Option<[u8; N]> {
+    let mut all = *base;
     for left in &mut all[..count] {
         if r.flag()? {
             *left = r.read(PART_BITS)? as u8;
-        } else if base.is_none() {
-            *left = PART_LEVELS;
         }
     }
     Some(all)

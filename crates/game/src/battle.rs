@@ -10,9 +10,11 @@ use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::parts::{Kind, Part, broken_guns, parts, strike};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
-    AIM_CONE, AWAY_TICKS, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RESPAWN_TICKS, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, segment_gap,
+    AIM_CONE, AWAY_TICKS, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, respawn_ticks, segment_gap,
 };
 use battle_core::state::{Fold, NetState, PART_LEVELS, Pilot, unpack_dir};
+use battle_core::parts::{HULL_LENGTH, SLICES, ZONES, stern};
+use battle_core::wrecks::{Chunk, Wreck, chunks};
 use session::link::{GuestLink, Status};
 
 use crate::mesh::Shield;
@@ -98,6 +100,40 @@ pub struct Mouth {
     pub left: bool,
 }
 
+/// What is left of a ship.
+pub struct Hulk {
+    pub wreck: Wreck,
+    /// Seconds since the last hit.
+    pub age: f32,
+    /// When the next explosion runs along it.
+    next: f32,
+    /// It has broken up.
+    pub apart: bool,
+}
+
+impl Hulk {
+    /// One that was destroyed this long ago, without its explosions.
+    pub fn new(wreck: Wreck, age: f32) -> Hulk {
+        Hulk { wreck, age, next: f32::MAX, apart: age > wreck.burns() }
+    }
+    /// How far the explosions have spread from the last hit, in metres.
+    fn spread(&self) -> f32 {
+        let t = (self.age / self.wreck.burns().max(0.01)).min(1.0);
+        12.0 + 300.0 * t.powf(1.3)
+    }
+    /// The zones of its hull as the fire leaves them.
+    pub fn zones(&self) -> [u8; ZONES] {
+        let (state, hit, spread) = (&self.wreck.state, self.wreck.hit(), self.spread());
+        std::array::from_fn(|i| {
+            let z = stern(state.team) + ((i % SLICES) as f32 + 0.5) * HULL_LENGTH / SLICES as f32;
+            let far = (z - hit.z).abs() - spread;
+            // Pieces keep some of their plates.
+            let burnt = if self.apart { (2 + i * 5 % 3) as f32 } else { (far / 12.0).max(0.0) };
+            state.zones[i].min(burnt as u8)
+        })
+    }
+}
+
 /// Something that a shield has just stopped.
 pub struct Impact {
     /// In the ship's own axes, on the shield.
@@ -131,6 +167,10 @@ impl Shown {
     /// The parts that are destroyed, one bit each.
     pub fn broken(&self) -> u32 {
         (0..parts(self.state.class, self.state.team).len()).filter(|i| self.state.parts[*i] == 0).fold(0, |all, i| all | 1 << i)
+    }
+    /// Zones of the hull that are open.
+    pub fn breaches(&self) -> usize {
+        self.state.zones.iter().filter(|z| **z == 0).count()
     }
     /// Is there any part of this kind left?
     pub fn works(&self, kind: Kind) -> bool {
@@ -225,6 +265,9 @@ pub struct Battle {
     pub tracers: Vec<Tracer>,
     pub blasts: Vec<Blast>,
     pub mouths: Vec<Mouth>,
+    /// Of destroyed ships, and every piece of them.
+    pub hulks: Vec<Hulk>,
+    pub chunks: Vec<Chunk>,
     pub noises: Vec<Noise>,
     /// Difference between where the player's ship was drawn and where the host
     /// says it is, removed little by little.
@@ -277,6 +320,8 @@ impl Battle {
             tracers: Vec::new(),
             blasts: Vec::new(),
             mouths: Vec::new(),
+            hulks: Vec::new(),
+            chunks: Vec::new(),
             noises: Vec::new(),
             pos_offset: Vec3::ZERO,
             rot_offset: Quat::IDENTITY,
@@ -372,7 +417,7 @@ impl Battle {
     /// Seconds before the player gets a new ship.
     pub fn respawn_in(&self) -> f32 {
         let died = self.died_at.unwrap_or(0);
-        (died + RESPAWN_TICKS).saturating_sub(self.view.tick) as f32 * DT
+        (died + self.me().map_or(0, |m| respawn_ticks(m.state.class))).saturating_sub(self.view.tick) as f32 * DT
     }
     pub fn living(&self) -> impl Iterator<Item = (usize, &Shown)> {
         self.ships.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))).filter(|(_, s)| s.state.alive()).filter(|(i, s)| !s.away || Some(*i) == self.my_id())
@@ -455,6 +500,7 @@ impl Battle {
             m.age < m.life
         });
         self.show_ships(dt);
+        self.show_wrecks();
         self.move_tracers(dt);
         self.blasts.retain_mut(|b| {
             b.age += dt;
@@ -608,7 +654,12 @@ impl Battle {
             let Some((known_at, _)) = self.view.known(id) else { continue };
             // Past half a second without news, stop guessing any further.
             let at = predicted.tick.min(known_at + TICK_RATE / 2);
-            let Some(state) = self.view.estimate(id, at) else { continue };
+            let Some(mut state) = self.view.estimate(id, at) else { continue };
+            // Its wreck may be known first.
+            let lost_now = |w: &&Wreck| w.ship as usize == id && w.state.life == state.life && w.born + 2 * TICK_RATE > known_at;
+            if self.view.wrecks().iter().rev().any(|w| lost_now(&w)) {
+                state.hull = 0;
+            }
             let (mut pos, mut vel, mut rot) = (state.position() + state.velocity() * self.clock, state.velocity(), state.rotation());
             if id == mine && state.alive() {
                 let b = predicted.body;
@@ -635,7 +686,7 @@ impl Battle {
                             lost.push((p, id, pos + rot.rotate(p.pos)));
                         }
                     }
-                    if state.hull < o.state.hull || state.parts.iter().zip(o.state.parts).any(|(new, old)| *new < old) {
+                    if state.hull < o.state.hull || state.parts.iter().zip(o.state.parts).chain(state.zones.iter().zip(o.state.zones)).any(|(new, old)| *new < old) {
                         since_hit = 0.0;
                         if id == mine {
                             self.since_im_hit = 0.0;
@@ -643,9 +694,7 @@ impl Battle {
                         }
                     }
                 } else if o.state.alive() && !state.alive() {
-                    // Destroyed. The wreck's state holds where it happened.
-                    let size = if state.class == Class::Frigate { 260.0 } else { 26.0 };
-                    self.explode(o.pos, size);
+                    // Destroyed. The rest is for `show_wrecks`.
                     if id == mine {
                         self.died_at = Some(self.view.tick);
                     }
@@ -732,6 +781,67 @@ impl Battle {
         }
     }
 
+    /// Burns the ships that are lost: explosions run along them from the last hit,
+    /// larger and larger, then a last one breaks them up.
+    fn show_wrecks(&mut self) {
+        let Some(tick) = self.view.predict().map(|p| p.tick as f32 + self.clock) else { return };
+        let mut old = std::mem::take(&mut self.hulks);
+        self.hulks = self.view.wrecks().iter().map(|w| {
+            let same = |h: &Hulk| h.wreck.serial == w.serial && h.wreck.state.class == w.state.class;
+            let age = (tick - w.born as f32) * DT;
+            match old.iter().position(same) {
+                Some(i) => Hulk { age, ..old.swap_remove(i) },
+                // Those from before this player came have long burnt out.
+                None if age > w.burns() + 1.0 => Hulk::new(*w, age),
+                None => Hulk { wreck: *w, age, next: 0.0, apart: false },
+            }
+        }).collect();
+        chunks(self.view.wrecks(), tick, &mut self.chunks);
+        let mut bangs: Vec<(Vec3, f32)> = Vec::new();
+        for (n, h) in self.hulks.iter_mut().enumerate() {
+            if h.apart {
+                continue;
+            }
+            let (class, end) = (h.wreck.state.class, h.wreck.burns());
+            let big = class == Class::Frigate;
+            let (at, rot) = h.wreck.whole(h.age);
+            if h.next == 0.0 && end > 0.0 {
+                bangs.push((at + rot.rotate(h.wreck.hit()), if big { 16.0 } else { 5.0 }));
+                h.next = if big { 0.5 } else { 0.22 };
+            }
+            let mine: Vec<&Chunk> = self.chunks.iter().filter(|c| c.wreck == n).collect();
+            while h.next <= h.age && h.next < end {
+                let t = h.next / end;
+                h.next += if big { 0.34 - 0.27 * t } else { 0.20 };
+                // Where the fire has just come to, or somewhere behind.
+                let front = h.spread() * if self.rng.unit() < 0.7 { 1.0 } else { self.rng.unit() };
+                let spot = (0..16).map(|_| {
+                    let blocks = &mine[self.rng.next_u32() as usize % mine.len()].piece.blocks;
+                    let b = &blocks[self.rng.next_u32() as usize % blocks.len()];
+                    let mut p = vec3(self.rng.range(b.low.x, b.high.x), self.rng.range(b.low.y, b.high.y), self.rng.range(b.low.z, b.high.z));
+                    if self.rng.unit() < 0.5 { p.y = if p.y > 0.0 { b.high.y } else { b.low.y } } else { p.x = if p.x > 0.0 { b.high.x } else { b.low.x } }
+                    p
+                }).min_by(|a, b| {
+                    let off = |p: &Vec3| ((*p - h.wreck.hit()).length() - front).abs();
+                    off(a).total_cmp(&off(b))
+                });
+                let size = if big { (14.0 + 46.0 * t.powf(1.2)) * self.rng.range(0.7, 1.2) } else { 5.0 + 7.0 * t };
+                bangs.extend(spot.map(|p| (at + rot.rotate(p), size)));
+            }
+            if h.age >= end {
+                h.apart = true;
+                bangs.push((at, if big { 300.0 } else { 26.0 }));
+                if big {
+                    bangs.extend(mine.iter().map(|c| (c.middle, c.piece.radius * 1.7)));
+                    self.mouths.push(Mouth { pos: at, team: h.wreck.state.team, age: 0.0, life: 1.6, size: 1.3, left: false });
+                }
+            }
+        }
+        for (at, size) in bangs {
+            self.explode(at, size);
+        }
+    }
+
     /// Shots of another fighter.
     fn shots_of(&mut self, state: &NetState, pos: Vec3, rot: Quat) {
         self.noises.push(Noise::Shot(pos));
@@ -763,6 +873,7 @@ impl Battle {
             .filter_map(|(i, s)| Some((i, s.as_ref()?)))
             .filter(|(_, s)| s.state.alive())
             .collect();
+        let cover: Vec<&Chunk> = self.chunks.iter().filter(|c| c.class == Class::Frigate).collect();
         let mut i_hit = None;
         let mut stopped = Vec::new();
         let blasts = &mut self.blasts;
@@ -770,6 +881,11 @@ impl Battle {
             let from = t.pos;
             t.pos += t.vel * dt;
             t.left -= dt;
+            if let Some(along) = cover.iter().filter_map(|c| c.stops(from, t.pos)).min_by(f32::total_cmp) {
+                let (size, life) = if t.kind == Gun::Heavy { (42.0, 0.7) } else { (4.0, 0.22) };
+                blasts.push(Blast { pos: from + (t.pos - from) * along, age: 0.0, life, size });
+                return false;
+            }
             for &(id, s) in &targets {
                 let (pos, rot, class, team) = (s.pos, s.rot, s.state.class, s.state.team);
                 let radius = if class == Class::Frigate { 185.0 } else { class.specs().radius };

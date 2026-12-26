@@ -181,7 +181,7 @@ fn run_host(o: &Options, socket: &UdpSocket, addrs: &[SocketAddr], truth: &Truth
         for (i, link) in links.iter_mut().enumerate() {
             if (n + i as u32).is_multiple_of(ticks_per_send) {
                 let own = Own::of(&world, i, inputs[i].done);
-                let packet = link.build(world.tick, &states, &own);
+                let packet = link.build(world.tick, &states, &world.wrecks, &own);
                 socket.send_to(&packet, addrs[i]).unwrap();
                 second_bytes += (packet.len() + HEADERS) as u64;
                 if measured {

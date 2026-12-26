@@ -3,9 +3,9 @@
 //! shows on panes of its own.
 
 use battle_core::math::Vec3;
-use battle_core::parts::{Kind, parts};
+use battle_core::parts::{Kind, SLICES, parts};
 use battle_core::sim::{Class, SQUAD, Task};
-use battle_core::state::Pilot;
+use battle_core::state::{PART_LEVELS, Pilot};
 use egui::epaint::{ClippedShape, CornerRadiusF32, RectShape};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 use session::link::Status;
@@ -296,7 +296,19 @@ fn systems(p: &mut Page, f: &Flight, me: &Shown) {
         let (c, word) = health(share);
         p.left(x, 96.0, 28.0, DIM, name);
         p.right(x + 230.0, 96.0, 36.0, c, percent(share));
-        p.left(x + 240.0, 98.0, 20.0, c, if up.is_empty() || share <= 0.0 { word } else { up });
+        let open = if name == "Coque" { me.breaches() } else { 0 };
+        let (c, word) = match open {
+            0 => (c, word.to_owned()),
+            1 => (RED, "1 BRÈCHE".to_owned()),
+            n => (RED, format!("{n} BRÈCHES")),
+        };
+        p.left(x + 240.0, 98.0, 20.0, c, if up.is_empty() { word } else if share <= 0.0 { "TOMBÉ".to_owned() } else { up.to_owned() });
+    }
+    // The hull from stern to bow, port above starboard.
+    for (i, left) in me.state.zones.iter().enumerate() {
+        let (slice, side) = ((i % SLICES) as f32, (i / SLICES) as f32);
+        let (c, _) = health(*left as f32 / PART_LEVELS as f32);
+        p.cell(396.0 + slice * 43.0, 118.0 + side * 11.0, 40.0, 9.0, c, c.gamma_multiply(0.35));
     }
     let row = |p: &mut Page, y: f32, name: &str, all: Vec<f32>| {
         p.left(24.0, y, 28.0, DIM, name);
@@ -354,7 +366,8 @@ fn target(p: &mut Page, me: &Shown, t: &Shown) {
     if frigate {
         row("Bouclier", t.state.shield as f32 / 15.0, String::new());
     }
-    row("Coque", t.state.hull as f32 / 15.0, String::new());
+    let open = t.breaches();
+    row("Coque", t.state.hull as f32 / 15.0, if open > 0 { format!("{open} brèche{}", if open > 1 { "s" } else { "" }) } else { String::new() });
     for (kind, name) in [(Kind::Engine, "Moteurs"), (Kind::Gun, "Canons"), (Kind::Heavy, "Artillerie"), (Kind::Flak, "DCA"), (Kind::Bridge, "Passerelle"), (Kind::Drive, "Trou noir")] {
         let all: Vec<f32> = t.parts_of(kind).collect();
         if all.is_empty() {

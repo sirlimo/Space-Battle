@@ -113,6 +113,18 @@ bords rougeoyants, des tôles tordues, des poutres à nu. Les deux sont dans le 
 garde que celui qui convient, sans rien dessiner de plus. Le pont et son équipage sont dans `mesh/bridge.rs` ;
 `scene::add_bridge` les anime.
 
+## Coque et épaves
+
+La coque d'une frégate est découpée en 16 zones, huit tranches de chaque bord (`parts::zone_at`). Un tir abîme la
+zone qu'il touche ; une zone percée montre l'intérieur du vaisseau, et la coque y perd une fois et demie plus.
+
+Un vaisseau détruit laisse une épave (`wrecks.rs`). Il brûle d'abord en entier, 6 secondes pour une frégate et une
+pour un chasseur, avec des explosions de plus en plus grosses qui partent du dernier coup. Puis il se disloque en
+morceaux, sept ou quatre (`mesh/pieces.rs`), qui dérivent. Leur mouvement se calcule à partir de quelques octets :
+l'hôte n'envoie chaque épave qu'une fois, jusqu'à ce qu'elle soit reçue. Percuter un morceau fait des dégâts, ceux
+des frégates arrêtent aussi les tirs, et les pilotes de l'ordinateur les contournent. Il reste au plus les dix
+dernières épaves de frégates et les quarante dernières de chasseurs, celles-ci pendant une minute.
+
 ## Trous noirs
 
 Chaque équipe a sa frégate (`mesh/frigates.rs`) : les bleus une coque fine percée d'un tunnel, les rouges

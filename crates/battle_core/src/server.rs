@@ -11,8 +11,9 @@ use std::collections::VecDeque;
 use crate::bits::BitWriter;
 use crate::math::Vec3;
 use crate::protocol::{AGE_BITS, ClientPacket, HISTORY, Own, widen};
-use crate::sim::{Input, TICK_RATE};
+use crate::sim::{Class, Input, TICK_RATE};
 use crate::state::{ID_BITS, NetState};
+use crate::wrecks::Wreck;
 
 /// Every ship is refreshed this many times a second at least, in case the
 /// packet that carried its last change was lost.
@@ -22,6 +23,10 @@ const MIN_RATE: f32 = 1.0;
 const VISIBLE_PIXELS: f32 = 2.0;
 /// Pixels covered by one metre seen from one metre away, on that screen.
 const PIXELS: f32 = 960.0;
+/// Wrecks are sent again after this long until the player has them, and only so
+/// many in one packet.
+const WRECK_TICKS: u32 = TICK_RATE / 3;
+const WRECKS_PER_PACKET: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Baseline {
@@ -41,6 +46,16 @@ struct Sent {
     seq: u32,
     tick: u32,
     ships: Vec<(u16, NetState)>,
+    wrecks: Vec<WreckId>,
+}
+
+type WreckId = (Class, u16);
+
+#[derive(Clone, Copy)]
+struct WreckSent {
+    id: WreckId,
+    tick: u32,
+    known: bool,
 }
 
 /// Everything the host remembers about one player's connection.
@@ -52,6 +67,7 @@ pub struct Replicator {
     newest_input: u32,
     tracked: Vec<Tracked>,
     sent: VecDeque<Sent>,
+    wrecks: Vec<WreckSent>,
     order: Vec<(f32, u16)>,
 }
 
@@ -64,6 +80,7 @@ impl Replicator {
             newest_input: 0,
             tracked: Vec::new(),
             sent: VecDeque::new(),
+            wrecks: Vec::new(),
             order: Vec::new(),
         }
     }
@@ -76,6 +93,7 @@ impl Replicator {
         for s in &self.sent {
             let behind = ack.wrapping_sub(s.seq);
             if behind < 32 && p.ack_bits & (1 << behind) != 0 {
+                self.wrecks.iter_mut().filter(|w| s.wrecks.contains(&w.id)).for_each(|w| w.known = true);
                 for &(id, state) in &s.ships {
                     let t = &mut self.tracked[id as usize];
                     if t.base.is_none_or(|b| b.seq < s.seq) {
@@ -96,7 +114,7 @@ impl Replicator {
         Some(fresh)
     }
 
-    pub fn build(&mut self, tick: u32, ships: &[NetState], own: &Own) -> Vec<u8> {
+    pub fn build(&mut self, tick: u32, ships: &[NetState], wrecks: &[Wreck], own: &Own) -> Vec<u8> {
         self.seq += 1;
         self.tracked.resize(ships.len(), Tracked::default());
         self.prioritize(tick, ships, own.ship);
@@ -105,6 +123,7 @@ impl Replicator {
         w.write(self.seq & 0xFFFF, 16);
         w.write(tick, 32);
         own.write(&mut w);
+        let wrecks = self.write_wrecks(&mut w, tick, wrecks);
         let mut included = Vec::with_capacity(64);
         for &(_, id) in &self.order {
             let state = ships[id as usize];
@@ -133,11 +152,42 @@ impl Replicator {
             t.debt = 0.0;
             t.sent = Some((tick, *s));
         }
-        self.sent.push_back(Sent { seq: self.seq, tick, ships: included });
+        self.sent.push_back(Sent { seq: self.seq, tick, ships: included, wrecks });
         if self.sent.len() > HISTORY as usize {
             self.sent.pop_front();
         }
         w.finish()
+    }
+
+    /// Sends the wrecks that the player may not have, and returns which.
+    fn write_wrecks(&mut self, w: &mut BitWriter, tick: u32, wrecks: &[Wreck]) -> Vec<WreckId> {
+        let id = |w: &Wreck| (w.state.class, w.serial);
+        self.wrecks.retain(|s| wrecks.iter().any(|w| id(w) == s.id));
+        let mut out = Vec::new();
+        for wreck in wrecks.iter().rev() {
+            if out.len() == WRECKS_PER_PACKET {
+                break;
+            }
+            let sent = self.wrecks.iter_mut().find(|s| s.id == id(wreck));
+            if sent.as_ref().is_some_and(|s| s.known || tick < s.tick + WRECK_TICKS) {
+                continue;
+            }
+            let mark = w.mark();
+            w.flag(true);
+            wreck.write(w);
+            // Some room is left for the ships.
+            if w.bytes() > self.max_bytes * 3 / 4 {
+                w.rollback(mark);
+                break;
+            }
+            match sent {
+                Some(s) => s.tick = tick,
+                None => self.wrecks.push(WreckSent { id: id(wreck), tick, known: false }),
+            }
+            out.push(id(wreck));
+        }
+        w.flag(false);
+        out
     }
 
     fn prioritize(&mut self, tick: u32, ships: &[NetState], own: u16) {

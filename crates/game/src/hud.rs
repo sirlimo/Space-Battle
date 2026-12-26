@@ -218,11 +218,13 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     }
     let Some(me) = me else { return };
     if !me.state.alive() {
-        text(&paint, centre, Align2::CENTER_CENTER, 34.0, AMBER, "Vaisseau détruit");
+        let low = centre + vec2(0.0, area.height() * 0.30);
+        // Below the ship that burns.
+        text(&paint, low, Align2::CENTER_CENTER, 34.0, AMBER, "Vaisseau détruit");
         let left = f.battle.respawn_in().ceil();
-        text(&paint, centre + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
+        text(&paint, low + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
         let (c, what) = if f.helm { (AMBER, "Tu repartiras à la barre d'une frégate (E : annuler)") } else { (SOFT, "E : repartir à la barre d'une frégate") };
-        text(&paint, centre + vec2(0.0, 66.0), Align2::CENTER_CENTER, 16.0, c, what);
+        text(&paint, low + vec2(0.0, 66.0), Align2::CENTER_CENTER, 16.0, c, what);
         return;
     }
 

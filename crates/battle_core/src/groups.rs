@@ -4,7 +4,7 @@
 //! `decide` is the decision tree, `Groups::fly` what each order means for one
 //! ship.
 
-use crate::ai::{self, Claims};
+use crate::ai::{Hazard, self, Claims};
 use crate::math::{Vec3, vec3};
 use crate::sim::{Class, Input, NO_TARGET, SQUAD, Ship, TICK_RATE, Team};
 
@@ -239,7 +239,7 @@ impl Groups {
     }
 
     /// Flies one ship as its group's order wants. False if it has no group.
-    pub(crate) fn fly(&self, ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)], claims: &mut Claims) -> bool {
+    pub(crate) fn fly(&self, ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard], claims: &mut Claims) -> bool {
         let Some((n, place)) = self.places.get(i).copied().flatten() else { return false };
         let g = &self.list[n];
         let leader = ships[g.members[0] as usize].body;
@@ -250,16 +250,16 @@ impl Groups {
                 let closing = place > 0 && self.closing(g, ships);
                 ai::seek(ships, i, tick, claims, ZONE, if place == 0 { ZONE } else { LEASH + CONTACT * closing as u8 as f32 }, leader.pos);
                 if closing && ships[i].input.target != NO_TARGET {
-                    ai::close_in(ships, i, &leader, place - 1, frigates);
+                    ai::close_in(ships, i, &leader, place - 1, hazards);
                     return true;
                 }
-                if ai::attack(ships, i, tick, frigates) {
+                if ai::attack(ships, i, tick, hazards) {
                     return true;
                 }
             }
             Order::Strike(id) => {
                 claims.change(&mut ships[i].input.target, id);
-                if ai::attack(ships, i, tick, frigates) {
+                if ai::attack(ships, i, tick, hazards) {
                     return true;
                 }
             }
@@ -268,14 +268,14 @@ impl Groups {
                 let (team, exposed) = (g.team, |s: &&Ship| s.class == Class::Frigate && s.hull > 0.0);
                 let from = ships.iter().filter(exposed).filter(|s| s.team != team).map(|s| me.pos - s.body.pos).min_by(|a, b| a.length().total_cmp(&b.length()));
                 let away = from.map_or(me.forward(), |v| v.normalized_or(me.forward()));
-                ships[i].input = ai::run(&me, away, i, tick, frigates);
+                ships[i].input = ai::run(&me, away, i, tick, hazards);
                 return true;
             }
             Order::Withdraw => {
                 claims.change(&mut ships[i].input.target, NO_TARGET);
                 let to = refuge(ships, g.team, leader.pos) - me.pos;
                 if to.length() > 700.0 {
-                    ships[i].input = ai::run(&me, to.normalized_or(me.forward()), i, tick, frigates);
+                    ships[i].input = ai::run(&me, to.normalized_or(me.forward()), i, tick, hazards);
                     return true;
                 }
             }
@@ -284,7 +284,7 @@ impl Groups {
 
         claims.change(&mut ships[i].input.target, NO_TARGET);
         if place > 0 {
-            ships[i].input = ai::keep_place(&me, &leader, place - 1, frigates);
+            ships[i].input = ai::keep_place(&me, &leader, place - 1, hazards);
             return true;
         }
         let goal = ships.get(g.goal as usize).map(|s| s.body.pos - me.pos);
@@ -297,7 +297,7 @@ impl Groups {
                 (goal.unwrap_or(-me.pos), if late { 110 } else { 190 })
             }
         };
-        ships[i].input = ai::cruise(&me, dir.normalized_or(me.forward()), throttle, frigates);
+        ships[i].input = ai::cruise(&me, dir.normalized_or(me.forward()), throttle, hazards);
         true
     }
 }

@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod cockpit;
 pub mod displays;
 pub mod frigates;
+pub mod pieces;
 mod wreck;
 
 use wreck::{ALL, tag_of, wrecks};
@@ -428,7 +429,7 @@ impl Shield {
                 *r = r.max(p.x.hypot(p.y));
             }
         };
-        for t in frigates::frigate(team).hull.chunks(3).filter(|t| t[0].kind as u32 & wreck::WRECK == 0) {
+        for t in frigates::frigate(team).hull.chunks(3).filter(|t| t[0].kind as u32 & wreck::WRECK == 0 && (t[0].kind as u32) < pieces::ZONE) {
             let [a, b, c] = [0, 1, 2].map(|i| vec3(t[i].pos[0], t[i].pos[1], t[i].pos[2]));
             let steps = ((b - a).length().max((c - a).length()).max((c - b).length()) / 2.0).ceil().max(1.0) as usize;
             for i in 0..=steps {

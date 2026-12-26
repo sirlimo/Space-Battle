@@ -32,9 +32,9 @@ pub struct Part {
 }
 
 /// A box of hull, along the ship's axes. Shots do not go through.
-struct Block {
-    low: Vec3,
-    high: Vec3,
+pub struct Block {
+    pub low: Vec3,
+    pub high: Vec3,
 }
 
 struct Plan {
@@ -46,6 +46,28 @@ struct Plan {
 /// the anti-aircraft ones.
 pub fn parts(class: Class, team: Team) -> &'static [Part] {
     &plan(class, team).parts
+}
+
+/// The hull of a frigate.
+pub fn hull_blocks(team: Team) -> &'static [Block] {
+    &plan(Class::Frigate, team).blocks
+}
+
+/// The hull of a frigate is damaged where it is hit: it is divided in slices of the
+/// same length from stern to bow, each with a port and a starboard side.
+pub const SLICES: usize = 8;
+pub const ZONES: usize = 2 * SLICES;
+pub const HULL_LENGTH: f32 = 320.0;
+pub fn stern(team: Team) -> f32 {
+    match team {
+        Team::Blue => -153.0,
+        Team::Red => -176.0,
+    }
+}
+/// The slices to port come first.
+pub fn zone_at(team: Team, p: Vec3) -> usize {
+    let slice = (p.z - stern(team)) / HULL_LENGTH * SLICES as f32;
+    (slice.max(0.0) as usize).min(SLICES - 1) + if p.x > 0.0 { SLICES } else { 0 }
 }
 
 fn plan(class: Class, team: Team) -> &'static Plan {
@@ -166,28 +188,31 @@ fn enter_ball(from: Vec3, to: Vec3, centre: Vec3, radius: f32) -> Option<f32> {
     Some((-b - root.sqrt()) / a).filter(|t| *t <= 1.0)
 }
 
-fn enter_block(from: Vec3, to: Vec3, b: &Block) -> Option<f32> {
-    let d = to - from;
-    let (mut first, mut last) = (0.0f32, 1.0f32);
-    for (p, d, low, high) in [(from.x, d.x, b.low.x, b.high.x), (from.y, d.y, b.low.y, b.high.y), (from.z, d.z, b.low.z, b.high.z)] {
-        if d.abs() < 1e-9 {
-            if p < low || p > high {
-                return None;
+impl Block {
+    /// Where a segment enters it, from 0 to 1.
+    pub fn enter(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let (d, b) = (to - from, self);
+        let (mut first, mut last) = (0.0f32, 1.0f32);
+        for (p, d, low, high) in [(from.x, d.x, b.low.x, b.high.x), (from.y, d.y, b.low.y, b.high.y), (from.z, d.z, b.low.z, b.high.z)] {
+            if d.abs() < 1e-9 {
+                if p < low || p > high {
+                    return None;
+                }
+                continue;
             }
-            continue;
+            let (a, b) = ((low - p) / d, (high - p) / d);
+            first = first.max(a.min(b));
+            last = last.min(a.max(b));
         }
-        let (a, b) = ((low - p) / d, (high - p) / d);
-        first = first.max(a.min(b));
-        last = last.min(a.max(b));
+        (first <= last).then_some(first)
     }
-    (first <= last).then_some(first)
 }
 
 /// What a segment in a frigate's own axes meets first: how far along it, from 0
 /// to 1, and which part, or None for the bare hull.
 pub fn strike(team: Team, from: Vec3, to: Vec3) -> Option<(f32, Option<usize>)> {
     let plan = plan(Class::Frigate, team);
-    let hull = plan.blocks.iter().filter_map(|b| enter_block(from, to, b)).min_by(f32::total_cmp);
+    let hull = plan.blocks.iter().filter_map(|b| b.enter(from, to)).min_by(f32::total_cmp);
     let part = first_part(plan, from, to);
     match (hull, part) {
         (Some(h), Some((t, _))) if h < t => Some((h, None)),

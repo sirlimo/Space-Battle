@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use super::*;
+use super::pieces::open_zones;
 use battle_core::math::Quat;
 use battle_core::sim::{Class, Team};
 
@@ -23,8 +24,9 @@ const Z: Vec3 = vec3(0.0, 0.0, 1.0);
 
 pub fn frigate(team: Team) -> &'static Frigate {
     static ALL: LazyLock<[Frigate; 2]> = LazyLock::new(|| {
-        [slim(), fork()].map(|mut f| {
+        [(slim(), Team::Blue), (fork(), Team::Red)].map(|(mut f, team)| {
             wrecks(&mut f.hull);
+            open_zones(&mut f.hull, team);
             f
         })
     });

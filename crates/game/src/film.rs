@@ -414,7 +414,7 @@ impl Scenery {
         let mut states = Vec::new();
         self.world.net_states(&mut states);
         let own = Own::of(&self.world, self.me, self.inputs.done);
-        self.link.send(0, self.replicator.build(self.world.tick, &states, &own));
+        self.link.send(0, self.replicator.build(self.world.tick, &states, &self.world.wrecks, &own));
     }
 
     fn input(&self, c: &mut Controls) -> Input {
