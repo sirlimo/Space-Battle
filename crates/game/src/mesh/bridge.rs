@@ -5,8 +5,17 @@
 
 use super::*;
 
-/// The captain's eyes: they stand on a dais at the head of the walkway.
-pub const EYE: Vec3 = vec3(0.0, 2.6, -2.2);
+/// The eyes of the admiral, seated on the dais at the head of the walkway.
+pub const EYE: Vec3 = vec3(0.0, DAIS + 1.32, -2.52);
+/// To the right and forwards: that seat, where one stands after getting up, and
+/// the door.
+pub const SEAT: [f32; 2] = [0.0, -2.7];
+pub const RISE: [f32; 2] = [0.0, -1.85];
+pub const DOOR: [f32; 2] = [0.0, -10.0];
+/// Top of the dais, and its steps from the top down: half their width, where
+/// they start and end, and their height.
+const DAIS: f32 = 0.9;
+const TIERS: [(f32, f32, f32, f32); 3] = [(0.95, -3.7, -1.5, DAIS), (1.3, -4.05, -1.15, 0.6), (1.6, -4.4, -0.8, 0.3)];
 /// Depth of the pits.
 const PIT: f32 = -1.6;
 
@@ -42,6 +51,29 @@ pub struct Sailor {
 
 /// Where the rows of consoles are in the pits.
 const ROWS: [f32; 4] = [-3.1, -0.4, 2.3, 5.0];
+
+/// Height of the floor there, None outside the room.
+pub fn floor_at(x: f32, z: f32) -> Option<f32> {
+    let side = x.abs();
+    if side > 9.2 || !(-10.1..=10.2).contains(&z) {
+        return None;
+    }
+    if let Some(t) = TIERS.iter().find(|t| side <= t.0 && (t.1..=t.2).contains(&z)) {
+        return Some(t.3);
+    }
+    let pit = (1.72..7.47).contains(&side) && (-4.9..7.0).contains(&z);
+    if !pit {
+        return Some(0.0);
+    }
+    // Steps down from the back.
+    let step = if side > 6.4 && z < -3.3 { ((-3.3 - z) / 0.3).ceil() } else { 0.0 };
+    Some((PIT + 0.27 * step).min(0.0))
+}
+
+/// Is a console within `room` of there, for someone on a floor this high?
+pub fn desk_at(x: f32, z: f32, room: f32, floor: f32) -> bool {
+    floor < -1.0 && ROWS.iter().any(|row| (row + 0.5 - room..row + 1.15 + room).contains(&z) && [3.3, 5.6].iter().any(|c| (x.abs() - c).abs() < 0.98 + room))
+}
 
 pub fn crew() -> Vec<Sailor> {
     let mut all = Vec::new();
@@ -191,9 +223,17 @@ fn room() -> Vec<Vertex> {
         }
     }
     // The captain's dais.
-    slab(vec3(-1.5, 0.0, -4.4), vec3(1.5, 0.18, -0.9), TRIM, Paint::Plain);
-    slab(vec3(-1.3, 0.18, -4.2), vec3(1.3, 0.35, -1.2), FLOOR, Paint::Plain);
-    slab(vec3(-1.52, 0.06, -0.92), vec3(1.52, 0.10, -0.88), LAMP, Paint::Light);
+    for (i, (wide, back, front, high)) in TIERS.into_iter().enumerate() {
+        slab(vec3(-wide, 0.0, back), vec3(wide, high, front), if i == 0 { FLOOR } else { TRIM }, Paint::Plain);
+        slab(vec3(-wide, high - 0.07, front - 0.01), vec3(wide, high - 0.04, front + 0.015), LAMP.map(|c| c * 0.6), Paint::Light);
+    }
+    // The admiral's seat.
+    let z = SEAT[1];
+    slab(vec3(-0.12, DAIS, z - 0.15), vec3(0.12, DAIS + 0.36, z + 0.1), TRIM, Paint::Plain);
+    slab(vec3(-0.34, DAIS + 0.36, z - 0.32), vec3(0.34, DAIS + 0.50, z + 0.34), BOOT, Paint::Plain);
+    slab(vec3(-0.36, DAIS + 0.40, z - 0.48), vec3(0.36, DAIS + 1.42, z - 0.32), BOOT.map(|c| c * 1.8), Paint::Plain);
+    slab(vec3(-0.40, DAIS + 0.36, z - 0.54), vec3(0.40, DAIS + 1.50, z - 0.46), TRIM, Paint::Plain);
+    slab(vec3(-0.22, DAIS + 1.42, z - 0.47), vec3(0.22, DAIS + 1.47, z - 0.44), HULL, Paint::Team);
     // Ceiling at the back; further ahead it is glass between beams.
     slab(vec3(-10.4, 7.0, -10.8), vec3(10.4, 7.3, -1.0), WALL.map(|c| c * 0.7), Paint::Plain);
     for z in [-1.0, 2.4, 5.8] {
@@ -250,9 +290,9 @@ fn room() -> Vec<Vertex> {
             side((9.30, 9.36), (0.55, 0.85), (z, z + 1.0), [CYAN, GREEN, AMBER][k % 3], Paint::Screen);
             side((9.45, 9.9), (0.95, 0.965), (z, z + 1.0), [AMBER, CYAN, CYAN][k % 3], Paint::Screen);
         }
-        // Two pads on the dais, on either hand of the captain.
-        side((1.0, 1.4), (0.35, 1.28), (-1.15, -0.95), TRIM, Paint::Plain);
-        side((0.95, 1.45), (1.28, 1.32), (-1.35, -0.85), CYAN, Paint::Screen);
+        // The arms of the seat, each with its screen.
+        side((0.36, 0.52), (DAIS + 0.44, DAIS + 0.76), (SEAT[1] - 0.44, SEAT[1] + 0.34), TRIM, Paint::Plain);
+        side((0.37, 0.60), (DAIS + 0.76, DAIS + 0.79), (SEAT[1] - 0.02, SEAT[1] + 0.42), CYAN, Paint::Screen);
     }
     // Front: a low sill, and tall panes that lean inwards.
     slab(vec3(-10.4, 0.0, 10.4), vec3(10.4, 0.40, 10.9), WALL, Paint::Plain);

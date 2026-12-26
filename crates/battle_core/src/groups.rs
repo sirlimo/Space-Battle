@@ -184,9 +184,9 @@ impl Groups {
         let far = |s: &Ship| (s.body.pos - me.body.pos).length();
         let members = || g.members.iter().map(|&i| &ships[i as usize]);
         let around = |own: bool| {
-            ships.iter().filter(|s| s.class == Class::Fighter && s.hull > 0.0 && (s.team == g.team) == own && far(s) < ZONE).count()
+            ships.iter().filter(|s| s.class == Class::Fighter && if own { s.hull > 0.0 } else { s.prey() } && (s.team == g.team) == own && far(s) < ZONE).count()
         };
-        let enemy_frigates = ships.iter().enumerate().filter(|(_, s)| s.class == Class::Frigate && s.team != g.team && s.hull > 0.0);
+        let enemy_frigates = ships.iter().enumerate().filter(|(_, s)| s.class == Class::Frigate && s.team != g.team && s.prey());
         // One group at a time: a frigate must last long enough to fight.
         let attacked = |id: u16| self.list.iter().enumerate().any(|(m, o)| m != n && o.order == Order::Strike(id));
         let s = Situation {
@@ -215,7 +215,7 @@ impl Groups {
         let goal = ships
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.team != g.team && s.hull > 0.0 && (s.class == Class::Fighter || g.members.len() > 2))
+            .filter(|(_, s)| s.team != g.team && s.prey() && (s.class == Class::Fighter || g.members.len() > 2))
             .map(|(i, s)| (cost(i as u16, s) + if s.class == Class::Frigate { 1500.0 } else { 0.0 }, i as u16))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(NO_TARGET, |t| t.1);

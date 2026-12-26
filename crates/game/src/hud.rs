@@ -14,6 +14,7 @@ use crate::pilot::Pilot;
 use crate::render::Camera;
 use crate::settings::Settings;
 use crate::squad::Leader;
+use crate::walk::Near;
 
 #[derive(Default)]
 pub struct Menu {
@@ -124,11 +125,13 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
         ("Z / S", "accélérer, ralentir"),
         ("Q / D", "rouler ; en frégate : virer"),
         ("R / Ctrl", "en frégate : monter, descendre"),
-        ("E", "prendre ou quitter la barre d'une frégate"),
+        ("E", "prendre la barre d'une frégate ; à bord : se lever, s'asseoir"),
+        ("E maintenu", "quitter la frégate en chasseur"),
         ("G", "foncer vers le combat visé, ou s'arrêter"),
         ("G (frégate)", "maintenir puis relâcher : plier l'espace jusque-là"),
         ("Maj", "pleine puissance"),
         ("V", "vue extérieure, ou cockpit et passerelle"),
+        ("F9", "mode dieu, pour l'hôte"),
         ("1", "rappeler l'escouade en formation"),
         ("Espace", "formation d'attaque ou d'esquive"),
         ("2 / 3", "un ailier attaque / te couvre ; maintenir : tous"),
@@ -156,7 +159,7 @@ pub enum Pause {
     Leave,
 }
 
-pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>) -> Option<Pause> {
+pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>, god: &mut bool) -> Option<Pause> {
     let mut out = None;
     panel(ctx, "pause", 460.0, |ui| {
         ui.label(RichText::new("PAUSE").size(28.0).strong());
@@ -171,6 +174,9 @@ pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, p
         }
         if ui.button("Reprendre").clicked() {
             out = Some(Pause::Resume);
+        }
+        if players.is_some() {
+            ui.checkbox(god, "Mode dieu : invincible, et l'ordinateur t'ignore (F9)");
         }
         ui.scope(|ui| options(ui, settings));
         if ui.button("Quitter la partie").clicked() {
@@ -193,6 +199,13 @@ pub struct Flight<'a> {
     pub reach: Option<f32>,
     /// In a rush, the ship it leads to.
     pub rush: Option<Option<usize>>,
+    /// On their feet on the bridge: what is within reach.
+    pub walk: Option<Near>,
+    /// How long E has been held to leave, 0 to 1.
+    pub leaving: Option<f32>,
+    pub god: bool,
+    /// The camera is behind the ship rather than in it.
+    pub camera_outside: bool,
 }
 
 pub fn flight(ctx: &egui::Context, f: &Flight) {
@@ -223,8 +236,14 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         return;
     }
 
+    if f.god {
+        text(&paint, pos2(centre.x, 72.0), Align2::CENTER_TOP, 14.0, AMBER, "MODE DIEU (F9)");
+    }
+    // Nothing is where it seems to be while space folds.
+    let journey = f.battle.journey();
+    let clear = !journey.under_way() || f.pilot.helm && f.camera_outside && !me.away && me.state.fold.is_some();
     let squad = f.battle.squad();
-    for (id, s) in f.battle.living() {
+    for (id, s) in f.battle.living().filter(|_| clear) {
         if f.leader.locked(id as u16)
             && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
         {
@@ -251,13 +270,19 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             paint.circle_filled(p + vec2(0.0, -9.0), 1.8, c.gamma_multiply(0.8));
         }
     }
-    folds(&paint, f, me, &at);
-    if let Some(t) = f.battle.alive_target(f.target) {
+    if clear {
+        folds(&paint, f, me, &at);
+    }
+    if let Some(t) = f.battle.alive_target(f.target).filter(|_| clear) {
         target(&paint, f, me, t, &at);
     }
 
     // Where the shots go, and where the mouse is pulling the nose.
-    if let Some(p) = at(me.pos + f.pilot.sight(me.rot) * if f.pilot.helm { SHELL_RANGE * 0.6 } else { 900.0 }) {
+    if f.walk.is_some() {
+        paint.circle_filled(centre, 2.0, SOFT);
+    } else if clear
+        && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * if f.pilot.helm { SHELL_RANGE * 0.6 } else { 900.0 })
+    {
         let c = if f.battle.since_i_hit < 0.12 || f.pilot.locked { AMBER } else { Color32::WHITE.gamma_multiply(0.85) };
         for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
             paint.line_segment([p + d * 6.0, p + d * 15.0], Stroke::new(2.0, c));
@@ -288,7 +313,10 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         }
     }
 
-    squad_panel(&paint, f, me);
+    // Out there the light is too bright to read it, and the squad has nothing to do.
+    if journey.mouth > 0.3 {
+        squad_panel(&paint, f, me);
+    }
     if let Some(zone) = f.leader.zone()
         && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * 900.0)
     {
@@ -298,8 +326,21 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     if f.leader.since_news < 2.5 {
         text(&paint, centre - vec2(0.0, 175.0), Align2::CENTER_CENTER, 20.0, GREEN, &f.leader.news);
     }
-    let offer = if f.pilot.helm {
-        Some("E : repartir en chasseur".to_owned())
+    let offer = if let Some(share) = f.leaving.filter(|s| *s > 0.3) {
+        let left = pos2(centre.x - 60.0, area.bottom() - 84.0);
+        paint.line_segment([left, left + vec2(120.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
+        paint.line_segment([left, left + vec2(120.0 * share.min(1.0), 0.0)], Stroke::new(5.0, GREEN));
+        Some("Tu repars en chasseur…".to_owned())
+    } else if let Some(near) = f.walk {
+        let what = match near {
+            Near::Seat => "E : s'asseoir et commander la frégate",
+            Near::Door => "E : repartir en chasseur",
+            Near::Nothing => "",
+        };
+        text(&paint, centre + vec2(0.0, 60.0), Align2::CENTER_CENTER, 18.0, GREEN, what);
+        None
+    } else if f.pilot.helm {
+        Some("E : se lever    E maintenu : repartir en chasseur".to_owned())
     } else {
         f.battle.frigate_near().map(|d| format!("E : prendre la barre de la frégate ({})", metres(d)))
     };
@@ -317,8 +358,10 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
     text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = if f.pilot.helm {
-            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : passerelle    Échap : aide"
+        let line = if f.walk.is_some() {
+            "Z Q S D : marcher    Maj : courir    Souris : regarder    E : s'asseoir, ou sortir par la porte du fond    Échap : aide"
+        } else if f.pilot.helm {
+            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : pont    E : se lever    Échap : aide"
         } else {
             "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    G : foncer au loin    Maj : pleine puissance    V : cockpit    Échap : aide"
         };
@@ -357,7 +400,10 @@ fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<P
     if f.pilot.helm {
         let rest = f.battle.fold_rest();
         let (c, what) = match me.state.fold {
-            Some(fold) => (AMBER, format!("Saut dans {:.0} s", f.battle.fold_left(&fold).ceil())),
+            Some(fold) => match f.battle.drawn_in(&fold).1 {
+                left if left > 0.0 => (AMBER, format!("Saut dans {:.0} s", left.ceil())),
+                _ => (AMBER, format!("Arrivée dans {:.0} s", f.battle.fold_left(&fold).ceil())),
+            },
             None if rest > 0.0 => (SOFT, format!("Trou noir prêt dans {:.0} s", rest.ceil())),
             None => (GREEN, "G maintenu : plier l'espace".to_owned()),
         };

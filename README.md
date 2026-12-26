@@ -44,8 +44,8 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
 
 ## Frégates
 
-**E** prend la barre d'une frégate alliée à moins de 1,5 km, et la quitte
-(`World::change_ship`). L'escouade suit et escorte la frégate.
+**E** prend la barre d'une frégate alliée à moins de 1,5 km
+(`World::change_ship`), et **E maintenu** repart en chasseur. L'escouade suit et escorte la frégate.
 
 - **Q / D** virent, **R / Ctrl** montent et descendent, **Z / S** règlent les gaz
   (`Body::fly_frigate`).
@@ -59,6 +59,12 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
   portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant. Ils se partagent les chasseurs
   proches : trois canons au plus sur le même, six sur la cible du capitaine.
 - **V** passe de la vue extérieure au pont de commandement, avec son équipage.
+- **E** se lève du siège d'amiral. On marche alors sur le pont (**Z Q S D**, **Maj** pour courir) et l'équipage
+  pilote et tire (`Input::stand`). **E** près du siège se rassoit, et près de la porte du fond repart en chasseur
+  (`walk.rs`).
+
+**F9**, ou le menu Échap, active le mode dieu : invincible et ignoré par l'ordinateur (`Host::set_god`).
+Il est réservé à celui qui héberge ou joue seul.
 
 Un bouclier de 4000 points (`SHIELD`) prend les dégâts avant la coque et se recharge après
 6 s sans être touché. Il suit la forme du vaisseau (`mesh::Shield`) et ne se voit qu'aux
@@ -94,9 +100,10 @@ garde que celui qui convient, sans rien dessiner de plus. Le pont et son équipa
 
 Chaque équipe a sa frégate (`mesh/frigates.rs`) : les bleus une coque fine percée d'un tunnel, les rouges
 « la Fourche », deux longues pointes. Les moteurs sont à l'arrière. Le trou noir est au milieu, avec deux
-anneaux autour, et ne sert qu'aux longs trajets (`World::work_fold`). En 4 s (`FOLD_TICKS`), l'espace se
-replie sur la frégate depuis son propre trou noir, puis elle réapparaît plus loin avec ses ailiers proches.
-Le point d'arrivée se devine à l'avance. Il faut ensuite 2 minutes (`FOLD_REST`), ou 30 s en entrant dans
+anneaux autour, et ne sert qu'aux longs trajets (`World::work_fold`). En 7 s (`FOLD_TICKS`), l'espace se
+replie sur la frégate depuis son propre trou noir, elle quitte ce monde pendant 3 s (`AWAY_TICKS`), puis
+réapparaît plus loin avec ses ailiers proches.
+Le point d'arrivée se devine à l'avance. Il faut ensuite 3 minutes (`FOLD_REST`), ou 1 minute en entrant dans
 la bataille. Un joueur maintient **G** pour choisir la distance, de 1,5 à 9 km dans la direction du viseur,
 puis relâche. L'ordinateur s'en sert pour rejoindre une adversaire à plus de 3,6 km, ou pour s'éloigner
 quand sa frégate est très abîmée (`ai::command`).
@@ -104,7 +111,7 @@ quand sa frégate est très abîmée (`ai::command`).
 Un chasseur porte un tout petit trou noir dans un puits, derrière le pilote. **G** le fait foncer à
 2400 m/s (`RUSH_SPEED`) sans téléportation, avec les ailiers en formation. Il s'arrête à 1 km du vaisseau
 visé, devant une frégate, ou si on rappuie sur **G**. Il ne peut pas tirer pendant ce temps, puis
-attend 45 s (`RUSH_REST`). L'ordinateur ne s'en sert pas.
+attend 2 minutes (`RUSH_REST`). L'ordinateur ne s'en sert pas.
 
 L'image, dans `shaders.wgsl` :
 
@@ -114,10 +121,14 @@ L'image, dans `shaders.wgsl` :
   limitée, pour que la bataille reste lisible.
 - `orbit` suit les rayons autour du trou noir : l'arrière du disque se voit au-dessus et au-dessous,
   et le côté qui vient vers nous est plus brillant.
-- `sky_fragment` applique l'aberration et l'effet Doppler de la relativité pendant une course.
+- Vu par celui qui voyage, le trajet a trois étapes (`battle::Journey`) : l'espace se resserre vers l'avant
+  (`bend`, `sky_fragment`), puis un autre plan où l'on accélère (`beyond`), puis l'espace se rouvre.
+- Ce qui entoure le joueur (pont, cockpit, son vaisseau) est dessiné à part (`Frame::near`) et posé sur l'image
+  finie : rien ne le déforme.
 
 `space-battle --model 145,26,360,0,1` montre une frégate seule : angle, hauteur, distance, avancée du saut
-(1 au départ, jusqu'à 2 à l'arrivée), équipe.
+(1 au départ, jusqu'à 2 à l'arrivée), équipe. De -1 à -4, on voit le trajet depuis le pont, ou depuis le cockpit
+avec l'équipe 2.
 
 ## Escouade
 

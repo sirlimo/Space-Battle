@@ -24,6 +24,7 @@ pub struct Sounds {
     fold: StaticSoundData,
     emerge: StaticSoundData,
     rush: StaticSoundData,
+    beyond: StaticSoundData,
     engine: Option<StaticSoundHandle>,
     engine_data: StaticSoundData,
     rng: Rng,
@@ -105,21 +106,32 @@ impl Sounds {
             p8 += (95.0 * (-t * 5.0).exp() + 26.0) / RATE as f32;
             ((p8 * TAU).sin() * 1.6 * (-t * 1.7).exp() + rumble(&mut r8, &mut s8, 0.93) * 6.0 * (-t * 3.5).exp()).tanh() * 0.95
         });
-        // Gathers for a second, then goes.
+        // The other place: a chord that rises without end, and wind.
+        let (mut chord, mut s10, mut r10) = ([0.0f32; 4], 0.0, Rng::new(24));
+        let beyond = make(3.4, |t| {
+            let up = (t * 0.55).exp();
+            let sum: f32 = chord.iter_mut().enumerate().map(|(i, p)| {
+                *p += [55.0, 82.5, 110.0, 165.0][i] * up / RATE as f32;
+                (*p * TAU).sin() * 0.22
+            }).sum();
+            let edge = (t * 2.5).min(1.0) * ((3.4 - t) * 3.0).min(1.0);
+            ((sum * (0.8 + 0.2 * (t * 11.0 * TAU).sin()) + rumble(&mut r10, &mut s10, 0.88) * (0.8 + 0.7 * t)) * edge).tanh() * 0.7
+        });
+        // Gathers, until the ship goes.
         let (mut p9, mut s9, mut r9) = (0.0, 0.0, Rng::new(22));
-        let rush = make(2.6, |t| {
-            let gather = t.min(1.0);
+        let rush = make(2.0, |t| {
+            // Slower than it is played, so that the note climbs all along.
+            let gather = (t / 1.8).min(1.0);
             p9 += (60.0 + 420.0 * gather * gather * gather) / RATE as f32;
-            let whine = (p9 * TAU).sin() * 0.28 * gather * if t < 1.0 { 1.0 } else { (-(t - 1.0) * 6.0).exp() };
-            let go = if t < 0.9 { 0.0 } else { (-(t - 0.9) * 1.9).exp() };
-            (whine + rumble(&mut r9, &mut s9, 0.9) * (1.2 * gather * gather + 6.0 * go)).tanh() * 0.85
+            let whine = (p9 * TAU).sin() * 0.28 * gather * if t < 1.8 { 1.0 } else { (-(t - 1.8) * 9.0).exp() };
+            (whine + rumble(&mut r9, &mut s9, 0.9) * (2.4 * gather * gather)).tanh() * 0.85
         });
         // One second that loops: every frequency in it is a whole number of hertz.
         let engine_data = make(1.0, |t| {
             let hum = |f: f32| (t * f * TAU).sin();
             (hum(52.0) * 0.5 + hum(104.0) * 0.3 + hum(157.0) * 0.15 + hum(211.0) * 0.1) * (0.85 + 0.15 * hum(7.0))
         });
-        Some(Sounds { manager, laser, volley, flak, blast, hit, tick, kill, launch, order, fold, emerge, rush, engine: None, engine_data, rng: Rng::new(10) })
+        Some(Sounds { manager, laser, volley, flak, blast, hit, tick, kill, launch, order, fold, emerge, rush, beyond, engine: None, engine_data, rng: Rng::new(10) })
     }
 
     fn play(&mut self, sound: StaticSoundData, gain: f32, pan: f32, pitch: f32) {
@@ -151,6 +163,8 @@ impl Sounds {
                 Noise::Fold(p) => (self.fold.clone(), { let (g, s) = around(p, 900.0); (g * 0.8, s) }),
                 Noise::Emerge(p) => (self.emerge.clone(), around(p, 1100.0)),
                 Noise::Rush => (self.rush.clone(), (volume * 0.8, 0.0)),
+                Noise::Beyond => (self.beyond.clone(), (volume * 0.9, 0.0)),
+                Noise::Back => (self.emerge.clone(), (volume * 0.5, 0.0)),
                 Noise::Order => (self.order.clone(), (volume * 0.5, 0.0)),
                 Noise::Kill => (self.kill.clone(), (volume * 0.8, 0.0)),
             };

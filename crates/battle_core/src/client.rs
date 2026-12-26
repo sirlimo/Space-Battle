@@ -129,7 +129,7 @@ impl ClientView {
         let mut body = own.body;
         let class = self.known(own.ship as usize).map_or(Class::Fighter, |(_, s)| s.class);
         for (_, input) in &self.pending {
-            body.fly(class, own.able, input);
+            if input.stand && class == Class::Frigate { body.drift() } else { body.fly(class, own.able, input) }
         }
         Some(Predicted { tick: self.tick + self.pending.len() as u32, body })
     }

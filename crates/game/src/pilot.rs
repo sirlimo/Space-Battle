@@ -75,6 +75,11 @@ impl Pilot {
         self.last_target = None;
     }
 
+    /// Back at the helm: looks where the ship goes, at the same speed.
+    pub fn sit(&mut self) {
+        self.started = false;
+    }
+
     /// In a new ship, look straight ahead again.
     pub fn restart(&mut self, helm: bool) {
         self.stick = [0.0; 2];

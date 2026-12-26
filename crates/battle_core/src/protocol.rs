@@ -10,7 +10,7 @@ use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/14";
+pub const VERSION: &[u8] = b"space-battle/15";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -59,6 +59,7 @@ impl ClientPacket {
             w.flag(i.warp);
             w.flag(i.helm);
             if i.helm {
+                w.flag(i.stand);
                 write_dir(&mut w, i.gun);
                 w.flag(i.fold.is_some());
                 i.fold.into_iter().for_each(|p| write_place(&mut w, p));
@@ -94,6 +95,7 @@ impl ClientPacket {
             input.warp = r.flag()?;
             input.helm = r.flag()?;
             if input.helm {
+                input.stand = r.flag()?;
                 input.gun = read_dir(r)?;
                 input.fold = if r.flag()? { Some(read_place(r)?) } else { None };
             }
@@ -204,7 +206,7 @@ impl Own {
             kills: s.kills,
             score: world.score,
             squad: world.squad(ship),
-            fold_rest: s.fold_ready.saturating_sub(world.tick).div_ceil(TICK_RATE).min(127) as u8,
+            fold_rest: s.fold_ready.saturating_sub(world.tick).div_ceil(TICK_RATE).min(255) as u8,
         }
     }
 
@@ -229,7 +231,7 @@ impl Own {
         for id in self.squad {
             w.write(id as u32, ID_BITS);
         }
-        w.write(self.fold_rest as u32, 7);
+        w.write(self.fold_rest as u32, 8);
     }
     pub fn read(r: &mut BitReader) -> Option<Own> {
         let ship = r.read(ID_BITS)? as u16;
@@ -267,7 +269,7 @@ impl Own {
                 }
                 squad
             },
-            fold_rest: r.read(7)? as u8,
+            fold_rest: r.read(8)? as u8,
         })
     }
 }

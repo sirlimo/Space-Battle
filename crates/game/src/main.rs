@@ -9,6 +9,7 @@ mod scene;
 mod settings;
 mod sound;
 mod squad;
+mod walk;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,6 +36,7 @@ use scene::Scene;
 use settings::Settings;
 use sound::Sounds;
 use squad::{Key, Leader};
+use walk::{Near, Walker};
 
 const MAX_PLAYERS: usize = 40;
 const FRIGATE_SHARE: usize = 30;
@@ -85,6 +87,8 @@ struct Game {
     code: Option<String>,
     paused: bool,
     age: f32,
+    /// Nothing harms the player, see `Host::set_god`.
+    god: bool,
 }
 
 struct Controls {
@@ -103,6 +107,10 @@ struct Controls {
     reach: Option<f32>,
     fold: Option<([i16; 3], f32)>,
     rush: Option<Rush>,
+    /// On their feet, on the bridge of their frigate.
+    walk: Option<Walker>,
+    /// How long E has been held on board.
+    leaving: Option<f32>,
     /// The part of a frigate that the player aims at.
     part: Option<usize>,
     /// Used by the autopilot only.
@@ -115,6 +123,9 @@ struct Rush {
     goal: Option<usize>,
     since: f32,
 }
+
+/// Seconds to hold E to leave a frigate from anywhere on board.
+const HOLD_TO_LEAVE: f32 = 0.8;
 
 /// A rush ends this far from its goal.
 const RUSH_END: f32 = 1000.0;
@@ -137,6 +148,8 @@ impl Controls {
             reach: None,
             fold: None,
             rush: None,
+            walk: None,
+            leaving: None,
             part: None,
             brain: Brain::default(),
         }
@@ -196,7 +209,7 @@ impl App {
     }
 
     fn open(&self, start: Start) -> Result<Game, String> {
-        let game = |link: Box<dyn GuestLink>, host, code| Game { battle: Battle::new(link), host, code, paused: false, age: 0.0 };
+        let game = |link: Box<dyn GuestLink>, host, code| Game { battle: Battle::new(link), host, code, paused: false, age: 0.0, god: false };
         let (mut links, mut code): (Vec<Box<dyn HostLink>>, _) = (Vec::new(), None);
         match start {
             Start::Join(text) => {
@@ -254,6 +267,7 @@ impl App {
             // The right button may now do something else.
             (c.keys.brake, c.keys.precise) = (false, false);
             (c.reach, c.fold, c.rush) = (None, None, None);
+            (c.walk, c.leaving) = (None, None);
         }
         if aboard && !me.state.alive() && c.waited == 0.0 {
             // Once destroyed, they start again in a fighter unless they ask.
@@ -264,6 +278,19 @@ impl App {
                 c.helm = false;
                 c.leader.say("Aucune frégate disponible");
             }
+        }
+        if let Some(held) = &mut c.leaving {
+            *held += dt;
+            if *held > HOLD_TO_LEAVE {
+                (c.leaving, c.helm) = (None, false);
+            }
+        }
+        if !me.state.alive() {
+            c.walk = None;
+        }
+        if let Some(w) = &mut c.walk {
+            w.step(dt, &if game.paused { Keys::default() } else { c.keys });
+            c.pilot.look = (me.rot * w.look()).normalized();
         }
         let sight = c.pilot.sight(me.rot);
         c.leader.update(dt, &game.battle.field(sight));
@@ -288,6 +315,9 @@ impl App {
             let flown = autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
             return Input { squad, helm: c.helm, warp, fold, ..flown };
         }
+        if c.walk.is_some() {
+            return Input { target, squad, helm: c.helm, stand: true, ..Input::default() };
+        }
         let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
         });
@@ -307,7 +337,11 @@ impl App {
     fn mouse(&mut self, dx: f32, dy: f32) {
         let c = &mut self.controls;
         let k = self.settings.sensitivity;
-        c.pilot.mouse(dx * k, if self.settings.invert { -dy * k } else { dy * k }, &c.keys);
+        let (right, down) = (dx * k, if self.settings.invert { -dy * k } else { dy * k });
+        match &mut c.walk {
+            Some(w) => w.mouse(right, down),
+            None => c.pilot.mouse(right, down, &c.keys),
+        }
     }
 
     /// Orders to the squad, given in flight only.
@@ -320,6 +354,10 @@ impl App {
             _ => None,
         };
         if !down {
+            if code == KeyCode::KeyE && c.leaving.take().is_some() {
+                self.stand_or_sit();
+                return;
+            }
             held.into_iter().for_each(|k| c.leader.release(k));
             if code == KeyCode::KeyG && let Some(held) = c.reach.take() {
                 let Some(me) = self.game.as_ref().and_then(|g| g.battle.me()).filter(|m| m.state.alive()) else { return };
@@ -336,11 +374,20 @@ impl App {
                 c.leader.say("Aucune frégate alliée libre à moins de 1,5 km");
                 return;
             }
+            if c.pilot.helm && alive {
+                // A short press gets up or sits down, see `stand_or_sit`.
+                c.leaving = Some(0.0);
+                return;
+            }
             c.helm = !c.helm;
             game.battle.noises.push(Noise::Order);
             return;
         }
         let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        if code == KeyCode::KeyG && c.walk.is_some() {
+            c.leader.say("Assieds-toi sur le siège d'amiral pour plier l'espace");
+            return;
+        }
         if code == KeyCode::KeyG {
             if !me.works(Kind::Drive) {
                 c.leader.say(if c.pilot.helm { "Le trou noir est détruit : plus de saut" } else { "Le trou noir est détruit : impossible de foncer" });
@@ -375,6 +422,30 @@ impl App {
         game.battle.noises.push(Noise::Order);
     }
 
+    /// E on board: gets up from the admiral's seat, sits down on it again, or
+    /// leaves by the door.
+    fn stand_or_sit(&mut self) {
+        let c = &mut self.controls;
+        let Some(game) = &mut self.game else { return };
+        let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        match c.walk.as_ref().map(Walker::near) {
+            None => {
+                c.walk = Some(Walker::new((me.rot.conjugate() * c.pilot.look).normalized()));
+                (c.reach, c.keys.fire, c.keys.precise) = (None, false, false);
+                self.settings.cockpit = true;
+                c.leader.say("L'équipage prend les commandes");
+            }
+            Some(Near::Seat) => {
+                c.walk = None;
+                c.pilot.sit();
+                c.leader.say("Tu commandes la frégate");
+            }
+            Some(Near::Door) => c.helm = false,
+            Some(Near::Nothing) => c.leader.say("Approche-toi du siège d'amiral ou de la porte"),
+        }
+        game.battle.noises.push(Noise::Order);
+    }
+
     fn key(&mut self, code: KeyCode, down: bool, event_loop: &ActiveEventLoop) {
         self.command(code, down);
         let k = &mut self.controls.keys;
@@ -387,7 +458,18 @@ impl App {
             KeyCode::ArrowDown | KeyCode::KeyR => k.nose_up = down,
             KeyCode::ArrowUp | KeyCode::ControlLeft => k.nose_down = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => k.boost = down,
-            KeyCode::KeyV if down => self.settings.cockpit = !self.settings.cockpit,
+            KeyCode::KeyV if down && self.controls.walk.is_none() => self.settings.cockpit = !self.settings.cockpit,
+            KeyCode::F9 if down => {
+                if let Some(g) = &mut self.game {
+                    let own = g.host.is_some();
+                    g.god = own && !g.god;
+                    self.controls.leader.say(match (own, g.god) {
+                        (false, _) => "Mode dieu : seulement pour l'hôte",
+                        (true, true) => "Mode dieu activé",
+                        (true, false) => "Mode dieu désactivé",
+                    });
+                }
+            }
             KeyCode::F11 if down => {
                 if let Some(s) = &self.screen {
                     let full = s.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
@@ -414,6 +496,9 @@ impl App {
         let input = self.input(dt);
         if let Some(g) = &mut self.game {
             g.age += dt;
+            if let Some(host) = &g.host {
+                host.set_god(g.god);
+            }
             g.battle.update(dt, input);
             let lost = match g.battle.status() {
                 Status::Lost(why) => Some(why),
@@ -435,7 +520,8 @@ impl App {
                 self.scene.cockpit = self.settings.cockpit;
                 self.scene.helm = g.battle.at_helm();
                 self.scene.look = self.controls.pilot.look;
-                self.scene.zoomed = self.controls.keys.precise && !g.paused;
+                self.scene.walk = self.controls.walk.as_ref().map(Walker::eye);
+                self.scene.zoomed = self.controls.keys.precise && !g.paused && self.controls.walk.is_none();
                 self.scene.build(&g.battle, dt)
             },
             _ => match self.arguments.model {
@@ -460,7 +546,7 @@ impl App {
         let raw = screen.input.take_egui_input(&screen.window);
         let (mut choice, mut leave, mut resume) = (None, false, false);
         let (menu, settings, controls, scene) = (&mut self.menu, &mut self.settings, &self.controls, &self.scene);
-        let game = &self.game;
+        let game = &mut self.game;
         let out = screen.egui.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             match game {
@@ -478,9 +564,13 @@ impl App {
                         helm: controls.helm,
                         reach: controls.reach.map(fold_reach),
                         rush: controls.rush.as_ref().map(|r| r.goal),
+                        walk: controls.walk.as_ref().map(Walker::near),
+                        leaving: controls.leaving.map(|held| held / HOLD_TO_LEAVE),
+                        god: g.god,
+                        camera_outside: !scene.cockpit,
                     });
                     if g.paused {
-                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players)) {
+                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), &mut g.god) {
                             Some(Pause::Resume) => resume = true,
                             Some(Pause::Leave) => leave = true,
                             None => {}
@@ -582,7 +672,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.controls.keys = Keys::default();
                 self.controls.leader.release_all();
-                self.controls.reach = None;
+                (self.controls.reach, self.controls.leaving) = (None, None);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;

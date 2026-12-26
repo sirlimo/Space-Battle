@@ -34,6 +34,7 @@ struct Player {
 pub struct Host {
     stop: Arc<AtomicBool>,
     players: Arc<AtomicU32>,
+    god: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -41,9 +42,15 @@ impl Host {
     pub fn start(settings: Settings, links: Vec<Box<dyn HostLink>>) -> Host {
         let stop = Arc::new(AtomicBool::new(false));
         let players = Arc::new(AtomicU32::new(0));
-        let shared = (stop.clone(), players.clone());
-        let thread = thread::spawn(move || run(settings, links, &shared.0, &shared.1));
-        Host { stop, players, thread: Some(thread) }
+        let god = Arc::new(AtomicBool::new(false));
+        let shared = (stop.clone(), players.clone(), god.clone());
+        let thread = thread::spawn(move || run(settings, links, &shared.0, &shared.1, &shared.2));
+        Host { stop, players, god, thread: Some(thread) }
+    }
+    /// Whoever plays on this computer cannot be harmed, and the computer's ships
+    /// leave them alone.
+    pub fn set_god(&self, on: bool) {
+        self.god.store(on, Ordering::Relaxed);
     }
     pub fn players(&self) -> u32 {
         self.players.load(Ordering::Relaxed)
@@ -60,7 +67,7 @@ impl Drop for Host {
     }
 }
 
-fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool, count: &AtomicU32) {
+fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool, count: &AtomicU32, god: &AtomicBool) {
     let mut world = World::new(0, settings.frigates, settings.fighters, settings.seed);
     world.fold_in();
     let mut players: HashMap<(usize, PeerId), Player> = HashMap::new();
@@ -111,9 +118,13 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
         }
         count.store(players.len() as u32, Ordering::Relaxed);
 
-        for p in players.values_mut() {
-            world.ships[p.ship].input = p.inputs.take();
+        world.ships.iter_mut().for_each(|s| s.god = false);
+        for ((link, _), p) in &mut players {
+            let input = p.inputs.take();
+            world.order(p.ship, input);
             p.ship = world.change_ship(p.ship);
+            // The first link is the host's own.
+            world.ships[p.ship].god = *link == 0 && god.load(Ordering::Relaxed);
         }
         world.step();
         world.net_states(&mut states);

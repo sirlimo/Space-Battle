@@ -109,7 +109,7 @@ impl Claims {
 pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims, zone: f32, leash: f32, centre: Vec3) {
     let me = &ships[i];
     let (pos, forward, current, team) = (me.body.pos, me.body.forward(), me.input.target, me.team);
-    let lost = ships.get(current as usize).is_none_or(|t| t.hull <= 0.0 || t.team == team);
+    let lost = ships.get(current as usize).is_none_or(|t| !t.prey() || t.team == team);
     // Each ship looks around once a second, in turn.
     if !(tick + i as u32).is_multiple_of(if lost { 10 } else { TICK_RATE }) {
         return;
@@ -117,7 +117,7 @@ pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims,
     let best = ships
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.team != team && s.hull > 0.0 && s.class == Class::Fighter && (s.body.pos - centre).length() < leash)
+        .filter(|(_, s)| s.team != team && s.prey() && s.class == Class::Fighter && (s.body.pos - centre).length() < leash)
         .filter_map(|(j, s)| {
             let to = s.body.pos - pos;
             let dist = to.length();
@@ -139,7 +139,8 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], groups: &mut Groups, tic
         .map(|s| (s.body.pos, s.body.vel))
         .collect();
     for i in 0..ships.len() {
-        if ships[i].human || ships[i].hull <= 0.0 {
+        let crew = ships[i].class == Class::Frigate && ships[i].input.stand;
+        if ships[i].human && !crew || ships[i].hull <= 0.0 {
             continue;
         }
         if ships[i].class == Class::Fighter {
@@ -170,7 +171,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     let me = &ships[i];
     let (pos, team) = (me.body.pos, me.team);
     let far = |s: &Ship| (s.body.pos - pos).length();
-    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0;
+    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0 && !s.god;
     let lost = !ships.get(me.input.target as usize).is_some_and(rival);
     if (tick + i as u32 * 7).is_multiple_of(if lost { 10 } else { 2 * TICK_RATE }) {
         let others = |j: usize| {
@@ -183,6 +184,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     }
     let prey = ships.get(ships[i].input.target as usize);
     let rival = prey.map(|t| t.body);
+    let there = prey.is_some_and(Ship::solid);
     // Gunners are only human: each salvo goes a little aside. They keep at the
     // same part for a while, then choose another.
     let salvo = (tick / RELOAD_TICKS) as u64;
@@ -207,7 +209,8 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     let far = rival.is_some_and(|t| (t.pos - pos).length() > FAR);
     // Badly hurt, they leave to let the shield come back.
     let hurt = me.shield <= 0.0 && me.hull < 0.4 * Class::Frigate.specs().hull;
-    if me.fold.is_none() && tick >= me.fold_ready && (tick + i as u32 * 97).is_multiple_of(2 * TICK_RATE) {
+    // With a player on board, that is for them to decide.
+    if !me.human && me.fold.is_none() && tick >= me.fold_ready && (tick + i as u32 * 97).is_multiple_of(2 * TICK_RATE) {
         let place = if hurt { Some(way_out(&ships[i], tick)) } else { rival.filter(|_| far).map(|t| way_in(ships, i, t.pos, tick)) };
         ships[i].input.fold = place.map(pack_place);
     }
@@ -220,7 +223,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         (slope.abs() - 0.32).max(0.0).copysign(slope) * 6.0
     });
     me.input.slide = [0, quantize(steep), 0];
-    let gun = rival.filter(|t| (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, mark.unwrap_or(t.pos), t.vel, SHELL_SPEED));
+    let gun = rival.filter(|t| there && (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, mark.unwrap_or(t.pos), t.vel, SHELL_SPEED));
     me.input.fire = gun.is_some();
     me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));
 }
@@ -310,9 +313,13 @@ const LEAN: f32 = 0.26;
 /// Does what the player leading this ship asks. False if nobody does.
 fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, frigates: &[(Vec3, Vec3)], shots: &[Shot], claims: &Claims) -> bool {
     let Some(leader) = ships.get(ships[i].leader as usize).filter(|l| l.hull > 0.0) else { return false };
-    let (body, squad, team, id) = (leader.body, leader.input.squad, ships[i].team, ships[i].leader);
+    let (mut body, squad, team, id) = (leader.body, leader.input.squad, ships[i].team, ships[i].leader);
+    if let Some(from) = leader.away {
+        // They wait where it left, and it takes them along in the end.
+        body.pos = from;
+    }
     let escort = leader.class == Class::Frigate;
-    let enemy = |ships: &[Ship], t: u16| ships.get(t as usize).is_some_and(|t| t.team != team && t.hull > 0.0);
+    let enemy = |ships: &[Ship], t: u16| ships.get(t as usize).is_some_and(|t| t.team != team && t.prey());
     // Beside the leader, the target may not be one to leave the formation for.
     let chasing = ships[i].input.flight == Flight::Plane && enemy(ships, ships[i].input.target);
     let look = (tick + i as u32).is_multiple_of(TICK_RATE / 2);
@@ -397,7 +404,7 @@ fn choose(ships: &[Ship], i: usize, claims: &Claims, cost: impl Fn((u16, &Ship))
     ships
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.team != me.team && s.hull > 0.0)
+        .filter(|(_, s)| s.team != me.team && s.prey())
         .filter_map(|(j, s)| {
             let taken = mates.iter().filter(|&&t| t == j as u16).count() as f32;
             Some((j as u16, cost((j as u16, s))? + (s.body.pos - me.body.pos).length() + taken * 4000.0 + claims.0[j] as f32 * 300.0 - if me.input.target == j as u16 { 300.0 } else { 0.0 }))
