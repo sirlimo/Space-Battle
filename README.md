@@ -29,6 +29,9 @@ Version Windows depuis Linux (il faut `mingw-w64`) :
 cargo build --profile dist --target x86_64-pc-windows-gnu -p game
 ```
 
+Trailers : avec `--features film`, `film.rs` filme des scènes écrites d'avance, image par image, et note les sons.
+Les joueurs n'ont pas ce code.
+
 Options du jeu pour les essais : `--solo`, `--host`, `--join CODE`, `--autopilot`.
 
 ## Pilotage

@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod battle;
+#[cfg(feature = "film")]
+mod film;
 mod hud;
 mod instruments;
 mod mesh;
@@ -490,6 +492,12 @@ impl App {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "film")]
+        if film::wanted() {
+            film::shoot(self);
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.25);
         self.last = now;
@@ -650,7 +658,7 @@ impl ApplicationHandler for App {
         if self.screen.is_some() {
             return;
         }
-        let size = if self.arguments.model.is_some() { (1920.0, 1080.0) } else { (1280.0, 720.0) };
+        let size = if self.arguments.model.is_some() || cfg!(feature = "film") { (1920.0, 1080.0) } else { (1280.0, 720.0) };
         let attributes = Window::default_attributes()
             .with_title("Space Battle")
             .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));

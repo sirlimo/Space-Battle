@@ -23,6 +23,7 @@ const SHEET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Also in `Holes`.
 const HOLES: usize = 24;
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub pos: Vec3,
     pub rot: Quat,
@@ -262,6 +263,9 @@ pub struct Renderer {
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
+    /// The last picture drawn, for films.
+    #[cfg(feature = "film")]
+    pub picture: Vec<u8>,
 }
 
 /// For colours already multiplied by how much they cover.
@@ -343,6 +347,11 @@ impl Renderer {
             .ok_or("cette carte graphique ne peut pas afficher dans la fenêtre")?;
         config.format = format;
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        #[cfg(feature = "film")]
+        {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+            config.present_mode = wgpu::PresentMode::AutoNoVsync;
+        }
         surface.configure(&device, &config);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -551,6 +560,8 @@ impl Renderer {
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scenes, effect_buffer, holes_buffer, post_layout, sampler,
             sky, ships, near_ships, overlay, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, egui, card,
+            #[cfg(feature = "film")]
+            picture: Vec::new(),
         })
     }
 
@@ -567,6 +578,32 @@ impl Renderer {
         self.targets = Targets::new(&self.device, &self.post_layout, &self.sampler, [&self.effect_buffer, &self.holes_buffer], width, height);
     }
 
+    /// Copies the picture back from the graphics card: rows of blue, green, red, alpha.
+    #[cfg(feature = "film")]
+    fn grab(&mut self, texture: &wgpu::Texture) {
+        let (w, h) = (self.config.width, self.config.height);
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("picture"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("picture lost"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("picture lost");
+        self.picture.clear();
+        let data = buffer.slice(..).get_mapped_range().expect("picture lost");
+        for line in data.chunks(row as usize) {
+            self.picture.extend_from_slice(&line[..(w * 4) as usize]);
+        }
+    }
     pub fn draw(&mut self, camera: &Camera, frame: &Frame, ui: Ui) {
         for (id, deltas) in &ui.textures.set {
             for delta in deltas {
@@ -792,6 +829,8 @@ impl Renderer {
             self.egui.render(&mut pass, &ui.shapes, &size);
         }
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        #[cfg(feature = "film")]
+        self.grab(&screen.texture);
         self.queue.present(screen);
     }
 }

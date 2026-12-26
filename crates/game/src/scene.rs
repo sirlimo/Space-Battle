@@ -28,6 +28,8 @@ pub struct Scene {
     /// Where the eyes of a player are who walks around on the bridge, from its
     /// floor.
     pub walk: Option<Vec3>,
+    /// A camera of its own, for films: it belongs to nobody in the battle.
+    pub film: Option<Camera>,
     /// What the pilot does with their hands, and their target.
     pub hands: Hands,
     pub target: u16,
@@ -80,6 +82,7 @@ impl Scene {
             look: Quat::IDENTITY,
             zoomed: false,
             walk: None,
+            film: None,
             hands: Hands::default(),
             target: NO_TARGET,
             aspect: 16.0 / 9.0,
@@ -190,15 +193,19 @@ impl Scene {
 
     pub fn build(&mut self, battle: &Battle, dt: f32) -> Frame {
         self.seconds += dt;
-        self.follow(battle, dt);
+        match self.film {
+            Some(camera) => self.camera = camera,
+            None => self.follow(battle, dt),
+        }
+        let filmed = self.film.is_some();
         let eye = self.camera.pos;
         let mut frame = Frame {
-            hurt: (1.0 - battle.since_im_hit * 2.5).clamp(0.0, 1.0),
+            hurt: if filmed { 0.0 } else { (1.0 - battle.since_im_hit * 2.5).clamp(0.0, 1.0) },
             seconds: self.seconds,
             ..Frame::default()
         };
-        let mine = battle.my_id();
-        let journey = battle.journey();
+        let mine = battle.my_id().filter(|_| !filmed);
+        let journey = if filmed { Journey::NONE } else { battle.journey() };
         // From outside, a frigate is seen to draw space in, and itself with it.
         // The rest of the way, and always from inside, it is the world that folds.
         let folds_itself = self.helm && !self.cockpit && battle.me().is_some_and(|m| m.state.fold.is_some() && !m.away);
@@ -297,7 +304,9 @@ impl Scene {
                 std::mem::swap(&mut frame.world, &mut frame.near);
             }
         }
-        self.add_displays(&mut frame, battle);
+        if !filmed {
+            self.add_displays(&mut frame, battle);
+        }
         if gone {
             frame.holes = if self.cockpit { Vec::new() } else { own_hole };
             return frame;
@@ -333,7 +342,7 @@ impl Scene {
                 frame.world.glows.push(Glow { from: arr(p, b.size * 1.6), to: arr(p, 0.0), color: [flash, flash * 0.7, flash * 0.4, 0.0] });
             }
         }
-        let velocity = battle.me().filter(|m| m.state.alive()).map_or(Vec3::ZERO, |m| m.vel);
+        let velocity = battle.me().filter(|m| m.state.alive() && !filmed).map_or(Vec3::ZERO, |m| m.vel);
         self.add_dust(&mut frame, velocity);
         if bending {
             // These are laid over the finished picture, where the rest no longer is.

@@ -7,6 +7,10 @@ edition = "2024"
 name = "space-battle"
 path = "src/main.rs"
 
+[features]
+# Films scenes for trailers, see `src/film.rs`. Never in what players get.
+film = []
+
 [dependencies]
 battle_core = { path = "../battle_core" }
 session = { path = "../session" }
