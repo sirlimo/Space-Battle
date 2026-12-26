@@ -86,7 +86,8 @@ impl Walker {
             const PARTS: usize = 4;
             for _ in 0..PARTS {
                 let (x, z) = (x / PARTS as f32, z / PARTS as f32);
-                let moved = [[x, z], [x, 0.0], [0.0, z]].map(|d| [self.at[0] + d[0], self.at[1] + d[1]]).into_iter().find(|&p| p != self.at && self.free(p));
+                let [ahead, across, along] = [[x, z], [x, 0.0], [0.0, z]].map(|d| [self.at[0] + d[0], self.at[1] + d[1]]);
+                let moved = [ahead, bridge::around_table(ahead, WIDE), across, along].into_iter().find(|&p| p != self.at && self.free(p));
                 match moved {
                     Some(p) => self.at = p,
                     None => break,
@@ -135,9 +136,9 @@ mod tests {
         // To the windows, and not through them.
         walk(&mut w, 0.0, 8.0);
         assert!((9.0..10.4).contains(&w.at[1]) && w.near() == Near::Nothing, "{:?}", w.at);
-        // Back, around the seat, to the door.
+        // Back, around the projector and the seat, to the door.
         walk(&mut w, PI, 3.2);
-        assert!(w.at[0].abs() < 0.1 && w.at[1] < 2.5, "{:?}", w.at);
+        assert!(w.at[0].abs() < 0.9 && w.at[1] < 2.5, "{:?}", w.at);
         w.at = [0.0, -5.5];
         walk(&mut w, PI, 4.0);
         assert!(w.near() == Near::Door, "{:?}", w.at);

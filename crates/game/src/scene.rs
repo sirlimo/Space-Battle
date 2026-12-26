@@ -2,12 +2,15 @@
 
 use battle_core::guns::{FLAK_PIVOT, Guns, HEAVY_PIVOT, Mount, Turret, mounts};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
-use battle_core::parts::{Kind, broken_guns, parts};
-use battle_core::sim::{BOOST, Class, Team};
+use battle_core::parts::{Kind, PARTS, broken_guns, parts};
+use battle_core::sim::{BOOST, Class, NO_TARGET, Team};
+use battle_core::state::PART_LEVELS;
 
 use crate::battle::{Battle, Gun, Journey, Mouth, Shown};
 use crate::mesh::FIGHTER_CORE;
 use crate::mesh::bridge::{self, Pose};
+use crate::mesh::cockpit::{self, EYE};
+use crate::mesh::displays::Display;
 use crate::mesh::frigates::{facing, floor, frigate};
 use crate::render::{Bubble, Camera, Fold, Frame, Glow, Hole, ShipInstance};
 
@@ -25,6 +28,14 @@ pub struct Scene {
     /// Where the eyes of a player are who walks around on the bridge, from its
     /// floor.
     pub walk: Option<Vec3>,
+    /// What the pilot does with their hands, and their target.
+    pub hands: Hands,
+    pub target: u16,
+    /// Width of the picture for a height of 1.
+    pub aspect: f32,
+    /// Where the stick, the throttle and the pilot's head have come to.
+    held: [f32; 4],
+    head: Vec3,
     /// How far they have gone beyond this world, see `Fold::gone`.
     gone: f32,
     zoom: f32,
@@ -47,6 +58,18 @@ fn arr(v: Vec3, w: f32) -> [f32; 4] {
     [v.x, v.y, v.z, w]
 }
 
+/// What the pilot does.
+#[derive(Clone, Copy, Default)]
+pub struct Hands {
+    /// To the right, and down.
+    pub stick: [f32; 2],
+    pub roll: f32,
+    pub throttle: f32,
+    pub boost: bool,
+    pub brake: bool,
+    pub fire: bool,
+}
+
 impl Scene {
     pub fn new() -> Scene {
         let mut rng = Rng::new(3);
@@ -57,6 +80,11 @@ impl Scene {
             look: Quat::IDENTITY,
             zoomed: false,
             walk: None,
+            hands: Hands::default(),
+            target: NO_TARGET,
+            aspect: 16.0 / 9.0,
+            held: [0.0; 4],
+            head: Vec3::ZERO,
             gone: 0.0,
             zoom: 1.0,
             shake: 0.0,
@@ -99,7 +127,7 @@ impl Scene {
             std::mem::swap(&mut frame.world, &mut frame.near);
             if team > 1.5 {
                 self.camera.fov = 1.05;
-                add_cockpit(&mut frame, Quat::IDENTITY, Team::Blue);
+                self.add_cockpit(&mut frame, -EYE, Quat::IDENTITY, Team::Blue, [0.0; 2], broken, 0.0);
                 std::mem::swap(&mut frame.world, &mut frame.near);
                 return frame;
             }
@@ -193,7 +221,11 @@ impl Scene {
             }
             if self.cockpit && own && !self.helm {
                 std::mem::swap(&mut frame.world, &mut frame.near);
-                add_cockpit(&mut frame, s.rot, s.state.team);
+                let hull = s.state.hull as f32 / 15.0;
+                let hit = (1.0 - s.since_hit * 4.0).max(0.0);
+                let alarm = hit.max(if hull < 0.34 { 0.6 } else { 0.0 });
+                self.add_cockpit(&mut frame, s.pos - eye, s.rot, s.state.team, [1.0 - hull, hit], s.broken(), alarm);
+                self.add_lamps(&mut frame, battle, s, s.pos - eye);
                 std::mem::swap(&mut frame.world, &mut frame.near);
                 continue;
             }
@@ -265,6 +297,7 @@ impl Scene {
                 std::mem::swap(&mut frame.world, &mut frame.near);
             }
         }
+        self.add_displays(&mut frame, battle);
         if gone {
             frame.holes = if self.cockpit { Vec::new() } else { own_hole };
             return frame;
@@ -316,8 +349,156 @@ impl Scene {
         frame.fold = Fold { to, mouth, plane: journey.plane, gone: self.gone, pace: 1.0 - (-journey.since / 1.3).exp() };
     }
 
+    /// The hands follow the controls, and the head the turns of the ship.
+    fn move_body(&mut self, me: &Shown, dt: f32) {
+        let h = &self.hands;
+        let kick = if h.fire && me.works(Kind::Gun) { (self.seconds * 75.0).sin() * 0.05 } else { 0.0 };
+        let push = if h.brake { -0.25 } else { h.throttle + if h.boost { 0.35 } else { 0.0 } };
+        let wanted = [h.stick[0].clamp(-1.0, 1.0) + h.roll * 0.7, h.stick[1].clamp(-1.0, 1.0) + kick, push, h.roll];
+        for (now, to) in self.held.iter_mut().zip(wanted) {
+            *now += (to - *now) * (1.0 - (-16.0 * dt).exp());
+        }
+        let speed = (me.vel.length() / me.state.class.specs().speed).min(2.0);
+        let lean = vec3(-self.held[0] * 0.018, -self.held[1].abs() * 0.008, if h.brake { 0.03 } else { -0.022 * (speed - 1.0).max(0.0) });
+        self.head = self.head + (lean - self.head) * (1.0 - (-5.0 * dt).exp());
+    }
+
+    /// The player's fighter around them. The origin of the ship is at `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_cockpit(&self, frame: &mut Frame, at: Vec3, rot: Quat, team: Team, state: [f32; 2], broken: u32, alarm: f32) {
+        let light = team_light(team).map(|c| c * 0.8);
+        let layer = &mut frame.world;
+        layer.cockpit[0].push(ShipInstance {
+            place: arr(at, 1.0),
+            rot: [rot.x, rot.y, rot.z, rot.w],
+            tint: [light[0], light[1], light[2], 0.8],
+            state: [state[0], state[1], 0.0, broken as f32],
+        });
+        let mut piece = |mesh: usize, place: Vec3, turn: Quat| {
+            let r = rot * turn;
+            layer.cockpit[mesh].push(ShipInstance {
+                place: arr(at + rot.rotate(place), 1.0),
+                rot: [r.x, r.y, r.z, r.w],
+                tint: [light[0], light[1], light[2], -4.0 - alarm],
+                state: arr(place, 0.0),
+            });
+        };
+        let (across, along) = (vec3(1.0, 0.0, 0.0), Vec3::FORWARD);
+        piece(1, Vec3::ZERO, Quat::IDENTITY);
+        piece(2, cockpit::STICK, Quat::from_axis_angle(along, -self.held[0] * 0.28) * Quat::from_axis_angle(across, self.held[1] * 0.26));
+        piece(3, cockpit::THROTTLE, Quat::from_axis_angle(across, -0.30 + self.held[2] * 0.52));
+        // The globe: rings that turn faster and faster when the hole works.
+        let dead = parts(Class::Fighter, team).iter().enumerate().any(|(i, p)| p.kind == Kind::Drive && broken & 1 << i != 0);
+        let work = if dead { 0.0 } else { 1.0 - frame.fold.mouth.min(1.0) };
+        let turn = if dead { 0.4 } else { self.seconds * 0.9 + self.gone * 0.6 };
+        let globe = at + rot.rotate(cockpit::ORB);
+        for (size, axis) in [(0.036, vec3(0.0, 1.0, 0.0)), (0.026, vec3(1.0, 0.0, 0.0))] {
+            let r = rot * Quat::from_axis_angle(axis, turn * (0.05 / size)) * Quat::from_axis_angle(vec3(0.6, 0.0, 0.8), 0.7);
+            frame.world.rings.push(ShipInstance { place: arr(globe, size), rot: [r.x, r.y, r.z, r.w], tint: [light[0], light[1], light[2], 0.3 + work], state: [0.0, 0.0, 0.0, if dead { -1.0 } else { 0.0 }] });
+        }
+        if !dead {
+            let c = team_light(team).map(|c| (c + 0.15) * (0.7 + 2.5 * work));
+            frame.world.glows.push(Glow { from: arr(globe, 0.022 + 0.02 * work), to: arr(globe, 0.0), color: [c[0], c[1], c[2], 0.0] });
+        }
+    }
+
+    /// Warning lamps on the dashboard.
+    fn add_lamps(&self, frame: &mut Frame, battle: &Battle, me: &Shown, at: Vec3) {
+        let hunters = battle.hunters();
+        let weak = |kind: Kind| me.parts_of(kind).fold(1.0, f32::min);
+        let blink = |fast: bool| if (self.seconds * if fast { 9.0 } else { 3.0 }).sin() > 0.0 { 1.0 } else { 0.15 };
+        // How pressing each is, 0 to 1.
+        let state = |left: f32| if left < 0.34 { 1.0 } else if left < 0.67 { 0.5 } else { 0.0 };
+        let levels = [
+            if hunters.iter().any(|h| h.1) { 1.0 } else if hunters.is_empty() { 0.0 } else { 0.5 },
+            if me.exposure > 0.6 { 1.0 } else if me.exposure > 0.1 { 0.5 } else { 0.0 },
+            state(me.state.hull as f32 / 15.0),
+            state(weak(Kind::Engine)),
+            state(weak(Kind::Gun)),
+            state(weak(Kind::Drive)),
+        ];
+        for (place, level) in cockpit::LAMPS.into_iter().zip(levels).filter(|(_, l)| *l > 0.0) {
+            let p = at + me.rot.rotate(place + vec3(0.0, 0.008, -0.006));
+            let c = if level > 0.75 { [5.0, 0.35, 0.15] } else { [3.6, 1.7, 0.2] }.map(|c| c * blink(level > 0.75));
+            frame.world.glows.push(Glow { from: arr(p, 0.026), to: arr(p, 0.0), color: [c[0], c[1], c[2], 0.0] });
+        }
+    }
+
+    /// The holograms: displays in the air around the player's seat, or beside their
+    /// ship when they look at it from outside, then models of ships.
+    fn add_displays(&self, frame: &mut Frame, battle: &Battle) {
+        let Some(me) = battle.me().filter(|m| m.state.alive()) else { return };
+        let target = battle.alive_target(self.target);
+        let share = |s: &Shown| s.state.parts.map(|p| p as f32 / PART_LEVELS as f32);
+        frame.systems = [share(me), target.map_or([1.0; PARTS], share)];
+        let at = me.pos - self.camera.pos;
+        // A pane in front of someone whose eyes are at `eye`.
+        let mut hang = |what: Display, eye: Vec3, rot: Quat, [yaw, down, far, high]: [f32; 4], light: f32| {
+            let turn = |k: f32| rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), yaw * k) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), down * k);
+            // Turned only partly towards the eyes, its lines stay level on the screen.
+            let (to, r) = (turn(1.0), turn(0.12));
+            let which = 3 + Display::ALL.iter().position(|d| *d == what).unwrap_or(0);
+            frame.holos[which].push(ShipInstance { place: arr(eye + to.rotate(Vec3::FORWARD * far), high), rot: [r.x, r.y, r.z, r.w], tint: [1.0, 1.0, 1.0, light], state: [0.0; 4] });
+        };
+        let big = target.is_some_and(|t| t.state.class == Class::Frigate);
+        if !self.cockpit {
+            // Beside the ship, a little turned towards it.
+            let far = 10.0;
+            let half = (self.camera.fov * 0.5).tan() * far;
+            let mut beside = |what: Display, x: f32, y: f32, high: f32| {
+                let high = high * half;
+                let wide = high * what.aspect();
+                let place = vec3(x * (half * self.aspect - wide * 0.56 - 0.08 * half), y * (half - high * 0.5 - 0.05 * half), far);
+                let turn = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), x * 0.22);
+                let r = self.camera.rot * turn;
+                let which = 3 + Display::ALL.iter().position(|d| *d == what).unwrap_or(0);
+                let place = self.camera.rot.rotate(place);
+                frame.holos[which].push(ShipInstance { place: arr(place, high), rot: [r.x, r.y, r.z, r.w], tint: [1.0, 1.0, 1.0, 0.85], state: [0.0; 4] });
+            };
+            beside(if self.helm { Display::Systems } else { Display::Own }, -1.0, -1.0, 0.56);
+            beside(Display::Radar, 1.0, -1.0, 0.56);
+            beside(Display::Squad, -1.0, 1.0, 0.52);
+            if big {
+                beside(Display::Target, 1.0, 1.0, 0.52);
+            }
+            beside(Display::Strip, 0.0, -1.0, 0.12);
+            beside(Display::Banner, 0.0, 0.92, 0.20);
+            return;
+        }
+        if !self.helm {
+            let eye = at + me.rot.rotate(EYE);
+            hang(Display::Banner, eye, me.rot, [0.0, -0.27, 0.95, 0.085], 1.0);
+            hang(Display::Strip, eye, me.rot, [0.0, 0.088, 0.95, 0.066], 1.0);
+            if big {
+                hang(Display::Target, eye, me.rot, [0.41, -0.09, 0.95, 0.24], 0.8);
+            }
+            if let Some(t) = target {
+                let size = if big { 0.075 / 165.0 } else { 0.055 / 8.6 };
+                add_model(frame, t, 1, at + me.rot.rotate(cockpit::PROJECTOR + vec3(0.0, if big { 0.03 } else { 0.0 }, 0.0)), t.rot, size, 1.4);
+            }
+            return;
+        }
+        let ground = at + me.rot.rotate(floor(me.state.team));
+        let eye = ground + me.rot.rotate(bridge::EYE);
+        hang(Display::Systems, eye, me.rot, [-0.54, 0.215, 2.2, 0.76], 0.9);
+        hang(Display::Radar, eye, me.rot, [0.345, 0.225, 2.1, 0.62], 0.9);
+        hang(Display::Squad, eye, me.rot, [0.655, 0.205, 2.4, 0.72], 0.9);
+        hang(Display::Banner, eye, me.rot, [0.0, -0.36, 3.0, 0.32], 1.0);
+        hang(Display::Strip, eye, me.rot, [0.0, 0.425, 2.2, 0.13], 0.9);
+        if target.is_some() {
+            hang(Display::Target, eye, me.rot, [0.52, -0.13, 2.1, 0.60], 0.8);
+        }
+        // Over the projector, the ship turns slowly, with the light that carries it.
+        let table = ground + me.rot.rotate(vec3(0.0, bridge::FLOATS, bridge::TABLE));
+        let turn = me.rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), self.seconds * 0.22 + 1.1);
+        add_model(frame, me, 0, table, turn, 0.72 / 165.0, 1.0);
+        let low = table - me.rot.rotate(vec3(0.0, 0.58, 0.0));
+        frame.near.glows.push(Glow { from: arr(low, 0.55), to: arr(table, 0.0), color: [0.03, 0.11, 0.17, 0.0] });
+    }
+
     fn follow(&mut self, battle: &Battle, dt: f32) {
         let Some(me) = battle.me() else { return };
+        self.move_body(me, dt);
         if !me.state.alive() {
             // Stay and watch the explosion.
             return;
@@ -328,7 +509,7 @@ impl Scene {
             (true, false) => (vec3(0.0, 118.0, -345.0), 1.0),
             // On the bridge.
             (true, true) => (self.walk.map_or(frigate(me.state.team).bridge, |eye| floor(me.state.team) + eye), 1.0),
-            (false, true) => (vec3(0.0, 1.7, 2.0), 1.0),
+            (false, true) => (EYE + self.head, 1.0),
             (false, false) => (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-14.0 * dt).exp()),
         };
         // After a respawn, jump there at once.
@@ -511,15 +692,23 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
     }
 }
 
-/// The inside of a fighter, around the camera.
-fn add_cockpit(frame: &mut Frame, rot: Quat, team: Team) {
-    let light = team_light(team).map(|c| c * 0.8);
-    frame.world.cockpits.push(ShipInstance {
-        place: [0.0, 0.0, 0.0, 1.0],
-        rot: [rot.x, rot.y, rot.z, rot.w],
-        tint: [light[0], light[1], light[2], 0.08],
-        state: [0.0; 4],
-    });
+/// A ship as a hologram, its parts lit by how they are. `which` is its place in
+/// `Frame::systems`.
+fn add_model(frame: &mut Frame, s: &Shown, which: usize, at: Vec3, rot: Quat, size: f32, light: f32) {
+    let list = if s.state.class == Class::Frigate { s.state.team as usize } else { 2 };
+    frame.holos[list].push(ShipInstance { place: arr(at, size), rot: [rot.x, rot.y, rot.z, rot.w], tint: [1.0, 1.0, 1.0, light], state: [which as f32, s.state.hull as f32 / 15.0, 0.0, 0.0] });
+    // Guns are too small to see: each is a spark.
+    let blink = if (frame.seconds * 7.0).sin() > 0.0 { 1.0 } else { 0.2 };
+    for (part, left) in parts(s.state.class, s.state.team).iter().zip(frame.systems[which]) {
+        let wide = match part.kind {
+            Kind::Heavy => 7.0,
+            Kind::Flak => 3.6,
+            _ => continue,
+        } * size;
+        let c = if left <= 0.0 { [1.0 * blink, 0.06, 0.03] } else if left < 0.67 { [1.0, 0.5, 0.06] } else { [0.15, 0.7, 1.0] };
+        let p = at + rot.rotate(part.pos * size);
+        frame.near.glows.push(Glow { from: arr(p, wide * 1.6), to: arr(p, 0.0), color: [c[0] * light, c[1] * light, c[2] * light, 0.0] });
+    }
 }
 
 /// The frigate added last leaves out what `add_bridge` replaces.

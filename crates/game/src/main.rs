@@ -2,6 +2,7 @@
 
 mod battle;
 mod hud;
+mod instruments;
 mod mesh;
 mod pilot;
 mod render;
@@ -32,7 +33,7 @@ use battle::{Battle, Noise};
 use pilot::{Keys, Pilot};
 use hud::{Choice, Flight, Menu, Pause};
 use render::{Renderer, Ui};
-use scene::Scene;
+use scene::{Hands, Scene};
 use settings::Settings;
 use sound::Sounds;
 use squad::{Key, Leader};
@@ -521,6 +522,19 @@ impl App {
                 self.scene.helm = g.battle.at_helm();
                 self.scene.look = self.controls.pilot.look;
                 self.scene.walk = self.controls.walk.as_ref().map(Walker::eye);
+                let (c, k) = (&self.controls, &self.controls.keys);
+                self.scene.target = c.target;
+                if let Some(size) = self.screen.as_ref().map(|s| s.window.inner_size()) {
+                    self.scene.aspect = size.width as f32 / size.height.max(1) as f32;
+                }
+                self.scene.hands = Hands {
+                    stick: c.pilot.stick,
+                    roll: k.d as i32 as f32 - k.q as i32 as f32,
+                    throttle: c.pilot.throttle,
+                    boost: k.boost,
+                    brake: k.brake,
+                    fire: k.fire,
+                };
                 self.scene.zoomed = self.controls.keys.precise && !g.paused && self.controls.walk.is_none();
                 self.scene.build(&g.battle, dt)
             },
@@ -545,6 +559,7 @@ impl App {
         let Some(screen) = &mut self.screen else { return };
         let raw = screen.input.take_egui_input(&screen.window);
         let (mut choice, mut leave, mut resume) = (None, false, false);
+        let mut sheet = Vec::new();
         let (menu, settings, controls, scene) = (&mut self.menu, &mut self.settings, &self.controls, &self.scene);
         let game = &mut self.game;
         let out = screen.egui.run_ui(raw, |ui| {
@@ -554,7 +569,7 @@ impl App {
                 None => choice = hud::menu(ctx, menu, settings),
                 Some(g) if g.battle.me().is_none() => leave = hud::waiting(ctx),
                 Some(g) => {
-                    hud::flight(ctx, &Flight {
+                    let flight = Flight {
                         battle: &g.battle,
                         camera: &scene.camera,
                         pilot: &controls.pilot,
@@ -568,7 +583,9 @@ impl App {
                         leaving: controls.leaving.map(|held| held / HOLD_TO_LEAVE),
                         god: g.god,
                         camera_outside: !scene.cockpit,
-                    });
+                    };
+                    hud::flight(ctx, &flight);
+                    sheet = instruments::draw(ctx, &flight);
                     if g.paused {
                         match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), &mut g.god) {
                             Some(Pause::Resume) => resume = true,
@@ -582,6 +599,7 @@ impl App {
         screen.input.handle_platform_output(&screen.window, out.platform_output);
         let ui = Ui {
             shapes: screen.egui.tessellate(out.shapes, out.pixels_per_point),
+            sheet: screen.egui.tessellate(sheet, out.pixels_per_point),
             textures: out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };

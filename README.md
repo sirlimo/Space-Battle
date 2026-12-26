@@ -79,6 +79,20 @@ Les frégates de l'ordinateur se tirent aussi dessus à l'artillerie. L'hôte et
 font tourner les canons avec le même code (`crates/battle_core/src/guns.rs`) : seules la
 visée du capitaine et les salves passent par le réseau.
 
+## Interface dans le vaisseau
+
+Presque toutes les indications sont des objets du jeu, sans barres de vie ni icônes de vaisseaux. `instruments.rs`
+dessine tous les écrans sur une même feuille (`mesh/displays.rs`), que `scene::add_displays` montre :
+
+- dans le cockpit d'un chasseur (`mesh/cockpit.rs`), sur trois écrans (escouade, radar, intégrité), sur la vitre
+  (vitesse, gaz, trou noir) et par un hologramme de la cible. Le manche et la manette suivent les commandes,
+  des voyants s'allument et un petit globe tourne avec le trou noir ;
+- sur le pont d'une frégate, en hologrammes autour du siège d'amiral et au-dessus d'une table, où les pièces du
+  vaisseau prennent la couleur de leur état ;
+- en vue extérieure, sur des panneaux qui flottent à côté du vaisseau.
+
+`hud.rs` ne garde que ce qui sert à viser, les menus et les messages d'aide.
+
 ## Pièces destructibles
 
 `parts.rs` donne à chaque vaisseau ses pièces, avec leur place, leur taille et leur vie :

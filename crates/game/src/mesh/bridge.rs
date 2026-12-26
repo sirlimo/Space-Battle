@@ -16,6 +16,10 @@ pub const DOOR: [f32; 2] = [0.0, -10.0];
 /// they start and end, and their height.
 const DAIS: f32 = 0.9;
 const TIERS: [(f32, f32, f32, f32); 3] = [(0.95, -3.7, -1.5, DAIS), (1.3, -4.05, -1.15, 0.6), (1.6, -4.4, -0.8, 0.3)];
+/// The projector in front of the admiral: where on the walkway, and how high its
+/// hologram floats.
+pub const TABLE: f32 = 0.75;
+pub const FLOATS: f32 = 1.34;
 /// Depth of the pits.
 const PIT: f32 = -1.6;
 
@@ -70,9 +74,19 @@ pub fn floor_at(x: f32, z: f32) -> Option<f32> {
     Some((PIT + 0.27 * step).min(0.0))
 }
 
+/// The nearest place beside the projector for someone who would walk into it.
+pub fn around_table([x, z]: [f32; 2], room: f32) -> [f32; 2] {
+    // Whoever walks straight at it goes round by the right.
+    let x = if x.abs() < 0.01 { 0.01 } else { x };
+    let far = x.hypot(z - TABLE);
+    let out = (0.551 + room).max(far) / far;
+    [x * out, TABLE + (z - TABLE) * out]
+}
+
 /// Is a console within `room` of there, for someone on a floor this high?
 pub fn desk_at(x: f32, z: f32, room: f32, floor: f32) -> bool {
-    floor < -1.0 && ROWS.iter().any(|row| (row + 0.5 - room..row + 1.15 + room).contains(&z) && [3.3, 5.6].iter().any(|c| (x.abs() - c).abs() < 0.98 + room))
+    let table = floor > -0.1 && floor < 0.1 && x.hypot(z - TABLE) < 0.55 + room;
+    table || floor < -1.0 && ROWS.iter().any(|row| (row + 0.5 - room..row + 1.15 + room).contains(&z) && [3.3, 5.6].iter().any(|c| (x.abs() - c).abs() < 0.98 + room))
 }
 
 pub fn crew() -> Vec<Sailor> {
@@ -302,6 +316,12 @@ fn room() -> Vec<Vertex> {
         let post = |y: f32, z: f32| vec![vec3(x - 0.13, y, z - 0.16), vec3(x + 0.13, y, z - 0.16), vec3(x + 0.13, y, z + 0.16), vec3(x - 0.13, y, z + 0.16)];
         b.loft(&[post(0.3, 10.6), post(6.9, 9.1)], WALL, Paint::Plain);
     }
+    // The projector.
+    let ring = |y: f32, r: f32| disc(vec3(0.0, y, TABLE), r);
+    b.loft(&[ring(0.0, 0.50), ring(0.10, 0.42), ring(0.52, 0.30), ring(0.66, 0.52)], TRIM, Paint::Plain);
+    b.loft(&[ring(0.66, 0.55), ring(0.74, 0.55)], FLOOR, Paint::Plain);
+    b.loft(&[ring(0.735, 0.50), ring(0.745, 0.50)], CYAN.map(|c| c * 0.35), Paint::Light);
+    b.loft(&[ring(0.74, 0.44), ring(0.75, 0.44)], FLOOR, Paint::Plain);
     // Consoles in the pits, one long desk for each row.
     b.both_sides(|b, s| {
         for (i, z) in ROWS.into_iter().enumerate() {

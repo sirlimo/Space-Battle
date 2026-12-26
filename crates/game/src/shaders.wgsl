@@ -15,6 +15,11 @@ struct Scene {
     unused: vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
+// How much is left of each part of two ships, for their holograms.
+@group(0) @binding(5) var<uniform> systems: array<vec4f, 12>;
+// What the displays show, see `instruments.rs`.
+@group(0) @binding(6) var sheet: texture_2d<f32>;
+@group(0) @binding(7) var sheet_smooth: sampler;
 
 const PI = 3.14159265;
 
@@ -106,6 +111,7 @@ struct ShipOut {
     @location(8) @interpolate(flat) lit: vec3f,
     @location(9) @interpolate(flat) wrecked: f32,
     @location(10) bare: vec3f, // the normal as in the mesh
+    @location(11) @interpolate(flat) part: f32,
 }
 
 @vertex
@@ -123,6 +129,7 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
         o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
         return o;
     }
+    o.part = f32(part);
     o.wrecked = f32(lost);
     o.bare = normal;
     o.at = turn(s.rot, pos * abs(s.place.w)) + s.place.xyz;
@@ -187,7 +194,67 @@ fn indoors(i: ShipOut) -> vec3f {
 @fragment
 fn ship_fragment(i: ShipOut) -> @location(0) vec4f { return painted(i); }
 
+fn displayed(uv: vec3f) -> vec3f { return pow(textureSampleLevel(sheet, sheet_smooth, uv.xy, 0.0).rgb, vec3f(2.2)); }
+
+// Inside a fighter. `power` is -4, less when all goes wrong.
+fn cabin(i: ShipOut) -> vec3f {
+    let alarm = clamp(-i.power - 4.0, 0.0, 1.0);
+    let t = scene.lens.w;
+    if i.kind == 6.0 {
+        let line = 0.92 + 0.08 * sin(i.color.y * 1024.0 * 1.6);
+        let noise_ = 1.0 - 0.8 * alarm * step(0.86, hash(vec3f(floor(t * 14.0), floor(i.color.y * 40.0), 2.0)).x);
+        return vec3f(0.003, 0.006, 0.010) + displayed(i.color) * 1.9 * line * noise_;
+    }
+    if i.kind == 3.0 { return i.color * 1.6; }
+    let p = i.local + i.state.xyz;
+    let n = normalize(i.bare);
+    // The sun comes through the canopy, and does not reach the floor.
+    let open = smoothstep(0.55, 1.12, p.y);
+    var light = vec3f(0.16, 0.20, 0.28) * (0.65 + 0.35 * n.y) * (0.35 + 0.65 * open);
+    light += vec3f(1.0, 0.92, 0.80) * max(dot(normalize(i.normal), scene.sun.xyz), 0.0) * open * 1.5;
+    // Light of the screens.
+    let to = vec3f(clamp(p.x, -0.35, 0.35), 0.96, 0.72) - p;
+    let far = length(to);
+    light += vec3f(0.20, 0.65, 1.0) * max(dot(n, to / max(far, 0.01)) * 0.8 + 0.2, 0.0) * 0.16 / (far * far * 4.0 + 0.15);
+    light += vec3f(1.0, 0.08, 0.04) * alarm * (0.5 + 0.5 * sin(t * 7.0)) * (0.5 + 0.5 * n.y);
+    // Light of the other place, from ahead.
+    light += vec3f(0.55, 0.60, 1.3) * scene.beyond.x * max(0.35 * n.y - 0.6 * n.z + 0.25, 0.0) * open;
+    let eye = normalize(-i.at);
+    let shine = pow(max(dot(reflect(-scene.sun.xyz, normalize(i.normal)), eye), 0.0), 20.0) * open;
+    return i.color * light * 1.5 + vec3f(1.0, 0.95, 0.85) * shine * 0.10;
+}
+
+// Light in the air: a display, or a ship whose parts tell how they are.
+@fragment
+fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
+    let t = scene.lens.w;
+    let ripple = 0.90 + 0.10 * sin(i.clip.y * 1.4 - t * 5.0);
+    let flicker = 0.96 + 0.04 * sin(t * 31.0) * sin(t * 17.0);
+    if i.kind == 6.0 {
+        // It also dims what is behind, or nothing could be read over a planet.
+        let shade = textureSampleLevel(sheet, sheet_smooth, i.color.xy, 0.0).a;
+        return vec4f(displayed(i.color) * 1.5 * i.power * ripple * flicker, shade * 0.76);
+    }
+    let n = normalize(i.normal);
+    let rim = 1.0 - abs(dot(n, normalize(i.at)));
+    let shape = 0.05 + 0.40 * rim * rim + 0.08 * max(n.y, 0.0);
+    var left = i.state.y;
+    var strength = 1.0;
+    let part = u32(i.part);
+    if part > 0u && part <= 24u {
+        let k = u32(i.state.x) * 24u + part - 1u;
+        left = systems[k / 4u][k % 4u];
+        strength = select(2.2, 1.4 + 1.4 * step(0.0, sin(t * 7.0)), left < 0.34);
+    }
+    var c = mix(vec3f(1.0, 0.45, 0.05), vec3f(0.12, 0.62, 1.0), smoothstep(0.45, 0.75, left));
+    c = mix(vec3f(1.0, 0.06, 0.03), c, smoothstep(0.05, 0.36, left));
+    return vec4f(c * shape * strength * i.power * ripple * flicker, 0.0);
+}
+
 fn painted(i: ShipOut) -> vec4f {
+    if i.power < -3.5 {
+        return vec4f(cabin(i), nearness(i.at));
+    }
     if i.power < -0.5 {
         return vec4f(indoors(i), nearness(i.at));
     }
