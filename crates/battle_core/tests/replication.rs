@@ -1,26 +1,37 @@
 use battle_core::bits::{BitReader, BitWriter};
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
+use battle_core::parts::{PARTS, ZONES, parts};
 use battle_core::protocol::{ClientPacket, InputQueue, Own};
 use battle_core::server::Replicator;
-use battle_core::sim::{Body, Class, Flight, Input, Team, World};
-use battle_core::state::NetState;
+use battle_core::sim::{Body, Class, Flight, Input, Squad, Task, Team, World};
+use battle_core::state::{Fold, NetState, Pilot, pack_dir};
 
 const TICKS_PER_SEND: u32 = 3;
 
-fn random_state(r: &mut Rng) -> NetState {
-    let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
-    let hp = [r.next_u32() as u8 & 15, r.next_u32() as u8 & 15, r.next_u32() as u8 & 15];
-    NetState::new(
-        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), spin: Vec3::ZERO, charge: 0.0 }, hp,
-        r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
-        Class::Fighter, Team::Red, false,
-    )
+fn some_parts(r: &mut Rng, class: Class) -> [u8; PARTS] {
+    let count = parts(class, Team::Red).len();
+    std::array::from_fn(|i| if i < count { r.next_u32() as u8 & 7 } else { 0 })
 }
 
-fn own(w: &World, ship: usize, input_done: u32) -> Own {
-    let s = &w.ships[ship];
-    Own { ship: ship as u16, input_done, body: s.body, engine_share: s.engine_share(), kills: s.kills, score: w.score }
+fn some_zones(r: &mut Rng) -> [u8; ZONES] {
+    std::array::from_fn(|_| r.next_u32() as u8 & 7)
+}
+
+fn random_state(r: &mut Rng) -> NetState {
+    let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) };
+    let hull = r.next_u32() as u8 & 15;
+    let class = if r.unit() < 0.5 { Class::Fighter } else { Class::Frigate };
+    let (volleys, salvo, gun) = if class == Class::Frigate { (r.next_u32() as u8 & 7, r.next_u32() as u8 & 15, pack_dir(r.in_box(1.0))) } else { (0, 0, [0; 3]) };
+    let state = NetState::new(
+        &Body { pos: r.in_box(16_000.0), vel: r.in_box(500.0), rot: q.normalized(), ..Body::default() }, hull, some_parts(r, class),
+        r.next_u32() as u8, r.next_u32() as u8, r.next_u32() as u16 & 1023,
+        class, Team::Red, [Pilot::Computer, Pilot::Wingman, Pilot::Human][r.next_u32() as usize % 3],
+    );
+    let shield = if class == Class::Frigate { r.next_u32() as u8 & 15 } else { 0 };
+    let fold = (class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
+    let zones = if class == Class::Frigate { some_zones(r) } else { state.zones };
+    NetState { volleys, salvo, gun, shield, fold, zones, ..state }
 }
 
 #[test]
@@ -47,7 +58,7 @@ fn rotation_survives_packing() {
     let mut r = Rng::new(2);
     for _ in 0..2000 {
         let q = Quat { x: r.range(-1.0, 1.0), y: r.range(-1.0, 1.0), z: r.range(-1.0, 1.0), w: r.range(-1.0, 1.0) }.normalized();
-        let s = NetState::new(&Body { rot: q, ..Body::default() }, [15; 3], 0, 0, 0, Class::Fighter, Team::Blue, false);
+        let s = NetState::new(&Body { rot: q, ..Body::default() }, 15, [7; PARTS], 0, 0, 0, Class::Fighter, Team::Blue, Pilot::Computer);
         let gap = q.rotate(Vec3::FORWARD) - s.rotation().rotate(Vec3::FORWARD);
         assert!(gap.length() < 0.005, "{q:?} became {:?}", s.rotation());
     }
@@ -59,11 +70,16 @@ fn states_round_trip_against_any_base() {
     for i in 0..5000 {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
+        (s.class, s.volleys, s.salvo, s.gun, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.shield); // a ship never changes class
+        s.parts = some_parts(&mut r, base.class);
+        s.zones = if base.class == Class::Frigate { some_zones(&mut r) } else { base.zones };
+        s.fold = (base.class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
         if i % 2 == 0 {
             // A plausible small change.
             s = base;
             s.pos[0] = (s.pos[0] + 7).min(500_000);
             s.vel[1] = (s.vel[1] - 100).max(-8000);
+            s.parts[1] = (s.parts[1] + 1) & 7;
             s.rot[2] = (s.rot[2] + 3).min(1023);
         }
         for b in [None, Some(&base)] {
@@ -73,6 +89,16 @@ fn states_round_trip_against_any_base() {
             assert_eq!(NetState::read(&mut BitReader::new(&bytes), b), Some(s));
         }
     }
+}
+
+#[test]
+fn orders_reach_the_host() {
+    let mut squad = Squad { armed: false, tasks: [Task::Attack(7), Task::Cover, Task::Engage, Task::Formation], ..Squad::default() };
+    (squad.locks[0], squad.locks[2]) = (7, 1000);
+    let now = Input { squad, target: 9, helm: true, warp: true, fold: Some([-4095, 12, 4095]), gun: pack_dir(Vec3::FORWARD), flight: Flight::Agile, ..Input::default() };
+    let before = Input { squad: Squad::default(), helm: false, fold: None, gun: [0; 3], ..now };
+    let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [now, now, before, before] };
+    assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
 }
 
 /// With a third of packets lost and others late, the client never fails to
@@ -85,13 +111,13 @@ fn heavy_loss_never_corrupts() {
     let mut client = ClientView::default();
     let mut late: Vec<Vec<u8>> = Vec::new();
     let mut truth = vec![Vec::new()];
-    let mut checked = 0;
+    let (mut checked, mut wrecks) = (0, 0);
     for _ in 0..60 * 60 {
         world.step();
         let mut now = Vec::new();
         world.net_states(&mut now);
         if world.tick.is_multiple_of(TICKS_PER_SEND) {
-            let packet = host.build(world.tick, &now, &own(&world, 0, 0));
+            let packet = host.build(world.tick, &now, &world.wrecks, &Own::of(&world, 0, 0));
             assert!(packet.len() <= 700);
             truth.push(now);
             match r.next_u32() % 6 {
@@ -108,6 +134,11 @@ fn heavy_loss_never_corrupts() {
                 client.input(Input::default());
                 host.receive(&client.build());
             }
+            // Wrecks arrive a little late, but all of them do.
+            for w in world.wrecks.iter().filter(|w| w.born + 180 < client.tick) {
+                assert!(client.wrecks().contains(w), "{} from {} at {}", w.serial, w.born, world.tick);
+                wrecks += 1;
+            }
             for id in 0..client.ship_slots() {
                 if let Some((t, s)) = client.known(id) {
                     assert_eq!(*s, truth[(t / TICKS_PER_SEND) as usize][id]);
@@ -116,7 +147,7 @@ fn heavy_loss_never_corrupts() {
             }
         }
     }
-    assert!(checked > 50_000);
+    assert!(checked > 50_000 && wrecks > 100);
 }
 
 #[test]
@@ -137,7 +168,7 @@ fn garbage_is_refused_without_a_crash() {
     for _ in 0..2000 {
         world.step();
         world.net_states(&mut states);
-        let mut p = host.build(world.tick, &states, &own(&world, 0, 0));
+        let mut p = host.build(world.tick, &states, &world.wrecks, &Own::of(&world, 0, 0));
         client.input(Input::default());
         let mut ack = client.build();
         host.receive(&ack);
@@ -171,7 +202,7 @@ fn own_ship_is_predicted_exactly() {
             let (_, p): (u32, Vec<u8>) = to_client.remove(0);
             client.receive(&p).unwrap();
         }
-        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, flight: Flight::ALL[(n / 200) as usize % 5], brake: n % 150 < 50, slide: [90, 0, -40], ..Input::default() };
+        let input = Input { pitch: (r.next_u32() % 200) as i8, yaw: 90, roll: (n % 90) as i8 - 45, throttle: 200, boost: n % 300 < 60, flight: if n / 200 % 2 == 0 { Flight::Agile } else { Flight::Plane }, brake: n % 150 < 50, ..Input::default() };
         client.input(input);
         if client.own().is_some_and(|o| o.input_done > 0) {
             let p = client.predict().unwrap();
@@ -200,7 +231,7 @@ fn own_ship_is_predicted_exactly() {
         }
         world.net_states(&mut states);
         if world.tick.is_multiple_of(2) {
-            to_client.push((n + DELAY, host.build(world.tick, &states, &own(&world, 0, queue.done))));
+            to_client.push((n + DELAY, host.build(world.tick, &states, &world.wrecks, &Own::of(&world, 0, queue.done))));
         }
     }
     assert!(checked > 2500, "exact only {checked} times");

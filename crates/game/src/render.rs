@@ -4,10 +4,15 @@
 use std::sync::Arc;
 
 use battle_core::math::{Quat, Vec3, vec3};
+use battle_core::parts::PARTS;
+use battle_core::sim::Team;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::mesh::frigates::frigate;
+use crate::mesh::pieces::MESHES as PIECES;
+use crate::mesh::displays::{Display, SHEET};
 use crate::mesh::{self, Vertex};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -15,7 +20,11 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 const BLOOM_LEVELS: usize = 5;
 const NEAR: f32 = 0.5;
+const SHEET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Also in `Holes`.
+const HOLES: usize = 24;
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub pos: Vec3,
     pub rot: Quat,
@@ -36,12 +45,47 @@ impl Camera {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct ShipInstance {
     pub place: [f32; 4],
     pub rot: [f32; 4],
     pub tint: [f32; 4],
     pub state: [f32; 4],
+    /// For the hull of a frigate, see `Ship` in the shaders.
+    pub hull: [f32; 4],
+}
+
+/// A black hole. Light bends around it, see `lens` in the shaders.
+#[derive(Clone, Copy)]
+pub struct Hole {
+    /// From the camera.
+    pub at: Vec3,
+    /// Of its shadow.
+    pub radius: f32,
+    /// What turns around the hole is flat across this.
+    pub axis: Vec3,
+    pub side: Vec3,
+    /// How bright the matter turning around it is, 0 for none.
+    pub disc: f32,
+    pub ring: f32,
+    /// It bends light this far from it at most, in metres.
+    pub reach: f32,
+    pub color: [f32; 3],
+}
+
+/// Space folded around a ship: a ball in which everything seen is drawn in
+/// towards the middle. Or a ripple of it, which only shakes what it passes.
+#[derive(Clone, Copy)]
+pub struct Bubble {
+    /// From the camera.
+    pub at: Vec3,
+    pub radius: f32,
+    /// How far things are drawn in, 0 to 1. For a ripple, how strong it is.
+    pub pinch: f32,
+    /// Light of its edge.
+    pub glow: f32,
+    pub color: [f32; 3],
+    pub ripple: bool,
 }
 
 #[repr(C)]
@@ -52,21 +96,76 @@ pub struct Glow {
     pub color: [f32; 4],
 }
 
-/// Everything to draw. Positions are relative to the camera.
+/// Things to draw together. Positions are relative to the camera.
+#[derive(Default)]
+pub struct Layer {
+    pub fighters: Vec<ShipInstance>,
+    /// Of each team.
+    pub frigates: [Vec<ShipInstance>; 2],
+    /// The player's fighter from inside, in the order of `mesh::cockpit::meshes`.
+    pub cockpit: [Vec<ShipInstance>; 4],
+    /// The bridge of a frigate around the camera and its crew, in the order of
+    /// `mesh::bridge::meshes`.
+    pub bridge: [Vec<ShipInstance>; 7],
+    /// Parts of turrets, in the order of `mesh::turrets`.
+    pub turrets: [Vec<ShipInstance>; 4],
+    /// Around the black holes of frigates, see `mesh::core_ring`.
+    pub rings: Vec<ShipInstance>,
+    /// Of ships that have broken up, in the order of `mesh::pieces::all`.
+    pub pieces: [Vec<ShipInstance>; PIECES],
+    pub glows: Vec<Glow>,
+}
+
+/// The world as seen through folded space, see `bend` in the shaders.
+#[derive(Clone, Copy)]
+pub struct Fold {
+    /// All of it draws in towards this direction.
+    pub to: Vec3,
+    /// See `battle::Journey`.
+    pub mouth: f32,
+    pub plane: f32,
+    /// How far the player has gone in the other place, and how fast they go there,
+    /// 0 to 1.
+    pub gone: f32,
+    pub pace: f32,
+}
+
+impl Default for Fold {
+    fn default() -> Fold {
+        Fold { to: Vec3::FORWARD, mouth: 1.0, plane: 0.0, gone: 0.0, pace: 0.0 }
+    }
+}
+
+/// Everything to draw.
 #[derive(Default)]
 pub struct Frame {
-    pub fighters: Vec<ShipInstance>,
-    pub frigates: Vec<ShipInstance>,
-    /// The inside of the player's ship, around the camera.
-    pub cockpits: Vec<ShipInstance>,
-    pub glows: Vec<Glow>,
+    pub world: Layer,
+    /// What is around the player, whatever happens to space outside: it comes
+    /// before all the rest, and nothing bends it.
+    pub near: Layer,
+    pub fold: Fold,
+    /// Holograms, over what is near: frigates of each team, fighters, then each
+    /// `Display`. `tint` is their colour and how bright they are. A ship says in
+    /// `state` which of `systems` it shows, then how much of its hull is left.
+    pub holos: [Vec<ShipInstance>; HOLOS],
+    /// How much is left of each part, for two ships.
+    pub systems: [[f32; PARTS]; 2],
+    /// The shield of a frigate where something hits it: `tint` is its colour
+    /// and how fresh the hit is, `state` where it is and how far it spreads.
+    pub shields: [Vec<ShipInstance>; 2],
+    pub holes: Vec<Hole>,
+    pub bubbles: Vec<Bubble>,
     /// 0 to 1: how red the edges of the screen are.
     pub hurt: f32,
     pub seconds: f32,
 }
 
+pub const HOLOS: usize = 3 + Display::ALL.len();
+
 pub struct Ui {
     pub shapes: Vec<egui::ClippedPrimitive>,
+    /// The sheet of `mesh::displays`; empty to leave it as it is.
+    pub sheet: Vec<egui::ClippedPrimitive>,
     pub textures: egui::TexturesDelta,
     pub pixels_per_point: f32,
 }
@@ -79,12 +178,14 @@ struct Mesh {
 /// A buffer that is made larger when needed.
 struct Instances {
     buffer: wgpu::Buffer,
+    /// Those of the world come first, then the near ones.
+    world: u32,
     len: u32,
 }
 
 impl Instances {
     fn new(device: &wgpu::Device) -> Instances {
-        Instances { buffer: Self::allocate(device, 4096), len: 0 }
+        Instances { buffer: Self::allocate(device, 4096), world: 0, len: 0 }
     }
     fn allocate(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -94,13 +195,18 @@ impl Instances {
             mapped_at_creation: false,
         })
     }
-    fn fill<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T]) {
-        let bytes: &[u8] = bytemuck::cast_slice(items);
-        if bytes.len() as u64 > self.buffer.size() {
-            self.buffer = Self::allocate(device, (bytes.len() as u64).next_power_of_two());
+    fn fill<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &[T], near: &[T]) {
+        let (first, then): (&[u8], &[u8]) = (bytemuck::cast_slice(world), bytemuck::cast_slice(near));
+        let size = (first.len() + then.len()) as u64;
+        if size > self.buffer.size() {
+            self.buffer = Self::allocate(device, size.next_power_of_two());
         }
-        queue.write_buffer(&self.buffer, 0, bytes);
-        self.len = items.len() as u32;
+        queue.write_buffer(&self.buffer, 0, first);
+        queue.write_buffer(&self.buffer, first.len() as u64, then);
+        (self.world, self.len) = (world.len() as u32, (world.len() + near.len()) as u32);
+    }
+    fn of(&self, near: bool) -> std::ops::Range<u32> {
+        if near { self.world..self.len } else { 0..self.world }
     }
 }
 
@@ -108,6 +214,12 @@ impl Instances {
 struct Targets {
     color: wgpu::TextureView,
     resolved: wgpu::TextureView,
+    /// The scene once black holes have bent its light.
+    bent: wgpu::TextureView,
+    lens: wgpu::BindGroup,
+    /// What is near, alone, and how much of each point it covers.
+    near: wgpu::TextureView,
+    near_input: wgpu::BindGroup,
     depth: wgpu::TextureView,
     bloom: Vec<wgpu::TextureView>,
     /// Reads the scene, then each bloom level; the last one is for `finish`.
@@ -120,33 +232,58 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    scene_buffer: wgpu::Buffer,
-    scene_group: wgpu::BindGroup,
+    /// For the world, then for what is near.
+    scenes: [(wgpu::Buffer, wgpu::BindGroup); 2],
     effect_buffer: wgpu::Buffer,
+    holes_buffer: wgpu::Buffer,
     post_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     sky: wgpu::RenderPipeline,
     ships: wgpu::RenderPipeline,
+    near_ships: wgpu::RenderPipeline,
+    overlay: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
+    shield_glow: wgpu::RenderPipeline,
+    lens: wgpu::RenderPipeline,
     first_down: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
     targets: Targets,
     fighter: Mesh,
-    frigate: Mesh,
-    cockpit: Mesh,
+    cockpit: [(Mesh, Instances); 4],
+    holo: wgpu::RenderPipeline,
+    holos: [Instances; HOLOS],
+    panes: [Mesh; Display::ALL.len()],
+    systems: wgpu::Buffer,
+    sheet: wgpu::TextureView,
+    sheet_painter: egui_wgpu::Renderer,
     fighter_instances: Instances,
-    frigate_instances: Instances,
-    cockpit_instances: Instances,
+    /// Of each team, with their shields after them.
+    frigates: [(Mesh, Instances); 2],
+    shields: [(Mesh, Instances); 2],
+    bridge: [(Mesh, Instances); 7],
+    turrets: [(Mesh, Instances); 4],
+    rings: (Mesh, Instances),
+    pieces: [(Mesh, Instances); PIECES],
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
     pub card: String,
+    /// The last picture drawn, for films.
+    #[cfg(feature = "film")]
+    pub picture: Vec<u8>,
 }
+
+/// For colours already multiplied by how much they cover.
+const OVER: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+    alpha: wgpu::BlendComponent::OVER,
+};
 
 const ADD: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-    alpha: wgpu::BlendComponent::REPLACE,
+    // Light has no distance of its own, see `lens`.
+    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
 };
 
 pub fn sun() -> Vec3 {
@@ -216,6 +353,11 @@ impl Renderer {
             .ok_or("cette carte graphique ne peut pas afficher dans la fenêtre")?;
         config.format = format;
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        #[cfg(feature = "film")]
+        {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+            config.present_mode = wgpu::PresentMode::AutoNoVsync;
+        }
         surface.configure(&device, &config);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -238,19 +380,24 @@ impl Renderer {
             },
             count: None,
         };
-        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene"), entries: &[uniform(0)] });
+        let sampling = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene"),
+            entries: &[uniform(0), uniform(5), picture(6), sampling(7)],
+        });
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post"),
             entries: &[
                 picture(0),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                sampling(1),
                 picture(2),
                 uniform(3),
+                uniform(4),
             ],
         });
         let buffer = |size| {
@@ -261,12 +408,39 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         };
-        let scene_buffer = buffer(80);
         let effect_buffer = buffer(16);
-        let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene"),
-            layout: &scene_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scene_buffer.as_entire_binding() }],
+        let holes_buffer = buffer(16 + 64 * HOLES as u64);
+        let systems = buffer(8 * PARTS as u64);
+        let sheet = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("sheet"),
+                size: wgpu::Extent3d { width: SHEET[0] as u32, height: SHEET[1] as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHEET_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let scenes = [(); 2].map(|_| {
+            let scene = buffer(128);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene"),
+                layout: &scene_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: scene.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: systems.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sheet) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            });
+            (scene, group)
         });
 
         let layout = |group: &wgpu::BindGroupLayout| {
@@ -281,7 +455,7 @@ impl Renderer {
         let ship_instance = wgpu::VertexBufferLayout {
             array_stride: size_of::<ShipInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4],
         };
         let glow_instance = wgpu::VertexBufferLayout {
             array_stride: size_of::<Glow>() as u64,
@@ -327,14 +501,27 @@ impl Renderer {
         };
         let post = |fragment, format, blend| pipeline(Look { vertex: "full_vertex", fragment, buffers: &[], format, blend, strip: false, depth: None });
         let sky = pipeline(Look { vertex: "sky_vertex", fragment: "sky_fragment", buffers: &[], format: HDR, blend: None, strip: false, depth: Some(false) });
-        let ships = pipeline(Look {
-            vertex: "ship_vertex",
-            fragment: "ship_fragment",
-            buffers: &[Some(mesh_vertex), Some(ship_instance)],
-            format: HDR,
-            blend: None,
-            strip: false,
-            depth: Some(true),
+        let [ships, near_ships] = ["ship_fragment", "near_fragment"].map(|fragment| {
+            pipeline(Look {
+                vertex: "ship_vertex",
+                fragment,
+                buffers: &[Some(mesh_vertex.clone()), Some(ship_instance.clone())],
+                format: HDR,
+                blend: None,
+                strip: false,
+                depth: Some(true),
+            })
+        });
+        let [shield_glow, holo] = [("shield_fragment", ADD), ("holo_fragment", OVER)].map(|(fragment, blend)| {
+            pipeline(Look {
+                vertex: "ship_vertex",
+                fragment,
+                buffers: &[Some(mesh_vertex.clone()), Some(ship_instance.clone())],
+                format: HDR,
+                blend: Some(blend),
+                strip: false,
+                depth: Some(false),
+            })
         });
         let glow = pipeline(Look {
             vertex: "glow_vertex",
@@ -345,16 +532,13 @@ impl Renderer {
             strip: true,
             depth: Some(false),
         });
+        let lens = post("lens", HDR, None);
+        let overlay = post("overlay", HDR, Some(OVER));
         let first_down = post("first_down", HDR, None);
         let down = post("down", HDR, None);
         let up = post("up", HDR, Some(ADD));
         let finish = post("finish", format, None);
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let make_mesh = |v: Vec<Vertex>| Mesh {
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -363,16 +547,28 @@ impl Renderer {
             }),
             count: v.len() as u32,
         };
-        let (fighter, frigate, cockpit) = (make_mesh(mesh::fighter()), make_mesh(mesh::frigate()), make_mesh(mesh::cockpit()));
-        let targets = Targets::new(&device, &post_layout, &sampler, &effect_buffer, config.width, config.height);
+        let fighter = make_mesh(mesh::fighter());
+        const TEAMS: [Team; 2] = [Team::Blue, Team::Red];
+        let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
             fighter_instances: Instances::new(&device),
-            frigate_instances: Instances::new(&device),
-            cockpit_instances: Instances::new(&device),
+            frigates: TEAMS.map(|t| (make_mesh(frigate(t).hull.clone()), Instances::new(&device))),
+            shields: TEAMS.map(|t| (make_mesh(mesh::Shield::new(t).mesh()), Instances::new(&device))),
+            cockpit: mesh::cockpit::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
+            holos: std::array::from_fn(|_| Instances::new(&device)),
+            panes: Display::ALL.map(|d| make_mesh(d.pane())),
+            sheet_painter: egui_wgpu::Renderer::new(&device, SHEET_FORMAT, Default::default()),
+            holo, systems, sheet,
+            rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
+            pieces: mesh::pieces::all().map(|m| (make_mesh(m), Instances::new(&device))),
+            bridge: mesh::bridge::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
+            turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
-            surface, device, queue, config, scene_buffer, scene_group, effect_buffer, post_layout, sampler,
-            sky, ships, glow, first_down, down, up, finish, targets, fighter, frigate, cockpit, egui, card,
+            surface, device, queue, config, scenes, effect_buffer, holes_buffer, post_layout, sampler,
+            sky, ships, near_ships, overlay, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, egui, card,
+            #[cfg(feature = "film")]
+            picture: Vec::new(),
         })
     }
 
@@ -386,18 +582,78 @@ impl Renderer {
         }
         (self.config.width, self.config.height) = (width, height);
         self.surface.configure(&self.device, &self.config);
-        self.targets = Targets::new(&self.device, &self.post_layout, &self.sampler, &self.effect_buffer, width, height);
+        self.targets = Targets::new(&self.device, &self.post_layout, &self.sampler, [&self.effect_buffer, &self.holes_buffer], width, height);
     }
 
+    /// Copies the picture back from the graphics card: rows of blue, green, red, alpha.
+    #[cfg(feature = "film")]
+    fn grab(&mut self, texture: &wgpu::Texture) {
+        let (w, h) = (self.config.width, self.config.height);
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("picture"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("picture lost"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("picture lost");
+        self.picture.clear();
+        let data = buffer.slice(..).get_mapped_range().expect("picture lost");
+        for line in data.chunks(row as usize) {
+            self.picture.extend_from_slice(&line[..(w * 4) as usize]);
+        }
+    }
     pub fn draw(&mut self, camera: &Camera, frame: &Frame, ui: Ui) {
         for (id, deltas) in &ui.textures.set {
             for delta in deltas {
                 self.egui.update_texture(&self.device, &self.queue, *id, delta);
+                self.sheet_painter.update_texture(&self.device, &self.queue, *id, delta);
             }
         }
         self.present(camera, frame, &ui);
         for id in &ui.textures.free {
             self.egui.free_texture(id);
+            self.sheet_painter.free_texture(id);
+        }
+    }
+
+    fn meshes(&self) -> impl Iterator<Item = (&Mesh, &Instances)> {
+        let one = [(&self.fighter, &self.fighter_instances)];
+        one.into_iter().chain(self.cockpit.iter().chain(&self.frigates).chain(&self.turrets).chain(&self.bridge).chain(&self.pieces).chain([&self.rings]).map(|(m, l)| (m, l)))
+    }
+
+    fn draw_ships(&self, pass: &mut wgpu::RenderPass, near: bool) {
+        for (mesh, list) in self.meshes().filter(|(_, l)| !l.of(near).is_empty()) {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, list.buffer.slice(..));
+            pass.draw(0..mesh.count, list.of(near));
+        }
+    }
+
+    fn draw_holos(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_pipeline(&self.holo);
+        let meshes = self.frigates.iter().map(|f| &f.0).chain([&self.fighter]).chain(&self.panes);
+        for (mesh, list) in meshes.zip(&self.holos).filter(|(_, l)| l.len > 0) {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, list.buffer.slice(..));
+            pass.draw(0..mesh.count, 0..list.len);
+        }
+    }
+
+    fn draw_glows(&self, pass: &mut wgpu::RenderPass, near: bool) {
+        let list = &self.glow_instances;
+        if !list.of(near).is_empty() {
+            pass.set_pipeline(&self.glow);
+            pass.set_vertex_buffer(0, list.buffer.slice(..));
+            pass.draw(0..4, list.of(near));
         }
     }
 
@@ -418,22 +674,71 @@ impl Renderer {
         let f = 1.0 / (camera.fov * 0.5).tan();
         let axis = |v: Vec3| { let a = camera.rot.rotate(v); [a.x, a.y, a.z, 0.0] };
         let s = sun();
-        let scene: [[f32; 4]; 5] = [
+        let fold = frame.fold;
+        let mut scene: [[f32; 4]; 8] = [
             axis(vec3(1.0, 0.0, 0.0)),
             axis(vec3(0.0, 1.0, 0.0)),
             axis(Vec3::FORWARD),
             [f * h / w, f, NEAR, frame.seconds],
             [s.x, s.y, s.z, 0.0],
+            [fold.to.x, fold.to.y, fold.to.z, fold.mouth],
+            [fold.plane, fold.gone, fold.pace, 0.0],
+            [0.0; 4],
         ];
-        self.queue.write_buffer(&self.scene_buffer, 0, bytemuck::cast_slice(&scene));
+        self.queue.write_buffer(&self.scenes[0].0, 0, bytemuck::cast_slice(&scene));
+        scene[5][3] = 1.0;
+        // The dashboard of a cockpit is at arm's length.
+        scene[3][2] = 0.05;
+        self.queue.write_buffer(&self.scenes[1].0, 0, bytemuck::cast_slice(&scene));
+        self.queue.write_buffer(&self.holes_buffer, 0, bytemuck::cast_slice(&pack_holes(camera, frame, [f * h / w, f])));
         let gamma = if self.config.format.is_srgb() { 0.0f32 } else { 1.0 };
         self.queue.write_buffer(&self.effect_buffer, 0, bytemuck::cast_slice(&[frame.hurt, gamma, 0.0, 0.0]));
-        self.fighter_instances.fill(&self.device, &self.queue, &frame.fighters);
-        self.frigate_instances.fill(&self.device, &self.queue, &frame.frigates);
-        self.cockpit_instances.fill(&self.device, &self.queue, &frame.cockpits);
-        self.glow_instances.fill(&self.device, &self.queue, &frame.glows);
+        let (d, q, world, near) = (&self.device, &self.queue, &frame.world, &frame.near);
+        self.fighter_instances.fill(d, q, &world.fighters, &near.fighters);
+        for (i, (_, list)) in self.frigates.iter_mut().enumerate() {
+            list.fill(d, q, &world.frigates[i], &near.frigates[i]);
+        }
+        for ((_, list), items) in self.shields.iter_mut().zip(&frame.shields) {
+            list.fill(d, q, items, &[]);
+        }
+        for (i, (_, list)) in self.cockpit.iter_mut().enumerate() {
+            list.fill(d, q, &world.cockpit[i], &near.cockpit[i]);
+        }
+        for (list, items) in self.holos.iter_mut().zip(&frame.holos) {
+            list.fill(d, q, items, &[]);
+        }
+        q.write_buffer(&self.systems, 0, bytemuck::cast_slice(&frame.systems));
+        for (i, (_, list)) in self.turrets.iter_mut().enumerate() {
+            list.fill(d, q, &world.turrets[i], &near.turrets[i]);
+        }
+        for (i, (_, list)) in self.bridge.iter_mut().enumerate() {
+            list.fill(d, q, &world.bridge[i], &near.bridge[i]);
+        }
+        for (i, (_, list)) in self.pieces.iter_mut().enumerate() {
+            list.fill(d, q, &world.pieces[i], &near.pieces[i]);
+        }
+        self.rings.1.fill(d, q, &world.rings, &near.rings);
+        self.glow_instances.fill(d, q, &world.glows, &near.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut extra = Vec::new();
+        if !ui.sheet.is_empty() {
+            let size = egui_wgpu::ScreenDescriptor { size_in_pixels: SHEET.map(|v| v as u32), pixels_per_point: ui.pixels_per_point };
+            extra = self.sheet_painter.update_buffers(&self.device, &self.queue, &mut encoder, &ui.sheet, &size);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sheet"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.sheet,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.sheet_painter.render(&mut pass, &ui.sheet, &size);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -450,23 +755,42 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.scene_group, &[]);
+            pass.set_bind_group(0, &self.scenes[0].1, &[]);
             pass.set_pipeline(&self.ships);
-            for (mesh, list) in [(&self.fighter, &self.fighter_instances), (&self.frigate, &self.frigate_instances), (&self.cockpit, &self.cockpit_instances)] {
-                if list.len > 0 {
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_vertex_buffer(1, list.buffer.slice(..));
-                    pass.draw(0..mesh.count, 0..list.len);
-                }
-            }
+            self.draw_ships(&mut pass, false);
             // After the ships, so that hidden sky costs nothing.
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            if self.glow_instances.len > 0 {
-                pass.set_pipeline(&self.glow);
-                pass.set_vertex_buffer(0, self.glow_instances.buffer.slice(..));
-                pass.draw(0..4, 0..self.glow_instances.len);
+            pass.set_pipeline(&self.shield_glow);
+            for (mesh, list) in self.shields.iter().filter(|s| s.1.len > 0) {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_vertex_buffer(1, list.buffer.slice(..));
+                pass.draw(0..mesh.count, 0..list.len);
             }
+            self.draw_glows(&mut pass, false);
+        }
+        let around = self.meshes().any(|(_, list)| !list.of(true).is_empty()) || !self.glow_instances.of(true).is_empty() || self.holos.iter().any(|l| l.len > 0);
+        if around {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("near"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.color,
+                    depth_slice: None,
+                    resolve_target: Some(&self.targets.near),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.scenes[1].1, &[]);
+            pass.set_pipeline(&self.near_ships);
+            self.draw_ships(&mut pass, true);
+            self.draw_holos(&mut pass);
+            self.draw_glows(&mut pass, true);
         }
         let mut fill = |label, target: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, input: &wgpu::BindGroup, keep: bool| {
             let load = if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
@@ -485,6 +809,10 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         };
         let t = &self.targets;
+        fill("lens", &t.bent, &self.lens, &t.lens, false);
+        if around {
+            fill("overlay", &t.bent, &self.overlay, &t.near_input, true);
+        }
         for i in 0..BLOOM_LEVELS {
             fill("shrink", &t.bloom[i], if i == 0 { &self.first_down } else { &self.down }, &t.inputs[i], false);
         }
@@ -494,7 +822,7 @@ impl Renderer {
         fill("finish", &view, &self.finish, &t.finish, false);
 
         let size = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: ui.pixels_per_point };
-        let extra = self.egui.update_buffers(&self.device, &self.queue, &mut encoder, &ui.shapes, &size);
+        extra.extend(self.egui.update_buffers(&self.device, &self.queue, &mut encoder, &ui.shapes, &size));
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -511,12 +839,37 @@ impl Renderer {
             self.egui.render(&mut pass, &ui.shapes, &size);
         }
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        #[cfg(feature = "film")]
+        self.grab(&screen.texture);
         self.queue.present(screen);
     }
 }
 
+/// The black holes that look largest, nearest first, in the camera's axes.
+fn pack_holes(camera: &Camera, frame: &Frame, lens: [f32; 2]) -> Vec<[f32; 4]> {
+    let view = |v: Vec3| camera.rot.conjugate().rotate(v);
+    let mut list: Vec<&Hole> = frame.holes.iter().filter(|h| h.radius > 0.0 && view(h.at).z > -h.reach).collect();
+    list.sort_by(|a, b| (b.radius / b.at.length()).total_cmp(&(a.radius / a.at.length())));
+    let mut bubbles: Vec<&Bubble> = frame.bubbles.iter().filter(|b| b.radius > 0.0 && view(b.at).z > -b.radius).collect();
+    bubbles.sort_by(|a, b| (b.radius / b.at.length()).total_cmp(&(a.radius / a.at.length())));
+    bubbles.truncate(HOLES / 3);
+    list.truncate(HOLES - bubbles.len());
+    list.sort_by(|a, b| a.at.length().total_cmp(&b.at.length()));
+    let four = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+    let mut out = vec![[lens[0], lens[1], frame.seconds, (bubbles.len() + list.len()) as f32]];
+    // `lens` tells these from holes by their third number.
+    for b in bubbles {
+        let kind = if b.ripple { -2.0 } else { -1.0 };
+        out.extend([four(view(b.at), b.radius), [0.0, 0.0, 0.0, kind], [0.0, 0.0, 0.0, b.pinch], [b.color[0], b.color[1], b.color[2], b.glow]]);
+    }
+    for h in list {
+        out.extend([four(view(h.at), h.radius), four(view(h.axis), h.disc), four(view(h.side), h.reach), [h.color[0], h.color[1], h.color[2], h.ring]]);
+    }
+    out
+}
+
 impl Targets {
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, effect: &wgpu::Buffer, w: u32, h: u32) -> Targets {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, [effect, holes]: [&wgpu::Buffer; 2], w: u32, h: u32) -> Targets {
         let texture = |w: u32, h: u32, format, samples| {
             let sampled = if samples == 1 { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
             device
@@ -532,7 +885,7 @@ impl Targets {
                 })
                 .create_view(&Default::default())
         };
-        let resolved = texture(w, h, HDR, 1);
+        let (resolved, bent, near) = (texture(w, h, HDR, 1), texture(w, h, HDR, 1), texture(w, h, HDR, 1));
         let bloom: Vec<_> = (1..=BLOOM_LEVELS as u32).map(|i| texture(w >> i, h >> i, HDR, 1)).collect();
         let unused = texture(1, 1, HDR, 1);
         let group = |image: &wgpu::TextureView, second: &wgpu::TextureView| {
@@ -544,10 +897,11 @@ impl Targets {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(second) },
                     wgpu::BindGroupEntry { binding: 3, resource: effect.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: holes.as_entire_binding() },
                 ],
             })
         };
-        let inputs = std::iter::once(&resolved).chain(&bloom).map(|v| group(v, &unused)).collect();
-        Targets { color: texture(w, h, HDR, SAMPLES), depth: texture(w, h, DEPTH, SAMPLES), finish: group(&resolved, &bloom[0]), resolved, bloom, inputs }
+        let inputs = std::iter::once(&bent).chain(&bloom).map(|v| group(v, &unused)).collect();
+        Targets { color: texture(w, h, HDR, SAMPLES), depth: texture(w, h, DEPTH, SAMPLES), finish: group(&bent, &bloom[0]), lens: group(&resolved, &unused), near_input: group(&near, &unused), near, resolved, bent, bloom, inputs }
     }
 }

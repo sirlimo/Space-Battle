@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use battle_core::client::ClientView;
 use battle_core::sim::{Input, Team};
+use battle_core::state::Pilot;
 use session::host::{Host, Settings};
 use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, Status, memory};
@@ -53,7 +54,7 @@ fn friends_join_over_the_network_and_leave() {
     assert!(me.input_done > 100, "the host used {} inputs", me.input_done);
     assert_eq!(friend_view.ship_slots(), 42);
     let (_, state) = friend_view.known(me.ship as usize).unwrap();
-    assert!(state.human && state.team == Team::Blue);
+    assert!(state.pilot == Pilot::Human && state.team == Team::Blue);
 
     drop(friend);
     let end = Instant::now() + Duration::from_secs(5);

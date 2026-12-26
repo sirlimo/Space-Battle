@@ -1,11 +1,15 @@
 [package]
 name = "game"
-version = "0.5.0"
+version = "0.19.0"
 edition = "2024"
 
 [[bin]]
 name = "space-battle"
 path = "src/main.rs"
+
+[features]
+# Films scenes for trailers, see `src/film.rs`. Never in what players get.
+film = []
 
 [dependencies]
 battle_core = { path = "../battle_core" }

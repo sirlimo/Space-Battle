@@ -180,16 +180,8 @@ fn run_host(o: &Options, socket: &UdpSocket, addrs: &[SocketAddr], truth: &Truth
         // Players are served in turn, so that the upload has no spikes.
         for (i, link) in links.iter_mut().enumerate() {
             if (n + i as u32).is_multiple_of(ticks_per_send) {
-                let s = &world.ships[i];
-                let own = Own {
-                    ship: i as u16,
-                    input_done: inputs[i].done,
-                    body: s.body,
-                    engine_share: s.engine_share(),
-                    kills: s.kills,
-                    score: world.score,
-                };
-                let packet = link.build(world.tick, &states, &own);
+                let own = Own::of(&world, i, inputs[i].done);
+                let packet = link.build(world.tick, &states, &world.wrecks, &own);
                 socket.send_to(&packet, addrs[i]).unwrap();
                 second_bytes += (packet.len() + HEADERS) as u64;
                 if measured {

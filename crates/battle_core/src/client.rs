@@ -6,6 +6,7 @@ use crate::bits::BitReader;
 use crate::protocol::{AGE_BITS, ClientPacket, HISTORY, INPUT_COPIES, Own, widen};
 use crate::sim::{Body, Class, Input};
 use crate::state::{ID_BITS, MAX_SHIPS, NetState};
+use crate::wrecks::Wreck;
 
 #[derive(Clone, Copy)]
 struct Received {
@@ -27,6 +28,8 @@ pub struct ClientView {
     pub tick: u32,
     own: Option<Own>,
     ships: Vec<Known>,
+    /// Of destroyed ships, oldest first.
+    wrecks: Vec<Wreck>,
     newest_seq: Option<u32>,
     ack_bits: u32,
     /// Inputs the host has not confirmed yet, with their numbers.
@@ -54,6 +57,10 @@ impl ClientView {
         Some(s.extrapolated(tick.saturating_sub(t)))
     }
 
+    pub fn wrecks(&self) -> &[Wreck] {
+        &self.wrecks
+    }
+
     pub fn ship_slots(&self) -> usize {
         self.ships.len()
     }
@@ -65,6 +72,10 @@ impl ClientView {
         let seq = widen(low, self.newest_seq.unwrap_or(low));
         let tick = r.read(32)?;
         let own = Own::read(r)?;
+        let mut wrecks = Vec::new();
+        while r.flag()? {
+            wrecks.push(Wreck::read(r).filter(|w| w.born <= tick)?);
+        }
         let mut updates: Vec<(usize, NetState)> = Vec::new();
         while r.flag()? {
             let id = r.read(ID_BITS)? as usize;
@@ -89,6 +100,16 @@ impl ClientView {
         } else if newest - seq < 32 {
             self.ack_bits |= 1 << (newest - seq);
         }
+        for w in wrecks {
+            self.add_wreck(w);
+        }
+        let now = self.tick;
+        for class in [Class::Fighter, Class::Frigate] {
+            let of = |w: &Wreck| w.state.class == class;
+            if let Some(newest) = self.wrecks.iter().rev().find(|w| of(w)).map(|w| w.serial) {
+                self.wrecks.retain(|w| !of(w) || !w.over(now, newest));
+            }
+        }
         for (id, state) in updates {
             debug_assert!(id < MAX_SHIPS);
             if id >= self.ships.len() {
@@ -104,6 +125,17 @@ impl ClientView {
             }
         }
         Some(())
+    }
+
+    /// Keeps those of each class in order, whatever order they arrive in.
+    fn add_wreck(&mut self, new: Wreck) {
+        let same = |w: &Wreck| w.state.class == new.state.class;
+        if self.wrecks.iter().any(|w| same(w) && w.serial == new.serial) {
+            return;
+        }
+        let later = |w: &Wreck| same(w) && (w.serial.wrapping_sub(new.serial) as i16) > 0;
+        let at = self.wrecks.iter().position(later).unwrap_or(self.wrecks.len());
+        self.wrecks.insert(at, new);
     }
 
     pub fn own(&self) -> Option<&Own> {
@@ -129,7 +161,7 @@ impl ClientView {
         let mut body = own.body;
         let class = self.known(own.ship as usize).map_or(Class::Fighter, |(_, s)| s.class);
         for (_, input) in &self.pending {
-            body.fly(class, own.engine_share, input);
+            if input.stand && class == Class::Frigate { body.drift() } else { body.fly(class, own.able, input) }
         }
         Some(Predicted { tick: self.tick + self.pending.len() as u32, body })
     }

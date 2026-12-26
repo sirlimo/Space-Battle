@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
-use crate::sim::{Body, Flight, Input, NO_TARGET};
-use crate::state::ID_BITS;
+use crate::parts::Able;
+use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
+use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/4";
+pub const VERSION: &[u8] = b"space-battle/16";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -42,6 +43,7 @@ impl ClientPacket {
         w.write(self.ack as u32, 16);
         w.write(self.ack_bits, 32);
         w.write(self.newest_input as u32, 16);
+        let mut squad = None;
         for i in &self.inputs {
             w.write(i.pitch as u8 as u32, 8);
             w.write(i.yaw as u8 as u32, 8);
@@ -49,17 +51,26 @@ impl ClientPacket {
             w.write(i.throttle as u32, 8);
             w.flag(i.fire);
             w.flag(i.boost);
-            w.write(i.flight as u32, 3);
+            w.flag(i.flight == Flight::Agile);
             w.flag(i.brake);
             for v in i.aim {
                 w.write(v as u8 as u32, 8);
             }
-            if i.flight.slides() {
-                for v in i.slide {
-                    w.write(v as u8 as u32, 8);
-                }
+            w.flag(i.warp);
+            w.flag(i.helm);
+            if i.helm {
+                w.flag(i.stand);
+                write_dir(&mut w, i.gun);
+                w.flag(i.fold.is_some());
+                i.fold.into_iter().for_each(|p| write_place(&mut w, p));
             }
             w.write(i.target as u32, ID_BITS);
+            // Orders rarely change from one input to the next.
+            w.flag(squad == Some(i.squad));
+            if squad != Some(i.squad) {
+                write_squad(&mut w, &i.squad);
+                squad = Some(i.squad);
+            }
         }
         w.finish()
     }
@@ -67,6 +78,7 @@ impl ClientPacket {
         let r = &mut BitReader::new(bytes);
         let (ack, ack_bits, newest_input) = (r.read(16)? as u16, r.read(32)?, r.read(16)? as u16);
         let mut inputs = [Input::default(); INPUT_COPIES];
+        let mut squad = None;
         for i in &mut inputs {
             let mut input = Input {
                 pitch: r.read(8)? as u8 as i8,
@@ -75,22 +87,65 @@ impl ClientPacket {
                 throttle: r.read(8)? as u8,
                 fire: r.flag()?,
                 boost: r.flag()?,
-                flight: *Flight::ALL.get(r.read(3)? as usize)?,
+                flight: if r.flag()? { Flight::Agile } else { Flight::Plane },
                 brake: r.flag()?,
                 aim: [r.read(8)? as u8 as i8, r.read(8)? as u8 as i8],
-                slide: [0; 3],
-                target: NO_TARGET,
+                ..Input::default()
             };
-            if input.flight.slides() {
-                for v in &mut input.slide {
-                    *v = r.read(8)? as u8 as i8;
-                }
+            input.warp = r.flag()?;
+            input.helm = r.flag()?;
+            if input.helm {
+                input.stand = r.flag()?;
+                input.gun = read_dir(r)?;
+                input.fold = if r.flag()? { Some(read_place(r)?) } else { None };
             }
             input.target = r.read(ID_BITS)? as u16;
+            input.squad = if r.flag()? { squad? } else { read_squad(r)? };
+            squad = Some(input.squad);
             *i = input;
         }
         Some(ClientPacket { ack, ack_bits, newest_input, inputs })
     }
+}
+
+fn write_squad(w: &mut BitWriter, s: &Squad) {
+    w.flag(s.armed);
+    for t in s.tasks {
+        let kind = match t {
+            Task::Formation => 0,
+            Task::Attack(_) => 1,
+            Task::Cover => 2,
+            Task::Engage => 3,
+        };
+        w.write(kind, 2);
+        if let Task::Attack(id) = t {
+            w.write(id as u32, ID_BITS);
+        }
+    }
+    for id in s.locks {
+        w.flag(id != NO_TARGET);
+        if id != NO_TARGET {
+            w.write(id as u32, ID_BITS);
+        }
+    }
+}
+
+fn read_squad(r: &mut BitReader) -> Option<Squad> {
+    let mut s = Squad { armed: r.flag()?, ..Squad::default() };
+    for t in &mut s.tasks {
+        *t = match r.read(2)? {
+            0 => Task::Formation,
+            1 => Task::Attack(r.read(ID_BITS)? as u16),
+            2 => Task::Cover,
+            _ => Task::Engage,
+        };
+    }
+    for id in &mut s.locks {
+        if r.flag()? {
+            *id = r.read(ID_BITS)? as u16;
+        }
+    }
+    Some(s)
 }
 
 /// Inputs received from a player, waiting for the tick that will use them.
@@ -131,24 +186,52 @@ pub struct Own {
     /// Last of the player's inputs used in this state.
     pub input_done: u32,
     pub body: Body,
-    pub engine_share: f32,
+    pub able: Able,
     pub kills: u32,
     pub score: [u32; 2],
+    /// The player's wingmen; `NO_TARGET` marks an empty place.
+    pub squad: [u16; SQUAD],
+    /// At the helm of a frigate: seconds before it can fold space again.
+    pub fold_rest: u8,
 }
 
 impl Own {
+    pub fn of(world: &World, ship: usize, input_done: u32) -> Own {
+        let s = &world.ships[ship];
+        Own {
+            ship: ship as u16,
+            input_done,
+            body: s.body,
+            able: s.able(),
+            kills: s.kills,
+            score: world.score,
+            squad: world.squad(ship),
+            fold_rest: s.fold_ready.saturating_sub(world.tick).div_ceil(TICK_RATE).min(255) as u8,
+        }
+    }
+
     pub fn write(&self, w: &mut BitWriter) {
         w.write(self.ship as u32, ID_BITS);
         w.write(self.input_done, 32);
         let b = &self.body;
-        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.engine_share, b.charge)] {
+        for v in [b.pos, b.vel, b.spin, vec3(b.rot.x, b.rot.y, b.rot.z), vec3(b.rot.w, self.able.engines, b.charge)] {
             for c in [v.x, v.y, v.z] {
                 w.write(c.to_bits(), 32);
             }
         }
+        w.flag(b.warp != 0.0);
+        if b.warp != 0.0 {
+            [b.warp, b.rush.x, b.rush.y, b.rush.z].iter().for_each(|c| w.write(c.to_bits(), 32));
+        }
+        w.flag(self.able.steers);
+        w.flag(self.able.drive);
         for n in [self.kills, self.score[0], self.score[1]] {
             w.write(n.min(0xFFFF), 16);
         }
+        for id in self.squad {
+            w.write(id as u32, ID_BITS);
+        }
+        w.write(self.fold_rest as u32, 8);
     }
     pub fn read(r: &mut BitReader) -> Option<Own> {
         let ship = r.read(ID_BITS)? as u16;
@@ -162,14 +245,31 @@ impl Own {
                 }
             }
         }
+        let mut rush = [0.0; 4];
+        if r.flag()? {
+            for c in &mut rush {
+                *c = f32::from_bits(r.read(32)?);
+                if !c.is_finite() {
+                    return None;
+                }
+            }
+        }
         let rot = Quat { x: v[3].x, y: v[3].y, z: v[3].z, w: v[4].x };
         Some(Own {
             ship,
             input_done,
-            body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z },
-            engine_share: v[4].y,
+            body: Body { pos: v[0], vel: v[1], rot, spin: v[2], charge: v[4].z, warp: rush[0], rush: vec3(rush[1], rush[2], rush[3]) },
+            able: Able { engines: v[4].y, steers: r.flag()?, drive: r.flag()? },
             kills: r.read(16)?,
             score: [r.read(16)?, r.read(16)?],
+            squad: {
+                let mut squad = [NO_TARGET; SQUAD];
+                for id in &mut squad {
+                    *id = r.read(ID_BITS)? as u16;
+                }
+                squad
+            },
+            fold_rest: r.read(8)? as u8,
         })
     }
 }

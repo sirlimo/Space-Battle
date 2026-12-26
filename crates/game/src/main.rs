@@ -1,20 +1,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod battle;
+#[cfg(feature = "film")]
+mod film;
 mod hud;
+mod instruments;
 mod mesh;
 mod pilot;
 mod render;
 mod scene;
 mod settings;
 mod sound;
+mod squad;
+mod walk;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
-use battle_core::sim::{Body, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use battle_core::parts::Kind;
+use battle_core::sim::{Body, Class, FOLD_REACH, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use battle_core::state::pack_place;
 use session::host::{self, Host};
 use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, HostLink, Status, memory};
@@ -24,23 +31,30 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use battle::Battle;
-use pilot::{Keys, Pilot, Style};
+use battle::{Battle, Noise};
+use pilot::{Keys, Pilot};
 use hud::{Choice, Flight, Menu, Pause};
 use render::{Renderer, Ui};
-use scene::Scene;
+use scene::{Hands, Scene};
 use settings::Settings;
 use sound::Sounds;
+use squad::{Key, Leader};
+use walk::{Near, Walker};
 
 const MAX_PLAYERS: usize = 40;
 const FRIGATE_SHARE: usize = 30;
 
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
-/// `--autopilot` to fly without anyone at the controls.
+/// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
+/// shows a frigate alone; the fourth number goes to 1 as it folds space and to 2 as
+/// it comes out, the fifth is its team, and the sixth tells which parts are
+/// destroyed, one bit each.
 #[derive(Default)]
 struct Arguments {
     start: Option<Start>,
     autopilot: bool,
+    /// Shows only a frigate, see `Scene::show_frigate`.
+    model: Option<[f32; 6]>,
 }
 
 enum Start {
@@ -57,6 +71,11 @@ fn arguments() -> Arguments {
             "--solo" => out.start = Some(Start::Alone),
             "--host" => out.start = Some(Start::Host),
             "--join" => out.start = args.next().map(Start::Join),
+            "--model" => {
+                let list = args.next().unwrap_or_default();
+                let mut numbers = list.split(',').filter_map(|n| n.parse().ok());
+                out.model = Some([40.0, 20.0, 420.0, 0.0, 0.0, 0.0].map(|usual| numbers.next().unwrap_or(usual)));
+            }
             "--autopilot" => out.autopilot = true,
             _ => {}
         }
@@ -71,27 +90,70 @@ struct Game {
     code: Option<String>,
     paused: bool,
     age: f32,
+    /// Nothing harms the player, see `Host::set_god`.
+    god: bool,
 }
 
 struct Controls {
     keys: Keys,
     target: u16,
-    /// Seconds since the way of flying was changed in flight.
-    since_style: f32,
+    /// The player wants the helm of a frigate, and for how long they have been
+    /// in a fighter instead.
+    helm: bool,
+    waited: f32,
     pilot: Pilot,
-    lives: u8,
+    /// The ship flown, and which of its lives.
+    ship: Option<(usize, u8)>,
+    leader: Leader,
+    /// At the helm: how long G has been held to choose how far to go, then the
+    /// place asked for and how long to repeat it.
+    reach: Option<f32>,
+    fold: Option<([i16; 3], f32)>,
+    rush: Option<Rush>,
+    /// On their feet, on the bridge of their frigate.
+    walk: Option<Walker>,
+    /// How long E has been held on board.
+    leaving: Option<f32>,
+    /// The part of a frigate that the player aims at.
+    part: Option<usize>,
     /// Used by the autopilot only.
     brain: Brain,
 }
 
+/// A fighter rushing ahead.
+struct Rush {
+    /// The ship to stop near.
+    goal: Option<usize>,
+    since: f32,
+}
+
+/// Seconds to hold E to leave a frigate from anywhere on board.
+const HOLD_TO_LEAVE: f32 = 0.8;
+
+/// A rush ends this far from its goal.
+const RUSH_END: f32 = 1000.0;
+
+/// How far a frigate goes once G has been held this long.
+fn fold_reach(held: f32) -> f32 {
+    (1500.0 + held * 2600.0).min(FOLD_REACH.1)
+}
+
 impl Controls {
-    fn new(style: Style) -> Controls {
+    fn new() -> Controls {
         Controls {
             keys: Keys::default(),
             target: NO_TARGET,
-            since_style: 0.0,
-            pilot: Pilot::new(style),
-            lives: 0,
+            helm: false,
+            waited: 0.0,
+            pilot: Pilot::new(),
+            ship: None,
+            leader: Leader::new(),
+            reach: None,
+            fold: None,
+            rush: None,
+            walk: None,
+            leaving: None,
+            part: None,
             brain: Brain::default(),
         }
     }
@@ -126,7 +188,7 @@ fn main() {
         saved: settings.clone(),
         settings,
         menu: Menu::default(),
-        controls: Controls::new(Style::Cursor),
+        controls: Controls::new(),
         game: None,
         scene: Scene::new(),
         sounds: Sounds::new(),
@@ -141,7 +203,7 @@ impl App {
         self.menu.message = None;
         match self.open(start) {
             Ok(game) => {
-                self.controls = Controls::new(if self.arguments.autopilot { Style::Plane } else { self.settings.style });
+                self.controls = Controls::new();
                 self.scene = Scene::new();
                 self.game = Some(game);
             }
@@ -150,7 +212,7 @@ impl App {
     }
 
     fn open(&self, start: Start) -> Result<Game, String> {
-        let game = |link: Box<dyn GuestLink>, host, code| Game { battle: Battle::new(link), host, code, paused: false, age: 0.0 };
+        let game = |link: Box<dyn GuestLink>, host, code| Game { battle: Battle::new(link), host, code, paused: false, age: 0.0, god: false };
         let (mut links, mut code): (Vec<Box<dyn HostLink>>, _) = (Vec::new(), None);
         match start {
             Start::Join(text) => {
@@ -199,54 +261,196 @@ impl App {
     fn input(&mut self, dt: f32) -> Input {
         let Some(game) = &self.game else { return Input::default() };
         let c = &mut self.controls;
-        c.since_style += dt;
         let Some(me) = game.battle.me() else { return Input::default() };
-        if me.state.life != c.lives {
-            c.lives = me.state.life;
-            c.pilot.restart();
-        }
-        if !self.arguments.autopilot && c.pilot.style != self.settings.style {
-            c.pilot.style = self.settings.style;
-            c.pilot.restart();
+        let aboard = me.state.class == Class::Frigate;
+        let ship = game.battle.my_id().map(|id| (id, me.state.life));
+        if ship != c.ship {
+            c.ship = ship;
+            c.pilot.restart(aboard);
             // The right button may now do something else.
             (c.keys.brake, c.keys.precise) = (false, false);
-            c.since_style = 0.0;
+            (c.reach, c.fold, c.rush) = (None, None, None);
+            (c.walk, c.leaving) = (None, None);
         }
-        if game.battle.alive_target(c.target).is_none() {
-            c.target = game.battle.enemy_ahead(c.pilot.sight(me.rot));
+        if aboard && !me.state.alive() && c.waited == 0.0 {
+            // Once destroyed, they start again in a fighter unless they ask.
+            (c.helm, c.waited) = (false, 1.0);
+        } else if me.state.alive() {
+            c.waited = if c.helm && !aboard { c.waited + dt } else { 0.0 };
+            if c.waited > 2.0 {
+                c.helm = false;
+                c.leader.say("Aucune frégate disponible");
+            }
         }
+        if let Some(held) = &mut c.leaving {
+            *held += dt;
+            if *held > HOLD_TO_LEAVE {
+                (c.leaving, c.helm) = (None, false);
+            }
+        }
+        if !me.state.alive() {
+            c.walk = None;
+        }
+        if let Some(w) = &mut c.walk {
+            w.step(dt, &if game.paused { Keys::default() } else { c.keys });
+            c.pilot.look = (me.rot * w.look()).normalized();
+        }
+        let sight = c.pilot.sight(me.rot);
+        c.leader.update(dt, &game.battle.field(sight));
+        c.target = game.battle.best_target(sight, &c.leader, c.target);
+        let (target, squad) = (c.target, c.leader.orders());
+        if let Some(held) = &mut c.reach {
+            *held += dt;
+        }
+        c.fold = c.fold.map(|(to, left)| (to, left - dt)).filter(|f| f.1 > 0.0);
+        if let Some(r) = &mut c.rush {
+            r.since += dt;
+            let goal = r.goal.and_then(|id| game.battle.alive_target(id as u16));
+            let there = goal.is_some_and(|g| (g.pos - me.pos).dot(me.rot.rotate(Vec3::FORWARD)) < RUSH_END);
+            // Refused by the ship, which was not ready.
+            let refused = r.since > 0.6 && game.battle.warp <= 0.0;
+            if there || refused || aboard || !me.state.alive() || game.battle.rush_blocked() {
+                c.rush = None;
+            }
+        }
+        let (warp, fold) = (c.rush.is_some(), c.fold.map(|f| f.0));
         if self.arguments.autopilot {
-            return autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
+            let flown = autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
+            return Input { squad, helm: c.helm, warp, fold, ..flown };
         }
-        let target = game.battle.alive_target(c.target).filter(|t| {
+        if c.walk.is_some() {
+            return Input { target, squad, helm: c.helm, stand: true, ..Input::default() };
+        }
+        let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
         });
-        let lead = target.map(|t| lead(me.pos, t.pos, t.vel, SHOT_SPEED));
+        // Of a frigate, the part that the player aims at.
+        let part = near.and_then(|t| game.battle.aimed_part(t, sight, SHOT_SPEED));
+        if part.map(|p| p.0) != c.part {
+            c.part = part.map(|p| p.0);
+            c.pilot.forget_target();
+        }
+        let near = near.filter(|t| t.state.class == Class::Fighter || part.is_some());
+        let lead = near.map(|t| lead(me.pos, part.map_or(t.pos, |p| p.1), t.vel, SHOT_SPEED));
         let keys = if game.paused { Keys::default() } else { c.keys };
-        Input { target: c.target, ..c.pilot.input(dt, me.rot, &keys, lead) }
+        let flown = if aboard { c.pilot.steer(dt, me.rot, &keys) } else { c.pilot.fly(dt, me.rot, &keys, lead) };
+        Input { target, squad, helm: c.helm, warp, fold, ..flown }
     }
 
     fn mouse(&mut self, dx: f32, dy: f32) {
         let c = &mut self.controls;
-        let reversed = if c.pilot.style == Style::Plane { self.settings.pull } else { self.settings.invert };
         let k = self.settings.sensitivity;
-        c.pilot.mouse(dx * k, if reversed { -dy * k } else { dy * k }, &c.keys);
+        let (right, down) = (dx * k, if self.settings.invert { -dy * k } else { dy * k });
+        match &mut c.walk {
+            Some(w) => w.mouse(right, down),
+            None => c.pilot.mouse(right, down, &c.keys),
+        }
     }
 
-    /// Zooms while held, and picks the enemy closest to the sight.
-    fn focus(&mut self, down: bool) {
+    /// Orders to the squad, given in flight only.
+    fn command(&mut self, code: KeyCode, down: bool) {
         let c = &mut self.controls;
-        c.keys.precise = down;
-        if let Some(me) = self.game.as_ref().filter(|_| down).and_then(|g| g.battle.me()) {
-            let sight = c.pilot.sight(me.rot);
-            c.target = self.game.as_ref().map_or(NO_TARGET, |g| g.battle.enemy_ahead(sight));
+        let held = match code {
+            KeyCode::KeyF => Some(Key::Lock),
+            KeyCode::Digit2 => Some(Key::Attack),
+            KeyCode::Digit3 => Some(Key::Cover),
+            _ => None,
+        };
+        if !down {
+            if code == KeyCode::KeyE && c.leaving.take().is_some() {
+                self.stand_or_sit();
+                return;
+            }
+            held.into_iter().for_each(|k| c.leader.release(k));
+            if code == KeyCode::KeyG && let Some(held) = c.reach.take() {
+                let Some(me) = self.game.as_ref().and_then(|g| g.battle.me()).filter(|m| m.state.alive()) else { return };
+                let to = me.pos + c.pilot.sight(me.rot) * fold_reach(held);
+                c.fold = Some((pack_place(to), 0.3));
+                c.leader.say("L'espace se plie…");
+            }
+            return;
         }
+        let Some(game) = self.game.as_mut().filter(|g| !g.paused) else { return };
+        if code == KeyCode::KeyE {
+            let Some(alive) = game.battle.me().map(|m| m.state.alive()) else { return };
+            if !c.helm && alive && game.battle.frigate_near().is_none() {
+                c.leader.say("Aucune frégate alliée libre à moins de 1,5 km");
+                return;
+            }
+            if c.pilot.helm && alive {
+                // A short press gets up or sits down, see `stand_or_sit`.
+                c.leaving = Some(0.0);
+                return;
+            }
+            c.helm = !c.helm;
+            game.battle.noises.push(Noise::Order);
+            return;
+        }
+        let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        if code == KeyCode::KeyG && c.walk.is_some() {
+            c.leader.say("Assieds-toi sur le siège d'amiral pour plier l'espace");
+            return;
+        }
+        if code == KeyCode::KeyG {
+            if !me.works(Kind::Drive) {
+                c.leader.say(if c.pilot.helm { "Le trou noir est détruit : plus de saut" } else { "Le trou noir est détruit : impossible de foncer" });
+                return;
+            }
+            if c.pilot.helm {
+                let rest = game.battle.fold_rest();
+                if me.state.fold.is_some() {
+                    c.leader.say("L'espace se plie déjà");
+                } else if rest > 0.0 {
+                    c.leader.say(&format!("Le trou noir se recharge : {:.0} s", rest.ceil()));
+                } else {
+                    c.reach = Some(0.0);
+                }
+            } else if c.rush.take().is_none() {
+                if game.battle.warp < 0.0 {
+                    c.leader.say(&format!("Le trou noir se recharge : {:.0} s", game.battle.rush_rest().ceil()));
+                } else {
+                    c.rush = Some(Rush { goal: game.battle.rush_goal(c.pilot.sight(me.rot)).map(|g| g.0), since: 0.0 });
+                }
+            }
+            return;
+        }
+        match (held, code) {
+            (Some(key), _) => c.leader.press(key, &game.battle.field(c.pilot.sight(me.rot))),
+            (_, KeyCode::Digit1) => c.leader.recall(),
+            (_, KeyCode::Space) => c.leader.change_formation(),
+            (_, KeyCode::Digit4) => c.leader.engage(),
+            (_, KeyCode::KeyX) => c.leader.unlock_all(),
+            _ => return,
+        }
+        game.battle.noises.push(Noise::Order);
+    }
+
+    /// E on board: gets up from the admiral's seat, sits down on it again, or
+    /// leaves by the door.
+    fn stand_or_sit(&mut self) {
+        let c = &mut self.controls;
+        let Some(game) = &mut self.game else { return };
+        let Some(me) = game.battle.me().filter(|m| m.state.alive()) else { return };
+        match c.walk.as_ref().map(Walker::near) {
+            None => {
+                c.walk = Some(Walker::new((me.rot.conjugate() * c.pilot.look).normalized()));
+                (c.reach, c.keys.fire, c.keys.precise) = (None, false, false);
+                self.settings.cockpit = true;
+                c.leader.say("L'équipage prend les commandes");
+            }
+            Some(Near::Seat) => {
+                c.walk = None;
+                c.pilot.sit();
+                c.leader.say("Tu commandes la frégate");
+            }
+            Some(Near::Door) => c.helm = false,
+            Some(Near::Nothing) => c.leader.say("Approche-toi du siège d'amiral ou de la porte"),
+        }
+        game.battle.noises.push(Noise::Order);
     }
 
     fn key(&mut self, code: KeyCode, down: bool, event_loop: &ActiveEventLoop) {
-        if code == KeyCode::KeyF {
-            self.focus(down);
-        }
+        self.command(code, down);
         let k = &mut self.controls.keys;
         // Places on the keyboard, not letters: Z Q S D on a French one.
         match code {
@@ -254,20 +458,21 @@ impl App {
             KeyCode::KeyS => k.s = down,
             KeyCode::KeyA | KeyCode::ArrowLeft => k.q = down,
             KeyCode::KeyD | KeyCode::ArrowRight => k.d = down,
-            KeyCode::KeyQ => k.a = down,
-            KeyCode::KeyE => k.e = down,
-            KeyCode::ArrowDown => k.nose_up = down,
-            KeyCode::ArrowUp => k.nose_down = down,
-            KeyCode::Space => k.rise = down,
-            KeyCode::ControlLeft | KeyCode::ControlRight => k.sink = down,
+            KeyCode::ArrowDown | KeyCode::KeyR => k.nose_up = down,
+            KeyCode::ArrowUp | KeyCode::ControlLeft => k.nose_down = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => k.boost = down,
-            KeyCode::KeyV if down => self.settings.cockpit = !self.settings.cockpit,
-            KeyCode::KeyC if down => self.settings.style = self.settings.style.next(),
-            KeyCode::Digit1 if down => self.settings.style = Style::ALL[0],
-            KeyCode::Digit2 if down => self.settings.style = Style::ALL[1],
-            KeyCode::Digit3 if down => self.settings.style = Style::ALL[2],
-            KeyCode::Digit4 if down => self.settings.style = Style::ALL[3],
-            KeyCode::Digit5 if down => self.settings.style = Style::ALL[4],
+            KeyCode::KeyV if down && self.controls.walk.is_none() => self.settings.cockpit = !self.settings.cockpit,
+            KeyCode::F9 if down => {
+                if let Some(g) = &mut self.game {
+                    let own = g.host.is_some();
+                    g.god = own && !g.god;
+                    self.controls.leader.say(match (own, g.god) {
+                        (false, _) => "Mode dieu : seulement pour l'hôte",
+                        (true, true) => "Mode dieu activé",
+                        (true, false) => "Mode dieu désactivé",
+                    });
+                }
+            }
             KeyCode::F11 if down => {
                 if let Some(s) = &self.screen {
                     let full = s.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
@@ -275,7 +480,11 @@ impl App {
                 }
             }
             KeyCode::Escape if down => match &mut self.game {
-                Some(g) => g.paused = !g.paused,
+                Some(g) => {
+                    g.paused = !g.paused;
+                    self.controls.leader.release_all();
+                    self.controls.reach = None;
+                }
                 None => event_loop.exit(),
             },
             _ => {}
@@ -283,6 +492,12 @@ impl App {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "film")]
+        if film::wanted() {
+            film::shoot(self);
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.25);
         self.last = now;
@@ -290,6 +505,9 @@ impl App {
         let input = self.input(dt);
         if let Some(g) = &mut self.game {
             g.age += dt;
+            if let Some(host) = &g.host {
+                host.set_god(g.god);
+            }
             g.battle.update(dt, input);
             let lost = match g.battle.status() {
                 Status::Lost(why) => Some(why),
@@ -309,12 +527,29 @@ impl App {
         let frame = match &self.game {
             Some(g) if g.battle.me().is_some() => {
                 self.scene.cockpit = self.settings.cockpit;
-                self.scene.style = self.controls.pilot.style;
+                self.scene.helm = g.battle.at_helm();
                 self.scene.look = self.controls.pilot.look;
-                self.scene.zoomed = self.controls.keys.precise && !g.paused;
+                self.scene.walk = self.controls.walk.as_ref().map(Walker::eye);
+                let (c, k) = (&self.controls, &self.controls.keys);
+                self.scene.target = c.target;
+                if let Some(size) = self.screen.as_ref().map(|s| s.window.inner_size()) {
+                    self.scene.aspect = size.width as f32 / size.height.max(1) as f32;
+                }
+                self.scene.hands = Hands {
+                    stick: c.pilot.stick,
+                    roll: k.d as i32 as f32 - k.q as i32 as f32,
+                    throttle: c.pilot.throttle,
+                    boost: k.boost,
+                    brake: k.brake,
+                    fire: k.fire,
+                };
+                self.scene.zoomed = self.controls.keys.precise && !g.paused && self.controls.walk.is_none();
                 self.scene.build(&g.battle, dt)
             },
-            _ => self.scene.drift(dt),
+            _ => match self.arguments.model {
+                Some(view) => self.scene.show_frigate(view, dt),
+                None => self.scene.drift(dt),
+            },
         };
         if let Some(s) = &mut self.sounds {
             let mut noises = Vec::new();
@@ -332,24 +567,35 @@ impl App {
         let Some(screen) = &mut self.screen else { return };
         let raw = screen.input.take_egui_input(&screen.window);
         let (mut choice, mut leave, mut resume) = (None, false, false);
+        let mut sheet = Vec::new();
         let (menu, settings, controls, scene) = (&mut self.menu, &mut self.settings, &self.controls, &self.scene);
-        let game = &self.game;
+        let game = &mut self.game;
         let out = screen.egui.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             match game {
+                None if self.arguments.model.is_some() => {}
                 None => choice = hud::menu(ctx, menu, settings),
                 Some(g) if g.battle.me().is_none() => leave = hud::waiting(ctx),
                 Some(g) => {
-                    hud::flight(ctx, &Flight {
+                    let flight = Flight {
                         battle: &g.battle,
                         camera: &scene.camera,
                         pilot: &controls.pilot,
                         target: controls.target,
+                        leader: &controls.leader,
                         hint: g.age < 30.0,
-                        style_changed: controls.since_style < 7.0 && !g.paused,
-                    });
+                        helm: controls.helm,
+                        reach: controls.reach.map(fold_reach),
+                        rush: controls.rush.as_ref().map(|r| r.goal),
+                        walk: controls.walk.as_ref().map(Walker::near),
+                        leaving: controls.leaving.map(|held| held / HOLD_TO_LEAVE),
+                        god: g.god,
+                        camera_outside: !scene.cockpit,
+                    };
+                    hud::flight(ctx, &flight);
+                    sheet = instruments::draw(ctx, &flight);
                     if g.paused {
-                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players)) {
+                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), &mut g.god) {
                             Some(Pause::Resume) => resume = true,
                             Some(Pause::Leave) => leave = true,
                             None => {}
@@ -361,6 +607,7 @@ impl App {
         screen.input.handle_platform_output(&screen.window, out.platform_output);
         let ui = Ui {
             shapes: screen.egui.tessellate(out.shapes, out.pixels_per_point),
+            sheet: screen.egui.tessellate(sheet, out.pixels_per_point),
             textures: out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
@@ -396,8 +643,12 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
     let (Some(me), Some(t)) = (battle.me(), battle.alive_target(c.target)) else {
         return Input { throttle: 200, ..Input::default() };
     };
-    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, spin: Vec3::ZERO, charge: 0.0 };
+    let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
+    c.pilot.look = me.rot;
     let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
+    if me.state.class == Class::Frigate {
+        return Input { throttle: 200, fire: true, gun: battle_core::state::pack_dir(lead(me.pos, t.pos, t.vel, battle_core::guns::SHELL_SPEED)), ..Input::default() };
+    }
     c.pilot.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];
     input
 }
@@ -407,9 +658,10 @@ impl ApplicationHandler for App {
         if self.screen.is_some() {
             return;
         }
+        let size = if self.arguments.model.is_some() || cfg!(feature = "film") { (1920.0, 1080.0) } else { (1280.0, 720.0) };
         let attributes = Window::default_attributes()
             .with_title("Space Battle")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("no window"));
         let renderer = match Renderer::new(window.clone()) {
             Ok(r) => r,
@@ -445,13 +697,15 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(event_loop),
             WindowEvent::Focused(false) => {
                 self.controls.keys = Keys::default();
+                self.controls.leader.release_all();
+                (self.controls.reach, self.controls.leaving) = (None, None);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 match button {
                     MouseButton::Left => self.controls.keys.fire = down && captured,
-                    MouseButton::Right if self.settings.style.brakes() => self.controls.keys.brake = down && captured,
-                    MouseButton::Right | MouseButton::Middle => self.focus(down && captured),
+                    MouseButton::Right if !self.controls.pilot.helm => self.controls.keys.brake = down && captured,
+                    MouseButton::Right | MouseButton::Middle => self.controls.keys.precise = down && captured,
                     _ => {}
                 }
             }

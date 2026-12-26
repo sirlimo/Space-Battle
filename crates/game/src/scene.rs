@@ -1,11 +1,22 @@
 //! Turns the battle into things to draw.
 
-use battle_core::math::{Quat, Rng, Vec3, vec3};
-use battle_core::sim::{BOOST, Class, Team};
+use std::sync::LazyLock;
 
-use crate::battle::{Battle, Shown};
-use crate::pilot::Style;
-use crate::render::{Camera, Frame, Glow, ShipInstance};
+use battle_core::guns::{FLAK_PIVOT, Guns, HEAVY_PIVOT, Mount, Turret, mounts};
+use battle_core::math::{Quat, Rng, Vec3, vec3};
+use battle_core::parts::{HULL_LENGTH, Kind, PARTS, SLICES, ZONES, broken_guns, hull_blocks, parts, stern};
+use battle_core::wrecks::{Chunk, Wreck, chunks, piece_of};
+use battle_core::sim::{BOOST, Body, Class, TICK_RATE, NO_TARGET, Team};
+use battle_core::state::{NetState, PART_LEVELS, Pilot};
+
+use crate::battle::{Battle, Gun, Hulk, Journey, Mouth, Shown};
+use crate::mesh::FIGHTER_CORE;
+use crate::mesh::bridge::{self, Pose};
+use crate::mesh::cockpit::{self, EYE};
+use crate::mesh::displays::Display;
+use crate::mesh::frigates::{facing, floor, frigate};
+use crate::mesh::pieces::{PLATE, mesh_of};
+use crate::render::{Bubble, Camera, Fold, Frame, Glow, Hole, ShipInstance};
 
 const DUST: usize = 260;
 const DUST_BOX: f32 = 260.0;
@@ -13,10 +24,26 @@ const DUST_BOX: f32 = 260.0;
 pub struct Scene {
     pub camera: Camera,
     pub cockpit: bool,
-    pub style: Style,
-    /// Where the player looks, when it is not simply ahead of the ship.
+    /// At the helm of a frigate.
+    pub helm: bool,
+    /// Where the player looks.
     pub look: Quat,
     pub zoomed: bool,
+    /// Where the eyes of a player are who walks around on the bridge, from its
+    /// floor.
+    pub walk: Option<Vec3>,
+    /// A camera of its own, for films: it belongs to nobody in the battle.
+    pub film: Option<Camera>,
+    /// What the pilot does with their hands, and their target.
+    pub hands: Hands,
+    pub target: u16,
+    /// Width of the picture for a height of 1.
+    pub aspect: f32,
+    /// Where the stick, the throttle and the pilot's head have come to.
+    held: [f32; 4],
+    head: Vec3,
+    /// How far they have gone beyond this world, see `Fold::gone`.
+    gone: f32,
     zoom: f32,
     /// How strongly the view trembles.
     shake: f32,
@@ -24,6 +51,8 @@ pub struct Scene {
     seconds: f32,
     /// The view before it trembles.
     steady: Quat,
+    /// Watching their own ship go down: from where, and how far.
+    farewell: Option<(Vec3, f32)>,
 }
 
 pub fn team_light(team: Team) -> [f32; 3] {
@@ -37,21 +66,140 @@ fn arr(v: Vec3, w: f32) -> [f32; 4] {
     [v.x, v.y, v.z, w]
 }
 
+/// A hull without a scratch.
+const WHOLE: [u8; ZONES] = [PART_LEVELS; ZONES];
+
+/// See `Ship::hull` in the shaders.
+fn hull_state(class: Class, team: Team, zones: &[u8; ZONES], kind: f32) -> [f32; 4] {
+    if class == Class::Fighter {
+        return [0.0, 0.0, if kind > 1.0 { 3.0 } else { 0.0 }, 0.0];
+    }
+    let pack = |side: &[u8]| side.iter().enumerate().fold(0, |all, (i, z)| all | (*z as u32) << (3 * i)) as f32;
+    let (port, starboard) = zones.split_at(ZONES / 2);
+    [pack(port), pack(starboard), kind, stern(team)]
+}
+
+/// What the pilot does.
+#[derive(Clone, Copy, Default)]
+pub struct Hands {
+    /// To the right, and down.
+    pub stick: [f32; 2],
+    pub roll: f32,
+    pub throttle: f32,
+    pub boost: bool,
+    pub brake: bool,
+    pub fire: bool,
+}
+
 impl Scene {
     pub fn new() -> Scene {
         let mut rng = Rng::new(3);
         Scene {
             camera: Camera { pos: vec3(-300.0, 150.0, -2600.0), rot: Quat::IDENTITY, fov: 1.1 },
             cockpit: false,
-            style: Style::Cursor,
+            helm: false,
             look: Quat::IDENTITY,
             zoomed: false,
+            walk: None,
+            film: None,
+            hands: Hands::default(),
+            target: NO_TARGET,
+            aspect: 16.0 / 9.0,
+            held: [0.0; 4],
+            head: Vec3::ZERO,
+            gone: 0.0,
             zoom: 1.0,
             shake: 0.0,
             dust: (0..DUST).map(|_| rng.in_box(DUST_BOX)).collect(),
             seconds: 0.0,
             steady: Quat::IDENTITY,
+            farewell: None,
         }
+    }
+
+    /// Looks at a frigate alone, to judge its shape: how far around it and above
+    /// it the camera is, in degrees, how far away, how far it is with a trip
+    /// (or -1 to sit on its bridge, down to -4 for a trip as seen from there), and
+    /// its team, or 2 for a fighter. From 5 to 6, its hull is more and more open;
+    /// from 10, it was destroyed that many seconds ago.
+    pub fn show_frigate(&mut self, view: [f32; 6], dt: f32) -> Frame {
+        self.seconds += dt;
+        let [around, above, far, stage, team, broken] = view;
+        let broken = broken as u32;
+        let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), around.to_radians()) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), above.to_radians());
+        self.camera = Camera { pos: Vec3::ZERO, rot: from, fov: 0.7 };
+        let mut at = from.rotate(Vec3::FORWARD) * far;
+        let mut frame = Frame { seconds: self.seconds, ..Frame::default() };
+        if stage < 0.0 {
+            // On board, looking there.
+            let t = -stage - 1.0;
+            let journey = match t {
+                t if t <= 0.0 => Journey::NONE,
+                t if t <= 1.0 => Journey::closing(t),
+                t if t <= 2.0 => Journey::beyond((t - 1.0) * 3.0, (2.0 - t) * 3.0),
+                t => Journey::opening((t - 2.0) * 1.5),
+            };
+            let forward = Vec3::FORWARD;
+            self.travel(&mut frame, journey, journey.mouth, forward, dt);
+            if journey.mouth > 0.02 {
+                for (at, team) in [(vec3(-260.0, 60.0, 900.0), Team::Red), (vec3(500.0, -120.0, 700.0), Team::Blue)] {
+                    let rot = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 1.9);
+                    add_ship(&mut frame, at, rot, Class::Frigate, team, 0.8, [0.0; 2], 0, &WHOLE);
+                    add_guns(&mut frame, &Guns::new(team), at, rot, team, 0.0, [0.0; 2], &|_| false);
+                }
+            }
+            std::mem::swap(&mut frame.world, &mut frame.near);
+            if team > 1.5 {
+                self.camera.fov = 1.05;
+                self.add_cockpit(&mut frame, -EYE, Quat::IDENTITY, Team::Blue, [0.0; 2], broken, 0.0);
+                std::mem::swap(&mut frame.world, &mut frame.near);
+                return frame;
+            }
+            let team = if team > 0.5 { Team::Red } else { Team::Blue };
+            self.camera.fov = 1.1;
+            at = -frigate(team).bridge;
+            add_ship(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, 0.8, [0.0; 2], broken, &WHOLE);
+            add_guns(&mut frame, &Guns::new(team), at, Quat::IDENTITY, team, 0.0, [0.0; 2], &|p| p.y > floor(team).y);
+            hide_bridge(&mut frame, team);
+            add_bridge(&mut frame, at, Quat::IDENTITY, team, if broken != 0 { 1.0 } else { 0.0 });
+            std::mem::swap(&mut frame.world, &mut frame.near);
+            return frame;
+        }
+        if stage >= 10.0 {
+            let class = if team > 1.5 { Class::Fighter } else { Class::Frigate };
+            let team = if team == 1.0 { Team::Red } else { Team::Blue };
+            let state = NetState::new(&Body::default(), 0, [PART_LEVELS; PARTS], 0, 0, NO_TARGET, class, team, Pilot::Computer);
+            let wreck = [Wreck::new(state, vec3(0.0, 0.0, 80.0), false, 0)];
+            let mut pieces = Vec::new();
+            chunks(&wreck, (stage - 10.0) * TICK_RATE as f32, &mut pieces);
+            add_wreck(&mut frame, &Hulk::new(wreck[0], stage - 10.0), &pieces, None, 0.0, -at);
+            return frame;
+        }
+        let zones = if stage >= 5.0 { std::array::from_fn(|i| ((i % SLICES) as f32 - (stage - 5.0) * 8.0).clamp(0.0, 7.0) as u8) } else { WHOLE };
+        let stage = if stage >= 5.0 { 0.0 } else { stage };
+        if team > 1.5 {
+            add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, 0.8, [0.0; 2], broken, &WHOLE);
+            add_damage(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, broken, Vec3::FORWARD * 100.0);
+            add_core(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, self.seconds, stage, [0.0; 2], broken);
+            return frame;
+        }
+        let team = if team > 0.5 { Team::Red } else { Team::Blue };
+        let trip = match stage {
+            s if s <= 0.0 => None,
+            s if s <= 1.0 => Some(Trip::Going(s, 4.0 * (1.0 - s))),
+            s => Some(Trip::Out(s - 1.0)),
+        };
+        add_ship(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, 0.8, [0.0; 2], broken, &zones);
+        add_breaches(&mut frame, at, Quat::IDENTITY, team, &zones, Vec3::FORWARD * 30.0);
+        add_damage(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, broken, Vec3::FORWARD * 30.0);
+        add_core(&mut frame, at, Quat::IDENTITY, Class::Frigate, team, self.seconds * 0.3, work_of(trip), [0.0; 2], broken);
+        let mut guns = Guns::new(team);
+        guns.broken = broken_guns(|p| broken & 1 << p == 0);
+        add_guns(&mut frame, &guns, at, Quat::IDENTITY, team, 0.0, [0.0; 2], &|_| false);
+        if let Some(trip) = trip {
+            add_trip(&mut frame, at, team, trip, false);
+        }
+        frame
     }
 
     /// With no battle, looks slowly around: the background of the menu.
@@ -63,7 +211,11 @@ impl Scene {
         let inv = |p: Vec3| turn.rotate(p);
         let mut show = |p: Vec3, class, team| {
             let rot = turn * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 2.3);
-            add_ship(&mut frame, inv(p), rot, class, team, 1.0, 0.0, 0.0);
+            add_ship(&mut frame, inv(p), rot, class, team, 1.0, [0.0; 2], 0, &WHOLE);
+            add_core(&mut frame, inv(p), rot, class, team, self.seconds * 0.3, 0.0, [0.0; 2], 0);
+            if class == Class::Frigate {
+                add_guns(&mut frame, &Guns::new(team), inv(p), rot, team, 0.0, [0.0; 2], &|_| false);
+            }
         };
         show(vec3(150.0, -30.0, 420.0), Class::Frigate, Team::Blue);
         for i in 0..5 {
@@ -75,39 +227,154 @@ impl Scene {
 
     pub fn build(&mut self, battle: &Battle, dt: f32) -> Frame {
         self.seconds += dt;
-        self.follow(battle, dt);
+        match self.film {
+            Some(camera) => self.camera = camera,
+            None => self.follow(battle, dt),
+        }
+        let filmed = self.film.is_some();
         let eye = self.camera.pos;
         let mut frame = Frame {
-            hurt: (1.0 - battle.since_im_hit * 2.5).clamp(0.0, 1.0),
+            hurt: if filmed { 0.0 } else { (1.0 - battle.since_im_hit * 2.5).clamp(0.0, 1.0) },
             seconds: self.seconds,
             ..Frame::default()
         };
-        let mine = battle.my_id();
+        let mine = battle.my_id().filter(|_| !filmed);
+        let journey = if filmed { Journey::NONE } else { battle.journey() };
+        // From outside, a frigate is seen to draw space in, and itself with it.
+        // The rest of the way, and always from inside, it is the world that folds.
+        let folds_itself = self.helm && !self.cockpit && battle.me().is_some_and(|m| m.state.fold.is_some() && !m.away);
+        let mouth = if folds_itself { 1.0 } else { journey.mouth };
+        let bending = mouth < 0.999;
+        let ahead = battle.me().map_or(Vec3::FORWARD, |m| m.rot.rotate(Vec3::FORWARD));
+        self.travel(&mut frame, journey, mouth, ahead, dt);
+        let gone = mouth < 0.02;
+        let squad = battle.squad().map(|w| w.map(|w| w.0));
+        let mut own_hole = Vec::new();
         for (id, s) in battle.living() {
             let own = Some(id) == mine;
-            add_trail(&mut frame, s, eye);
-            if self.cockpit && own {
-                let light = team_light(s.state.team).map(|c| c * 0.8);
-                frame.cockpits.push(ShipInstance {
-                    place: [0.0, 0.0, 0.0, 1.0],
-                    rot: [s.rot.x, s.rot.y, s.rot.z, s.rot.w],
-                    tint: [light[0], light[1], light[2], 0.08],
-                    state: [0.0; 4],
-                });
+            // Those who travel with the player stay as they are.
+            let near = bending && (own || !self.helm && squad.contains(&Some(id)) && (s.pos - eye).length() < 400.0);
+            if gone && !near {
                 continue;
             }
-            let damage = 1.0 - s.state.hp[0] as f32 / 15.0;
-            let engines = s.state.hp[1] as f32 / 15.0;
-            let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST) * (0.25 + 0.75 * engines);
+            if !near {
+                add_trail(&mut frame, s, eye);
+            }
+            if self.cockpit && own && !self.helm {
+                std::mem::swap(&mut frame.world, &mut frame.near);
+                let hull = s.state.hull as f32 / 15.0;
+                let hit = (1.0 - s.since_hit * 4.0).max(0.0);
+                let alarm = hit.max(if hull < 0.34 { 0.6 } else { 0.0 });
+                self.add_cockpit(&mut frame, s.pos - eye, s.rot, s.state.team, [1.0 - hull, hit], s.broken(), alarm);
+                self.add_lamps(&mut frame, battle, s, s.pos - eye);
+                std::mem::swap(&mut frame.world, &mut frame.near);
+                continue;
+            }
+            if near {
+                std::mem::swap(&mut frame.world, &mut frame.near);
+            }
+            let damage = 1.0 - s.state.hull as f32 / 15.0;
+            let broken = s.broken();
+            let power = (s.vel.length() / s.state.class.specs().speed).min(BOOST);
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
-            add_ship(&mut frame, s.pos - eye, s.rot, s.state.class, s.state.team, power, damage, hit);
+            let at = s.pos - eye;
+            add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit], broken, &s.state.zones);
+            let aboard = own && self.helm && self.cockpit;
+            if aboard {
+                let lost = parts(s.state.class, s.state.team).iter().enumerate().any(|(i, p)| p.kind == Kind::Bridge && broken & 1 << i != 0);
+                hide_bridge(&mut frame, s.state.team);
+                if !near {
+                    std::mem::swap(&mut frame.world, &mut frame.near);
+                }
+                add_bridge(&mut frame, at, s.rot, s.state.team, if lost { 1.0 } else { hit * 0.5 });
+                if !near {
+                    std::mem::swap(&mut frame.world, &mut frame.near);
+                }
+            }
+            let holes = frame.holes.len();
+            if at.length() < if s.state.class == Class::Frigate { 5000.0 } else { 900.0 } {
+                add_damage(&mut frame, at, s.rot, s.state.class, s.state.team, broken, s.vel);
+            }
+            if s.state.class == Class::Frigate && at.length() < 6000.0 {
+                add_breaches(&mut frame, at, s.rot, s.state.team, &s.state.zones, s.vel);
+            }
+            let rushing = ((s.vel.length() - 500.0) / 1500.0).clamp(0.0, 1.0);
+            let squeeze = if own { battle.squeeze.max(battle.warp.clamp(0.0, 1.0) * 0.5) } else { rushing };
+            if s.state.class == Class::Frigate {
+                let trip = match s.state.fold {
+                    Some(f) => {
+                        let (t, left) = battle.drawn_in(&f);
+                        Some(Trip::Going(t, left))
+                    },
+                    None => Some(Trip::Out(s.emerged)).filter(|_| s.emerged < 1.5),
+                };
+                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, s.spin, work_of(trip), [damage, hit], broken);
+                if let Some(trip) = trip.filter(|_| !near) {
+                    add_trip(&mut frame, at, s.state.team, trip, own);
+                }
+            } else if at.length() < 150.0 + 1500.0 * rushing {
+                add_core(&mut frame, at, s.rot, s.state.class, s.state.team, self.seconds, squeeze, [damage, hit], broken);
+            }
+            if own {
+                own_hole = frame.holes[holes..].to_vec();
+            }
+            if rushing > 0.0 && !near {
+                let light = team_light(s.state.team).map(|c| (c + 0.5) * 1.6 * rushing);
+                frame.world.glows.push(Glow { from: arr(at - s.vel * 0.09, 1.3), to: arr(at, 0.0), color: [light[0], light[1], light[2], 0.0] });
+            }
+            // From the bridge, one would see nothing else.
+            if !aboard && !near && (s.pos - eye).length() < 6000.0 {
+                frame.shields[s.state.team as usize].extend(s.impacts.iter().map(|i| {
+                    let light = team_light(s.state.team);
+                    ShipInstance {
+                        place: arr(s.pos - eye, 1.0),
+                        rot: [s.rot.x, s.rot.y, s.rot.z, s.rot.w],
+                        tint: [light[0], light[1], light[2], 1.0 - i.age / i.life],
+                        state: arr(i.at, i.size),
+                        ..Default::default()
+                    }
+                }));
+            }
+            if let Some(guns) = &s.guns {
+                let roof = if aboard { floor(s.state.team).y } else { f32::MAX };
+                add_guns(&mut frame, guns, at, s.rot, s.state.team, battle.ticks(), [damage, hit], &|p| p.y > roof);
+            }
+            if near {
+                std::mem::swap(&mut frame.world, &mut frame.near);
+            }
+        }
+        if !filmed {
+            self.add_displays(&mut frame, battle);
+        }
+        if gone {
+            frame.holes = if self.cockpit { Vec::new() } else { own_hole };
+            return frame;
+        }
+        for s in battle.ships.iter().flatten() {
+            if let Some(fold) = s.state.fold {
+                add_arrival(&mut frame, fold.place() - eye, s.state.team, battle.opened(&fold));
+            }
+        }
+        for (n, h) in battle.hulks.iter().enumerate() {
+            let first = battle.chunks.partition_point(|c| c.wreck < n);
+            let last = battle.chunks.partition_point(|c| c.wreck <= n);
+            // Its guns stay as they were until its place is taken.
+            let old = battle.ships.get(h.wreck.ship as usize).and_then(|s| s.as_ref()).filter(|s| s.state.life == h.wreck.state.life && !s.state.alive());
+            add_wreck(&mut frame, h, &battle.chunks[first..last], old.and_then(|s| s.guns.as_deref()), battle.ticks(), eye);
+        }
+        for m in &battle.mouths {
+            add_mouth(&mut frame, m, m.pos - eye);
         }
         for t in &battle.tracers {
             let dir = t.vel.normalized_or(Vec3::FORWARD);
-            let (length, width) = if t.big { (55.0, 1.5) } else { (18.0, 0.35) };
+            let (length, width) = match t.kind {
+                Gun::Fighter => (18.0, 0.35),
+                Gun::Flak => (26.0, 0.7),
+                Gun::Heavy => (110.0, 2.6),
+            };
             let c = team_light(t.team).map(|c| (c + 0.08) * 6.0);
             let p = t.pos - eye;
-            frame.glows.push(Glow { from: arr(p - dir * length, width), to: arr(p, 0.0), color: [c[0], c[1], c[2], 0.0] });
+            frame.world.glows.push(Glow { from: arr(p - dir * length, width), to: arr(p, 0.0), color: [c[0], c[1], c[2], 0.0] });
         }
         for b in battle.blasts.iter().filter(|b| b.age > 0.0) {
             let t = b.age / b.life;
@@ -115,45 +382,206 @@ impl Scene {
             let heat = (1.0 - t).powi(2);
             let size = b.size * (0.35 + 0.9 * t.sqrt());
             let fire = [6.0 * heat + 0.3 * (1.0 - t), 2.6 * heat, 0.8 * heat * heat, p.x + b.size];
-            frame.glows.push(Glow { from: arr(p, size), to: arr(p, 1.0), color: fire });
+            frame.world.glows.push(Glow { from: arr(p, size), to: arr(p, 1.0), color: fire });
             if t < 0.35 {
                 let flash = (1.0 - t / 0.35).powi(2) * 5.0;
-                frame.glows.push(Glow { from: arr(p, b.size * 1.6), to: arr(p, 0.0), color: [flash, flash * 0.7, flash * 0.4, 0.0] });
+                frame.world.glows.push(Glow { from: arr(p, b.size * 1.6), to: arr(p, 0.0), color: [flash, flash * 0.7, flash * 0.4, 0.0] });
             }
         }
-        let velocity = battle.me().filter(|m| m.state.alive()).map_or(Vec3::ZERO, |m| m.vel);
+        let velocity = battle.me().filter(|m| m.state.alive() && !filmed).map_or(Vec3::ZERO, |m| m.vel);
         self.add_dust(&mut frame, velocity);
+        if bending {
+            // These are laid over the finished picture, where the rest no longer is.
+            frame.holes = if self.cockpit { Vec::new() } else { own_hole };
+            frame.bubbles.clear();
+        }
         frame
+    }
+
+    /// Shows the world, or the other one, as a player on this journey sees them.
+    fn travel(&mut self, frame: &mut Frame, journey: Journey, mouth: f32, to: Vec3, dt: f32) {
+        self.gone = if journey.plane > 0.0 { self.gone + dt * 2.5 * (journey.since * 1.3).min(3.3).exp() } else { 0.0 };
+        frame.fold = Fold { to, mouth, plane: journey.plane, gone: self.gone, pace: 1.0 - (-journey.since / 1.3).exp() };
+    }
+
+    /// The hands follow the controls, and the head the turns of the ship.
+    fn move_body(&mut self, me: &Shown, dt: f32) {
+        let h = &self.hands;
+        let kick = if h.fire && me.works(Kind::Gun) { (self.seconds * 75.0).sin() * 0.05 } else { 0.0 };
+        let push = if h.brake { -0.25 } else { h.throttle + if h.boost { 0.35 } else { 0.0 } };
+        let wanted = [h.stick[0].clamp(-1.0, 1.0) + h.roll * 0.7, h.stick[1].clamp(-1.0, 1.0) + kick, push, h.roll];
+        for (now, to) in self.held.iter_mut().zip(wanted) {
+            *now += (to - *now) * (1.0 - (-16.0 * dt).exp());
+        }
+        let speed = (me.vel.length() / me.state.class.specs().speed).min(2.0);
+        let lean = vec3(-self.held[0] * 0.018, -self.held[1].abs() * 0.008, if h.brake { 0.03 } else { -0.022 * (speed - 1.0).max(0.0) });
+        self.head = self.head + (lean - self.head) * (1.0 - (-5.0 * dt).exp());
+    }
+
+    /// The player's fighter around them. The origin of the ship is at `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_cockpit(&self, frame: &mut Frame, at: Vec3, rot: Quat, team: Team, state: [f32; 2], broken: u32, alarm: f32) {
+        let light = team_light(team).map(|c| c * 0.8);
+        let layer = &mut frame.world;
+        layer.cockpit[0].push(ShipInstance {
+            place: arr(at, 1.0),
+            rot: [rot.x, rot.y, rot.z, rot.w],
+            tint: [light[0], light[1], light[2], 0.8],
+            state: [state[0], state[1], 0.0, broken as f32],
+            ..Default::default()
+        });
+        let mut piece = |mesh: usize, place: Vec3, turn: Quat| {
+            let r = rot * turn;
+            layer.cockpit[mesh].push(ShipInstance {
+                place: arr(at + rot.rotate(place), 1.0),
+                rot: [r.x, r.y, r.z, r.w],
+                tint: [light[0], light[1], light[2], -4.0 - alarm],
+                state: arr(place, 0.0),
+                ..Default::default()
+            });
+        };
+        let (across, along) = (vec3(1.0, 0.0, 0.0), Vec3::FORWARD);
+        piece(1, Vec3::ZERO, Quat::IDENTITY);
+        piece(2, cockpit::STICK, Quat::from_axis_angle(along, -self.held[0] * 0.28) * Quat::from_axis_angle(across, self.held[1] * 0.26));
+        piece(3, cockpit::THROTTLE, Quat::from_axis_angle(across, -0.30 + self.held[2] * 0.52));
+        // The globe: rings that turn faster and faster when the hole works.
+        let dead = parts(Class::Fighter, team).iter().enumerate().any(|(i, p)| p.kind == Kind::Drive && broken & 1 << i != 0);
+        let work = if dead { 0.0 } else { 1.0 - frame.fold.mouth.min(1.0) };
+        let turn = if dead { 0.4 } else { self.seconds * 0.9 + self.gone * 0.6 };
+        let globe = at + rot.rotate(cockpit::ORB);
+        for (size, axis) in [(0.036, vec3(0.0, 1.0, 0.0)), (0.026, vec3(1.0, 0.0, 0.0))] {
+            let r = rot * Quat::from_axis_angle(axis, turn * (0.05 / size)) * Quat::from_axis_angle(vec3(0.6, 0.0, 0.8), 0.7);
+            frame.world.rings.push(ShipInstance { place: arr(globe, size), rot: [r.x, r.y, r.z, r.w], tint: [light[0], light[1], light[2], 0.3 + work], state: [0.0, 0.0, 0.0, if dead { -1.0 } else { 0.0 }], ..Default::default() });
+        }
+        if !dead {
+            let c = team_light(team).map(|c| (c + 0.15) * (0.7 + 2.5 * work));
+            frame.world.glows.push(Glow { from: arr(globe, 0.022 + 0.02 * work), to: arr(globe, 0.0), color: [c[0], c[1], c[2], 0.0] });
+        }
+    }
+
+    /// Warning lamps on the dashboard.
+    fn add_lamps(&self, frame: &mut Frame, battle: &Battle, me: &Shown, at: Vec3) {
+        let hunters = battle.hunters();
+        let weak = |kind: Kind| me.parts_of(kind).fold(1.0, f32::min);
+        let blink = |fast: bool| if (self.seconds * if fast { 9.0 } else { 3.0 }).sin() > 0.0 { 1.0 } else { 0.15 };
+        // How pressing each is, 0 to 1.
+        let state = |left: f32| if left < 0.34 { 1.0 } else if left < 0.67 { 0.5 } else { 0.0 };
+        let levels = [
+            if hunters.iter().any(|h| h.1) { 1.0 } else if hunters.is_empty() { 0.0 } else { 0.5 },
+            if me.exposure > 0.6 { 1.0 } else if me.exposure > 0.1 { 0.5 } else { 0.0 },
+            state(me.state.hull as f32 / 15.0),
+            state(weak(Kind::Engine)),
+            state(weak(Kind::Gun)),
+            state(weak(Kind::Drive)),
+        ];
+        for (place, level) in cockpit::LAMPS.into_iter().zip(levels).filter(|(_, l)| *l > 0.0) {
+            let p = at + me.rot.rotate(place + vec3(0.0, 0.008, -0.006));
+            let c = if level > 0.75 { [5.0, 0.35, 0.15] } else { [3.6, 1.7, 0.2] }.map(|c| c * blink(level > 0.75));
+            frame.world.glows.push(Glow { from: arr(p, 0.026), to: arr(p, 0.0), color: [c[0], c[1], c[2], 0.0] });
+        }
+    }
+
+    /// The holograms: displays in the air around the player's seat, or beside their
+    /// ship when they look at it from outside, then models of ships.
+    fn add_displays(&self, frame: &mut Frame, battle: &Battle) {
+        let Some(me) = battle.me().filter(|m| m.state.alive()) else { return };
+        let target = battle.alive_target(self.target);
+        let share = |s: &Shown| s.state.parts.map(|p| p as f32 / PART_LEVELS as f32);
+        frame.systems = [share(me), target.map_or([1.0; PARTS], share)];
+        let at = me.pos - self.camera.pos;
+        // A pane in front of someone whose eyes are at `eye`.
+        let mut hang = |what: Display, eye: Vec3, rot: Quat, [yaw, down, far, high]: [f32; 4], light: f32| {
+            let turn = |k: f32| rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), yaw * k) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), down * k);
+            // Turned only partly towards the eyes, its lines stay level on the screen.
+            let (to, r) = (turn(1.0), turn(0.12));
+            let which = 3 + Display::ALL.iter().position(|d| *d == what).unwrap_or(0);
+            frame.holos[which].push(ShipInstance { place: arr(eye + to.rotate(Vec3::FORWARD * far), high), rot: [r.x, r.y, r.z, r.w], tint: [1.0, 1.0, 1.0, light], state: [0.0; 4], ..Default::default() });
+        };
+        let big = target.is_some_and(|t| t.state.class == Class::Frigate);
+        if !self.cockpit {
+            // Beside the ship, a little turned towards it.
+            let far = 10.0;
+            let half = (self.camera.fov * 0.5).tan() * far;
+            let mut beside = |what: Display, x: f32, y: f32, high: f32| {
+                let high = high * half;
+                let wide = high * what.aspect();
+                let place = vec3(x * (half * self.aspect - wide * 0.56 - 0.08 * half), y * (half - high * 0.5 - 0.05 * half), far);
+                let turn = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), x * 0.22);
+                let r = self.camera.rot * turn;
+                let which = 3 + Display::ALL.iter().position(|d| *d == what).unwrap_or(0);
+                let place = self.camera.rot.rotate(place);
+                frame.holos[which].push(ShipInstance { place: arr(place, high), rot: [r.x, r.y, r.z, r.w], tint: [1.0, 1.0, 1.0, 0.85], state: [0.0; 4], ..Default::default() });
+            };
+            beside(if self.helm { Display::Systems } else { Display::Own }, -1.0, -1.0, 0.56);
+            beside(Display::Radar, 1.0, -1.0, 0.56);
+            beside(Display::Squad, -1.0, 1.0, 0.52);
+            if big {
+                beside(Display::Target, 1.0, 1.0, 0.52);
+            }
+            beside(Display::Strip, 0.0, -1.0, 0.12);
+            beside(Display::Banner, 0.0, 0.92, 0.20);
+            return;
+        }
+        if !self.helm {
+            let eye = at + me.rot.rotate(EYE);
+            hang(Display::Banner, eye, me.rot, [0.0, -0.27, 0.95, 0.085], 1.0);
+            hang(Display::Strip, eye, me.rot, [0.0, 0.088, 0.95, 0.066], 1.0);
+            if big {
+                hang(Display::Target, eye, me.rot, [0.41, -0.09, 0.95, 0.24], 0.8);
+            }
+            if let Some(t) = target {
+                let size = if big { 0.075 / 165.0 } else { 0.055 / 8.6 };
+                add_model(frame, t, 1, at + me.rot.rotate(cockpit::PROJECTOR + vec3(0.0, if big { 0.03 } else { 0.0 }, 0.0)), t.rot, size, 1.4);
+            }
+            return;
+        }
+        let ground = at + me.rot.rotate(floor(me.state.team));
+        let eye = ground + me.rot.rotate(bridge::EYE);
+        hang(Display::Systems, eye, me.rot, [-0.54, 0.215, 2.2, 0.76], 0.9);
+        hang(Display::Radar, eye, me.rot, [0.345, 0.225, 2.1, 0.62], 0.9);
+        hang(Display::Squad, eye, me.rot, [0.655, 0.205, 2.4, 0.72], 0.9);
+        hang(Display::Banner, eye, me.rot, [0.0, -0.36, 3.0, 0.32], 1.0);
+        hang(Display::Strip, eye, me.rot, [0.0, 0.425, 2.2, 0.13], 0.9);
+        if target.is_some() {
+            hang(Display::Target, eye, me.rot, [0.52, -0.13, 2.1, 0.60], 0.8);
+        }
+        // Over the projector, the ship turns slowly, with the light that carries it.
+        let table = ground + me.rot.rotate(vec3(0.0, bridge::FLOATS, bridge::TABLE));
+        let turn = me.rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), self.seconds * 0.22 + 1.1);
+        add_model(frame, me, 0, table, turn, 0.72 / 165.0, 1.0);
+        let low = table - me.rot.rotate(vec3(0.0, 0.58, 0.0));
+        frame.near.glows.push(Glow { from: arr(low, 0.55), to: arr(table, 0.0), color: [0.03, 0.11, 0.17, 0.0] });
     }
 
     fn follow(&mut self, battle: &Battle, dt: f32) {
         let Some(me) = battle.me() else { return };
+        self.move_body(me, dt);
         if !me.state.alive() {
-            // Stay and watch the explosion.
+            self.watch_wreck(battle, dt);
             return;
         }
-        let speed = me.vel.length() / me.state.class.specs().speed;
-        // Like a plane, the ship tilts before the view follows it.
-        let ease = if self.style == Style::Plane { 6.0 } else { 14.0 };
-        let ease_roll = if self.style == Style::Plane { 2.6 } else { 14.0 };
-        let (offset, k, k_roll) = if self.cockpit {
-            (vec3(0.0, 1.7, 2.0), 1.0, 1.0)
-        } else {
-            (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-ease * dt).exp(), 1.0 - (-ease_roll * dt).exp())
+        self.farewell = None;
+        let speed = (me.vel.length() / me.state.class.specs().speed).min(2.2);
+        let squeeze = battle.squeeze;
+        let (offset, k) = match (self.helm, self.cockpit) {
+            (true, false) => (vec3(0.0, 118.0, -345.0), 1.0),
+            // On the bridge.
+            (true, true) => (self.walk.map_or(frigate(me.state.team).bridge, |eye| floor(me.state.team) + eye), 1.0),
+            (false, true) => (EYE + self.head, 1.0),
+            (false, false) => (vec3(0.0, 6.0, -18.0 - 6.0 * speed), 1.0 - (-14.0 * dt).exp()),
         };
         // After a respawn, jump there at once.
-        let far = (self.camera.pos - me.pos).length() > 200.0;
-        // In the cockpit of a ship flown with a stick, the head stays still.
-        let ahead = self.style == Style::Plane || self.cockpit && !self.style.points();
-        let view = if ahead { me.rot } else { self.look };
-        let steady = if far || self.style.points() {
+        let far = (self.camera.pos - me.pos).length() > 200.0 + me.vel.length() * dt * 2.0;
+        // In a cockpit, the head stays still.
+        let view = if self.cockpit && !self.helm { me.rot } else { self.look };
+        let steady = if far || self.helm {
             view
         } else {
             let mut gap = self.steady.conjugate() * view;
             if gap.w < 0.0 {
                 gap = Quat { x: -gap.x, y: -gap.y, z: -gap.z, w: -gap.w };
             }
-            (self.steady * Quat::from_scaled_axis(vec3(gap.x * k, gap.y * k, gap.z * k_roll) * 2.0)).normalized()
+            (self.steady * Quat::from_scaled_axis(vec3(gap.x, gap.y, gap.z) * (2.0 * k))).normalized()
         };
         self.steady = steady;
         self.zoom += (if self.zoomed { 0.55 } else { 1.0 } - self.zoom) * (1.0 - (-12.0 * dt).exp());
@@ -161,11 +589,36 @@ impl Scene {
         let from = if self.cockpit { me.rot } else { steady };
         self.camera.pos = me.pos + from.rotate(offset);
         let hit = (1.0 - battle.since_im_hit * 3.0).max(0.0);
-        let wanted = (speed - 1.05).max(0.0) * 0.9 + if self.style == Style::Plane { me.strain() * 0.35 } else { 0.0 } + hit * 2.5;
+        let folding = me.state.fold.map_or(0.0, |f| battle.drawn_in(&f).0);
+        let wanted = if self.helm { hit * 0.8 + folding * folding * 1.6 } else { (speed - 1.05).max(0.0) * 0.9 + squeeze * 2.0 + hit * 2.5 };
         self.shake += (wanted - self.shake) * (1.0 - (-10.0 * dt).exp());
         let wave = |a: f32, b: f32| ((self.seconds * a).sin() + (self.seconds * b).sin()) * 0.0016 * self.shake;
         self.camera.rot = steady * Quat::from_scaled_axis(vec3(wave(61.0, 97.0), wave(53.0, 83.0), wave(41.0, 71.0)));
-        self.camera.fov = (1.05 + 0.12 * speed) * self.zoom;
+        // Heavy guns shoot far: their zoom is a real spyglass.
+        self.camera.fov = if self.helm { 1.1 * (1.0 - (1.0 - self.zoom) * 1.8) } else { (1.05 + 0.12 * speed + 0.3 * squeeze) * self.zoom };
+    }
+
+    /// The player's ship is lost: the camera backs off and turns slowly around it.
+    fn watch_wreck(&mut self, battle: &Battle, dt: f32) {
+        let mine = battle.my_id();
+        let Some(h) = battle.hulks.iter().rev().find(|h| Some(h.wreck.ship as usize) == mine) else { return };
+        let big = h.wreck.state.class == Class::Frigate;
+        let centre = h.wreck.whole(h.age).0;
+        let (from, far) = self.farewell.unwrap_or_else(|| {
+            let back = self.camera.pos - centre;
+            let inside = back.length() < if big { 200.0 } else { 6.0 };
+            let ahead = h.wreck.state.rotation().rotate(vec3(0.55, 0.38, -0.75));
+            (if inside { ahead } else { back }.normalized_or(ahead), if inside && big { 420.0 } else { back.length() })
+        });
+        let goal = if big { 640.0 } else { 75.0 };
+        let far = far + (goal - far) * (1.0 - (-0.9 * dt).exp());
+        let from = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), 0.06 * dt).rotate(from);
+        self.farewell = Some((from, far));
+        let to = -from;
+        let (yaw, pitch) = (to.x.atan2(to.z), -to.y.clamp(-1.0, 1.0).asin());
+        self.camera.rot = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), yaw) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), pitch);
+        self.camera.pos = centre + from * far;
+        self.camera.fov = 1.05;
     }
 
     /// Specks around the camera that show how fast it moves.
@@ -177,9 +630,129 @@ impl Scene {
             let fade = (1.0 - p.length() / DUST_BOX).max(0.0) * 0.5;
             if fade > 0.0 && p.length() > 8.0 {
                 let trail = velocity * 0.018;
-                frame.glows.push(Glow { from: arr(p, 0.07), to: arr(p + trail, 0.0), color: [fade * 0.8, fade * 0.9, fade, 0.0] });
+                frame.world.glows.push(Glow { from: arr(p, 0.07), to: arr(p + trail, 0.0), color: [fade * 0.8, fade * 0.9, fade, 0.0] });
             }
         }
+    }
+}
+
+/// The black hole that a ship carries, and its rings. `turn` is how far those
+/// have gone, in radians, and `work` how hard the hole bends space.
+#[allow(clippy::too_many_arguments)]
+fn add_core(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, turn: f32, work: f32, state: [f32; 2], broken: u32) {
+    let dead = parts(class, team).iter().enumerate().any(|(i, p)| p.kind == Kind::Drive && broken & 1 << i != 0);
+    // The rings stop, askew.
+    let (turn, work) = if dead { (0.6, 0.0) } else { (turn, work) };
+    let light = team_light(team);
+    let big = class == Class::Frigate;
+    let (at, radius) = if big { (at, frigate(team).core * (1.0 + 1.1 * work)) } else { (at + rot.rotate(FIGHTER_CORE.at), FIGHTER_CORE.radius * (1.0 + 0.5 * work)) };
+    // Tilted, so that it is seldom seen edge on.
+    let tilt = rot * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), if big { -0.12 } else { -0.5 });
+    if !dead {
+        frame.holes.push(Hole {
+        at,
+        radius,
+        axis: tilt.rotate(vec3(0.0, 1.0, 0.0)),
+        side: tilt.rotate(vec3(1.0, 0.0, 0.0)),
+        disc: 0.4 + 0.5 * work,
+        ring: 1.5 + 2.0 * work,
+        reach: radius * (8.0 + 4.0 * work),
+        color: light.map(|c| c * 0.9 + 0.1),
+    });
+    }
+    let mut ring = |size: f32, turned: Quat| {
+        let r = rot * turned;
+        frame.world.rings.push(ShipInstance {
+            place: arr(at, size),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.12 + 0.9 * work],
+            state: [state[0], state[1], 0.0, if dead { -1.0 } else { 0.0 }],
+            ..Default::default()
+        });
+    };
+    if !big {
+        ring(0.62, Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), turn * 1.3) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), 1.2));
+        return;
+    }
+    for (i, (size, faces, around)) in frigate(team).rings.into_iter().enumerate() {
+        let i = i as f32;
+        ring(size, Quat::from_axis_angle(around, turn * (0.7 + 0.5 * i) + 0.9 * i) * facing(faces));
+    }
+    if dead {
+        return;
+    }
+    let c = light.map(|c| (c + 0.1) * (0.08 + 0.35 * work));
+    frame.world.glows.push(Glow { from: arr(at, 46.0), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
+}
+
+/// How far a frigate is with its trip.
+#[derive(Clone, Copy)]
+enum Trip {
+    /// It folds space around itself: how far along, 0 to 1, and seconds left.
+    Going(f32, f32),
+    /// Seconds since it came out.
+    Out(f32),
+}
+
+/// How hard its black hole works then, 0 to 1.
+fn work_of(trip: Option<Trip>) -> f32 {
+    match trip {
+        Some(Trip::Going(t, _)) => t,
+        Some(Trip::Out(e)) => (1.0 - e / 1.5).max(0.0),
+        None => 0.0,
+    }
+}
+
+/// The bubble around a frigate that travels. Its own black hole draws space in,
+/// and the ship with it, until nothing is left; at the other end it all unfolds.
+/// `mine` is for the frigate the player is on: they go through with it.
+fn add_trip(frame: &mut Frame, at: Vec3, team: Team, trip: Trip, mine: bool) {
+    let smooth = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    let (size, pinch, glow, over) = match trip {
+        Trip::Going(t, left) => {
+            let end = smooth(1.0 - left / 0.7);
+            let tremble = (frame.seconds * (5.0 + 14.0 * t)).sin() * 0.035 * t;
+            (smooth(t * 2.0), 0.26 * t * t + tremble + 0.70 * end, 0.04 + 0.4 * t * t + end, 1.0 - left / 0.4)
+        }
+        Trip::Out(e) => {
+            let left = (1.0 - e / 1.0).max(0.0);
+            if left <= 0.0 {
+                return;
+            }
+            (1.0, 0.97 * left * left, 1.6 * left, 1.0 - e / 0.45)
+        }
+    };
+    let over = if mine { smooth(over) } else { 0.0 };
+    let radius = BUBBLE * size.max(0.05) + over * at.length() * 1.6;
+    frame.bubbles.push(Bubble { at, radius, pinch: pinch.clamp(0.0, 0.97), glow, color: team_light(team), ripple: false });
+}
+
+/// Around a frigate.
+const BUBBLE: f32 = 235.0;
+
+/// The place where a frigate will come out: space stirs there, without any hole.
+fn add_arrival(frame: &mut Frame, at: Vec3, team: Team, open: f32) {
+    let tremble = (frame.seconds * 7.0).sin() * 0.05 * open;
+    let color = team_light(team);
+    frame.bubbles.push(Bubble { at, radius: BUBBLE * (0.25 + 0.75 * open), pinch: (0.45 * open + tremble).max(0.0), glow: 0.12 * open, color, ripple: false });
+    let c = color.map(|c| (c + 0.1) * 0.12 * open);
+    frame.world.glows.push(Glow { from: arr(at, 200.0 * open + 20.0), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
+}
+
+/// What is left where a ship has gone through.
+fn add_mouth(frame: &mut Frame, m: &Mouth, at: Vec3) {
+    let t = m.age / m.life;
+    let color = team_light(m.team);
+    let closing = 1.0 - t / 0.4;
+    if m.left && closing > 0.0 {
+        frame.bubbles.push(Bubble { at, radius: BUBBLE * m.size * closing * closing, pinch: 0.96, glow: 1.6 * closing, color, ripple: false });
+    }
+    let fade = (1.0 - t).powi(2);
+    frame.bubbles.push(Bubble { at, radius: (120.0 + 1100.0 * t.sqrt()) * m.size, pinch: fade, glow: 0.16 * fade, color, ripple: true });
+    let flash = (1.0 - m.age / 0.35).max(0.0).powi(2) * if m.size < 0.5 { 0.4 } else { 2.0 };
+    if flash > 0.0 {
+        let c = color.map(|c| (c * 0.5 + 0.5) * flash);
+        frame.world.glows.push(Glow { from: arr(at, 300.0 * m.size), to: arr(at, 0.0), color: [c[0], c[1], c[2], 0.0] });
     }
 }
 
@@ -195,41 +768,316 @@ fn add_trail(frame: &mut Frame, s: &Shown, eye: Vec3) {
         if light > 0.01 {
             for side in 0..2 {
                 let color = [light * 0.75, light * 0.88, light, 0.0];
-                frame.glows.push(Glow { from: arr(a.0[side] - eye, 0.16), to: arr(b.0[side] - eye, 0.0), color });
+                frame.world.glows.push(Glow { from: arr(a.0[side] - eye, 0.16), to: arr(b.0[side] - eye, 0.0), color });
             }
         }
     }
 }
 
+/// A ship as a hologram, its parts lit by how they are. `which` is its place in
+/// `Frame::systems`.
+fn add_model(frame: &mut Frame, s: &Shown, which: usize, at: Vec3, rot: Quat, size: f32, light: f32) {
+    let list = if s.state.class == Class::Frigate { s.state.team as usize } else { 2 };
+    frame.holos[list].push(ShipInstance { place: arr(at, size), rot: [rot.x, rot.y, rot.z, rot.w], tint: [1.0, 1.0, 1.0, light], state: [which as f32, s.state.hull as f32 / 15.0, 0.0, 0.0], hull: hull_state(s.state.class, s.state.team, &s.state.zones, 1.0) });
+    // Guns are too small to see: each is a spark.
+    let blink = if (frame.seconds * 7.0).sin() > 0.0 { 1.0 } else { 0.2 };
+    for (part, left) in parts(s.state.class, s.state.team).iter().zip(frame.systems[which]) {
+        let wide = match part.kind {
+            Kind::Heavy => 7.0,
+            Kind::Flak => 3.6,
+            _ => continue,
+        } * size;
+        let c = if left <= 0.0 { [1.0 * blink, 0.06, 0.03] } else if left < 0.67 { [1.0, 0.5, 0.06] } else { [0.15, 0.7, 1.0] };
+        let p = at + rot.rotate(part.pos * size);
+        frame.near.glows.push(Glow { from: arr(p, wide * 1.6), to: arr(p, 0.0), color: [c[0] * light, c[1] * light, c[2] * light, 0.0] });
+    }
+}
+
+/// The frigate added last leaves out what `add_bridge` replaces.
+fn hide_bridge(frame: &mut Frame, team: Team) {
+    if let Some(ship) = frame.world.frigates[team as usize].last_mut() {
+        ship.place[3] = -1.0;
+    }
+}
+
+/// The bridge around the player, for a frigate at `at`, and its crew at work.
+/// `alarm` goes from 0 to 1.
+fn add_bridge(frame: &mut Frame, at: Vec3, rot: Quat, team: Team, alarm: f32) {
+    let light = team_light(team).map(|c| c * 0.8);
+    let origin = at + rot.rotate(floor(team));
+    let t = frame.seconds;
+    let mut put = |mesh: usize, place: Vec3, turn: Quat| {
+        let r = rot * turn;
+        frame.world.bridge[mesh].push(ShipInstance {
+            place: arr(origin + rot.rotate(place), 1.0),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0], light[1], light[2], -1.0 - alarm],
+            state: arr(place, 0.0),
+            ..Default::default()
+        });
+    };
+    put(0, Vec3::ZERO, Quat::IDENTITY);
+    let (across, upright) = (vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+    for (i, s) in bridge::crew().into_iter().enumerate() {
+        // Each has their own rhythm.
+        let own = i as f32 * 2.399;
+        let sway = |speed: f32| ((t * speed + own).sin() + (t * speed * 0.37 + own * 1.7).sin()) * 0.5;
+        // Holds a pose for a while, then moves on to the next.
+        let glance = {
+            let beat = t * 0.23 + own;
+            let at = |k: f32| (k * 12.9898 + own).sin();
+            let k = beat.floor();
+            at(k) + (at(k + 1.0) - at(k)) * ((beat - k - 0.85) / 0.15).clamp(0.0, 1.0)
+        };
+        let (mut place, mut turn, mut stride) = (s.at, s.turn, None);
+        if let Pose::Walking(far) = s.pose {
+            // Walks, stops for a moment, turns, and comes back.
+            let lap = (t * 0.055 + own).fract() * 2.0;
+            let (back, along) = (lap >= 1.0, (lap.fract() / 0.8).min(1.0));
+            let going = if back { 1.0 - along } else { along };
+            place.z += (going * 2.0 - 1.0) * far;
+            let about = ((lap.fract() - 0.8) / 0.2).max(0.0);
+            turn += std::f32::consts::PI * (about + if back { 1.0 } else { 0.0 });
+            stride = Some(if along < 1.0 { (place.z * 4.2).sin() * 0.5 } else { 0.0 });
+        }
+        let facing = Quat::from_axis_angle(upright, turn);
+        let seated = s.pose == Pose::Seated;
+        let lean = Quat::from_axis_angle(across, if seated { 0.05 + 0.04 * sway(0.5) } else { 0.015 * sway(0.7) });
+        let body = facing * lean;
+        put(if seated { 1 } else if s.officer { 6 } else { 2 }, place, body);
+        let high = usize::from(!seated);
+        let head = body * Quat::from_axis_angle(upright, glance * if seated { 0.5 } else { 0.8 }) * Quat::from_axis_angle(across, if seated { 0.16 + 0.08 * sway(0.4) } else { 0.0 });
+        put(3, place + body.rotate(vec3(0.0, bridge::NECK[high], 0.0)), head);
+        if seated {
+            let keys = body * Quat::from_axis_angle(upright, 0.10 * sway(1.9)) * Quat::from_axis_angle(across, 0.05 * sway(6.5));
+            put(4, place + body.rotate(vec3(0.0, bridge::SHOULDER[high], 0.0)), keys);
+        } else {
+            for side in [-1.0, 1.0] {
+                let swing = Quat::from_axis_angle(across, stride.unwrap_or(0.0) * side);
+                put(5, place + facing.rotate(vec3(side * 0.10, bridge::HIP, 0.0)), facing * swing);
+            }
+        }
+    }
+}
+
+/// The turrets of a frigate at `at`, seen from the camera, with their recoil
+/// and the flames of the small ones, `without` those at some places: the ones on
+/// the roof of the bridge would hang into the room.
 #[allow(clippy::too_many_arguments)]
-fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, damage: f32, hit: f32) {
+fn add_guns(frame: &mut Frame, guns: &Guns, at: Vec3, rot: Quat, team: Team, tick: f32, state: [f32; 2], without: &dyn Fn(Vec3) -> bool) {
     let light = team_light(team);
+    let part = |pos: Vec3, turn: Quat, broken: bool| {
+        let r = rot * turn;
+        ShipInstance {
+            place: arr(at + rot.rotate(pos), 1.0),
+            rot: [r.x, r.y, r.z, r.w],
+            tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, 0.0],
+            state: [state[0], state[1], 0.0, if broken { -1.0 } else { 0.0 }],
+            ..Default::default()
+        }
+    };
+    // 1 when the gun shoots, back to 0 after that many ticks.
+    let kick = |fired: Option<u32>, ticks: f32| fired.map_or(0.0, |f| (1.0 - (tick - f as f32).max(0.0) / ticks).max(0.0));
+    let place = |m: &Mount, t: &Turret, pivot: f32, back: f32, broken: bool| {
+        // The barrels of a destroyed one hang down.
+        let [house, barrels] = if broken { Turret { raise: -0.16, ..*t } } else { *t }.rotations(m);
+        let to = barrels.rotate(Vec3::FORWARD);
+        (part(m.pos, house, broken), part(m.pos + house.rotate(vec3(0.0, pivot, 0.0)) - to * back, barrels, broken), to)
+    };
+    let far = at.length();
+    if far < 9000.0 {
+        for (i, (g, m)) in guns.heavy.iter().zip(&mounts(team).heavy).enumerate() {
+            if without(m.pos) {
+                continue;
+            }
+            let (house, barrels, _) = place(m, &g.turret, HEAVY_PIVOT, kick(g.fired_at, 70.0).powi(2) * 4.0, guns.broken.0 & 1 << i != 0);
+            frame.world.turrets[0].push(house);
+            frame.world.turrets[1].push(barrels);
+        }
+    }
+    if far < 3500.0 {
+        for (i, (g, m)) in guns.flak.iter().zip(&mounts(team).flak).enumerate() {
+            if without(m.pos) {
+                continue;
+            }
+            let heat = kick(g.fired_at, 5.0);
+            let (house, barrels, to) = place(m, &g.turret, FLAK_PIVOT, heat * 0.9, guns.broken.1 & 1 << i != 0);
+            if heat > 0.0 {
+                let end = vec3(barrels.place[0], barrels.place[1], barrels.place[2]) + rot.rotate(to) * 5.8;
+                let c = [5.0, 3.2, 1.4].map(|c| c * heat);
+                frame.world.glows.push(Glow { from: arr(end, 1.5), to: arr(end + rot.rotate(to) * (4.0 * heat), 0.0), color: [c[0], c[1], c[2], 0.0] });
+            }
+            frame.world.turrets[2].push(house);
+            frame.world.turrets[3].push(barrels);
+        }
+    }
+}
+
+/// Flames out of the zones of a hull that are open.
+fn add_breaches(frame: &mut Frame, at: Vec3, rot: Quat, team: Team, zones: &[u8; ZONES], vel: Vec3) {
+    let wind = -vel * (1.0 / vel.length().max(30.0));
+    for (i, &spot) in breaches(team).iter().enumerate().filter(|(i, _)| zones[*i] == 0) {
+        let foot = at + rot.rotate(spot);
+        for k in 0..4 {
+            let age = (frame.seconds * 0.55 + k as f32 * 0.25 + i as f32 * 0.37).fract();
+            let sway = vec3((i * 7 + k * 3) as f32, (i * 5 + k * 11) as f32, (i * 3 + k * 5) as f32);
+            let from = foot + rot.rotate(vec3(sway.x.sin() * 2.0, sway.y.sin() * 3.0, sway.z.sin() * 12.0)) + wind * (34.0 * age);
+            let heat = (1.0 - age).powi(2);
+            let color = [1.9 * heat + 0.07 * (1.0 - age), 0.65 * heat + 0.06 * (1.0 - age), 0.15 * heat * heat + 0.06 * (1.0 - age), i as f32 * 3.0 + k as f32];
+            frame.world.glows.push(Glow { from: arr(from, 3.5 + 8.0 * age), to: arr(from, 1.0), color });
+        }
+    }
+}
+
+/// A point on the side of the hull in the middle of each zone.
+fn breaches(team: Team) -> &'static [Vec3; ZONES] {
+    static ALL: LazyLock<[[Vec3; ZONES]; 2]> = LazyLock::new(|| {
+        [Team::Blue, Team::Red].map(|team| {
+            std::array::from_fn(|i| {
+                let side = if i < SLICES { -1.0 } else { 1.0 };
+                let z = stern(team) + ((i % SLICES) as f32 + 0.5) * HULL_LENGTH / SLICES as f32;
+                let from = vec3(side * 200.0, 3.0, z);
+                let to = vec3(side * 0.5, 3.0, z);
+                let hit = hull_blocks(team).iter().filter_map(|b| b.enter(from, to)).min_by(f32::total_cmp);
+                from + (to - from) * hit.unwrap_or(0.93)
+            })
+        })
+    });
+    &ALL[team as usize]
+}
+
+/// A destroyed ship, still in one piece or not: `chunks` are its pieces, and `guns`
+/// how its guns were.
+fn add_wreck(frame: &mut Frame, h: &Hulk, chunks: &[Chunk], guns: Option<&Guns>, tick: f32, eye: Vec3) {
+    let state = &h.wreck.state;
+    let (class, team) = (state.class, state.team);
+    let big = class == Class::Frigate;
+    let broken = (0..parts(class, team).len()).filter(|i| state.parts[*i] == 0).fold(0, |all, i| all | 1 << i);
+    let zones = h.zones();
+    let spare = (big && guns.is_none()).then(|| Guns::new(team));
+    let guns = guns.or(spare.as_ref());
+    if !h.apart {
+        let (at, rot) = h.wreck.whole(h.age);
+        let at = at - eye;
+        let left = 1.0 - h.age / h.wreck.burns().max(0.01);
+        let flicker = if (frame.seconds * 23.0).sin() + (frame.seconds * 37.0).sin() > -0.2 { 0.9 } else { 0.1 };
+        add_ship(frame, at, rot, class, team, flicker * left, [0.6 + 0.4 * (1.0 - left), 0.0], broken, &zones);
+        add_damage(frame, at, rot, class, team, broken, state.velocity());
+        add_core(frame, at, rot, class, team, h.age, if big { 1.0 - left } else { 0.0 }, [1.0, 0.0], broken);
+        if let Some(guns) = guns.filter(|_| big) {
+            add_guns(frame, guns, at, rot, team, tick, [0.5, 0.0], &|_| false);
+        }
+        if !big {
+            // It trails fire.
+            let back = state.velocity() * -0.10;
+            frame.world.glows.push(Glow { from: arr(at, 2.4), to: arr(at + back, 0.0), color: [2.6 * flicker, 0.9 * flicker, 0.2, 0.0] });
+        }
+        return;
+    }
+    let since = (h.age - h.wreck.burns()).max(0.0);
+    let reach = if big { 14_000.0 } else { 2500.0 };
+    // Fires go out, and the metal cools down.
+    let heat = 0.22 + 0.78 * (-since / if big { 25.0 } else { 6.0 }).exp();
+    let light = team_light(team).map(|c| c * 0.8);
+    for c in chunks {
+        let (at, middle) = (c.at - eye, c.middle - eye);
+        if middle.length() > reach {
+            continue;
+        }
+        let piece = ShipInstance {
+            place: arr(at, 1.0),
+            rot: [c.rot.x, c.rot.y, c.rot.z, c.rot.w],
+            tint: [light[0], light[1], light[2], heat],
+            state: [0.8, 0.0, 0.0, broken as f32],
+            hull: hull_state(class, team, &zones, 2.0),
+        };
+        frame.world.pieces[mesh_of(class, team, c.number)].push(piece);
+        if let Some(guns) = guns.filter(|_| big) {
+            add_guns(frame, guns, at, c.rot, team, tick, [0.8, 0.0], &|p| piece_of(class, team, p) != c.number);
+        }
+        // Flames where it was torn off, for a while.
+        let burning = 1.0 - since / if big { 28.0 } else { 5.0 };
+        if burning <= 0.0 || middle.length() > 6000.0 {
+            continue;
+        }
+        let size = c.piece.radius * 0.22;
+        for k in 0..6 {
+            let own = k as f32 * 2.4 + c.number as f32;
+            let age = (frame.seconds * 0.35 + own * 0.37).fract();
+            let foot = vec3(own.sin() * 0.3, (own * 1.7).cos() * 0.2, if k % 2 == 0 { 0.55 } else { -0.55 }) * c.piece.radius;
+            let from = c.rot.rotate(c.piece.middle + foot) + at + c.rot.rotate(foot * 0.5) * age;
+            let fire = (1.0 - age).powi(2) * burning;
+            let color = [2.4 * fire + 0.08 * burning, 0.85 * fire + 0.07 * burning, 0.2 * fire * fire + 0.07 * burning, own * 9.0];
+            frame.world.glows.push(Glow { from: arr(from, size * (0.4 + 1.0 * age) * burning.sqrt()), to: arr(from, 1.0), color });
+        }
+    }
+    // Plates that fly off in all directions.
+    let centre = h.wreck.whole(h.age).0 - eye;
+    let (count, spread, sizes) = if big { (46, 210.0, (2.5, 8.0)) } else { (9, 34.0, (0.5, 1.4)) };
+    if centre.length() > if big { 5000.0 } else { 900.0 } {
+        return;
+    }
+    let mut rng = Rng::new(h.wreck.serial as u64 * 977 + class as u64);
+    for _ in 0..count {
+        let start = state.rotation().rotate(vec3(0.0, 0.0, rng.range(-1.0, 1.0) * class.specs().half_length));
+        let way = rng.in_box(1.0) * rng.range(0.4, 1.0);
+        let axis = rng.in_box(1.0).normalized_or(Vec3::FORWARD);
+        let turn = Quat::from_scaled_axis(axis * (rng.range(0.2, 1.1) * since + rng.range(0.0, 6.0)));
+        let at = centre + start + way * (spread * (1.0 - (-since / 3.5).exp()) + since * 0.15);
+        let size = rng.range(sizes.0, sizes.1);
+        let tint = [light[0], light[1], light[2], heat];
+        frame.world.pieces[PLATE].push(ShipInstance { place: arr(at, size), rot: [turn.x, turn.y, turn.z, turn.w], tint, state: [0.5, 0.0, 0.0, 0.0], ..Default::default() });
+    }
+}
+
+/// Fire and glowing smoke where parts are destroyed, left behind by the ship.
+fn add_damage(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, broken: u32, vel: Vec3) {
+    const PUFFS: usize = 5;
+    let wind = -vel * (1.0 / vel.length().max(20.0));
+    for (i, p) in parts(class, team).iter().enumerate().filter(|(i, _)| broken & 1 << i != 0) {
+        // The place of a black hole is empty.
+        let size = p.radius * if p.kind == Kind::Drive { 0.6 } else { 1.0 };
+        let foot = at + rot.rotate(p.pos);
+        for k in 0..PUFFS {
+            let age = (frame.seconds * 0.7 + k as f32 / PUFFS as f32 + i as f32 * 0.37).fract();
+            let sway = vec3((i * 7 + k * 3) as f32, (i * 5 + k * 11) as f32, (i * 3 + k * 5) as f32) * 1.7;
+            let sway = vec3(sway.x.sin(), sway.y.sin(), sway.z.sin()) * (size * 0.5);
+            let from = foot + sway + wind * (size * 6.0 * age);
+            let heat = (1.0 - age).powi(2);
+            let color = [2.2 * heat + 0.10 * (1.0 - age), 0.8 * heat + 0.09 * (1.0 - age), 0.2 * heat * heat + 0.09 * (1.0 - age), from.x + size];
+            frame.world.glows.push(Glow { from: arr(from, size * (0.45 + 1.1 * age)), to: arr(from, 1.0), color });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_ship(frame: &mut Frame, at: Vec3, rot: Quat, class: Class, team: Team, power: f32, state: [f32; 2], broken: u32, zones: &[u8; ZONES]) {
+    let light = team_light(team);
+    let all = || parts(class, team).iter().enumerate();
+    let works = |i: usize| broken & 1 << i == 0;
+    let lit = class == Class::Frigate && all().any(|(i, p)| p.kind == Kind::Drive && works(i));
     let ship = ShipInstance {
         place: arr(at, 1.0),
         rot: [rot.x, rot.y, rot.z, rot.w],
         tint: [light[0] * 0.8, light[1] * 0.8, light[2] * 0.8, power],
-        state: [damage, hit, 0.0, 0.0],
+        state: [state[0], state[1], if lit { 0.12 } else { 0.0 }, broken as f32],
+        hull: hull_state(class, team, zones, 1.0),
     };
     let engines: &[(Vec3, f32)] = match class {
-        Class::Fighter => &[(vec3(1.9, 0.15, -6.0), 1.0), (vec3(-1.9, 0.15, -6.0), 1.0)],
-        Class::Frigate => &[
-            (vec3(10.0, 5.0, -149.0), 9.0),
-            (vec3(-10.0, 5.0, -149.0), 9.0),
-            (vec3(10.0, -7.0, -149.0), 9.0),
-            (vec3(-10.0, -7.0, -149.0), 9.0),
-            (vec3(36.0, -2.0, -122.0), 8.0),
-            (vec3(-36.0, -2.0, -122.0), 8.0),
-        ],
+        Class::Fighter => &[(vec3(-1.9, 0.15, -6.0), 1.0), (vec3(1.9, 0.15, -6.0), 1.0)],
+        Class::Frigate => &frigate(team).engines,
     };
     match class {
-        Class::Fighter => frame.fighters.push(ship),
-        Class::Frigate => frame.frigates.push(ship),
+        Class::Fighter => frame.world.fighters.push(ship),
+        Class::Frigate => frame.world.frigates[team as usize].push(ship),
     }
     let back = rot.rotate(vec3(0.0, 0.0, -1.0));
-    for &(p, size) in engines {
+    // In the same order as the parts.
+    let running = all().filter(|(_, p)| p.kind == Kind::Engine).map(|(i, _)| works(i));
+    for (&(p, size), _) in engines.iter().zip(running).filter(|e| e.1) {
         let from = at + rot.rotate(p);
         let c = light.map(|c| (c + 0.1) * (0.2 + 2.2 * power));
-        frame.glows.push(Glow {
+        frame.world.glows.push(Glow {
             from: arr(from, size * 0.9),
             to: arr(from + back * (size * (0.5 + 5.0 * power)), 0.0),
             color: [c[0], c[1], c[2], 0.0],

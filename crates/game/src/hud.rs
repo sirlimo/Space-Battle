@@ -1,15 +1,19 @@
-//! Menus and flight instruments.
+//! Menus, and what is projected in front of the pilot.
 
 use battle_core::ai::lead;
-use battle_core::math::{Vec3, vec3};
-use battle_core::sim::{Class, SHOT_SPEED, Team};
+use battle_core::math::Vec3;
+use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
+use battle_core::parts::{Kind, parts};
+use battle_core::sim::{Class, SHOT_SPEED};
+use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
-use session::link::Status;
 
 use crate::battle::{Battle, Shown};
-use crate::pilot::{Pilot, Style};
+use crate::pilot::Pilot;
 use crate::render::Camera;
 use crate::settings::Settings;
+use crate::squad::Leader;
+use crate::walk::Near;
 
 #[derive(Default)]
 pub struct Menu {
@@ -27,12 +31,11 @@ pub enum Choice {
 
 const BLUE: Color32 = Color32::from_rgb(90, 175, 255);
 const RED: Color32 = Color32::from_rgb(255, 95, 70);
+/// Light projected on the glass.
+const LIGHT: Color32 = Color32::from_rgb(150, 240, 255);
 const SOFT: Color32 = Color32::from_rgb(190, 205, 220);
+const GREEN: Color32 = Color32::from_rgb(120, 230, 140);
 const AMBER: Color32 = Color32::from_rgb(255, 190, 80);
-
-fn color(team: Team) -> Color32 {
-    if team == Team::Blue { BLUE } else { RED }
-}
 
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -65,7 +68,7 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
     panel(ctx, "menu", 460.0, |ui| {
         if menu.show_options {
             battle_options(ui, settings);
-            options(ui, settings);
+            ui.scope(|ui| options(ui, settings));
             if ui.button("Retour").clicked() {
                 menu.show_options = false;
             }
@@ -107,29 +110,29 @@ fn battle_options(ui: &mut egui::Ui, s: &mut Settings) {
 fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.volume, 0.0..=1.0).text("volume"));
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
-    ui.horizontal(|ui| {
-        ui.label("Pilotage :");
-        for style in Style::ALL {
-            ui.selectable_value(&mut s.style, style, style.name());
-        }
-    });
-    ui.label(RichText::new(s.style.how()).size(13.0).color(SOFT));
     ui.checkbox(&mut s.help, "Aide à la visée : les tirs vont vers la cible proche du viseur");
-    if s.style == Style::Plane {
-        ui.checkbox(&mut s.pull, "Tirer la souris vers soi lève le nez");
-    } else {
-        ui.checkbox(&mut s.invert, "Inverser haut et bas");
-    }
+    ui.checkbox(&mut s.invert, "Inverser haut et bas");
     ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
     for (key, what) in [
         ("Clic gauche", "tirer"),
-        ("F ou molette", "choisir la cible ; garder enfoncé pour zoomer"),
-        ("Clic droit", if s.style.brakes() { "freiner et pivoter, puis propulsion" } else { "comme F" }),
-        ("Z / S", if s.style == Style::Weightless { "avancer, reculer" } else { "accélérer, ralentir" }),
+        ("F / X", "verrouiller, maintenir : toute une zone / tout libérer"),
+        ("Clic molette", "zoomer"),
+        ("Clic droit", "freiner et pivoter ; en frégate : zoomer"),
+        ("Z / S", "accélérer, ralentir"),
+        ("Q / D", "rouler ; en frégate : virer"),
+        ("R / Ctrl", "en frégate : monter, descendre"),
+        ("E", "prendre la barre d'une frégate ; à bord : se lever, s'asseoir"),
+        ("E maintenu", "quitter la frégate en chasseur"),
+        ("G", "foncer vers le combat visé, ou s'arrêter"),
+        ("G (frégate)", "maintenir puis relâcher : plier l'espace jusque-là"),
         ("Maj", "pleine puissance"),
-        ("V", "vue extérieure ou cockpit"),
-        ("1 à 5", "changer de pilotage en vol"),
-        ("Échap", "pause et code de la partie"),
+        ("V", "vue extérieure, ou cockpit et passerelle"),
+        ("F9", "mode dieu, pour l'hôte"),
+        ("1", "rappeler l'escouade en formation"),
+        ("Espace", "formation d'attaque ou d'esquive"),
+        ("2 / 3", "un ailier attaque / te couvre ; maintenir : tous"),
+        ("4", "l'escouade engage l'ennemi"),
     ] {
         ui.horizontal(|ui| {
             ui.add_sized([130.0, 18.0], egui::Label::new(RichText::new(key).color(AMBER)));
@@ -153,7 +156,7 @@ pub enum Pause {
     Leave,
 }
 
-pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>) -> Option<Pause> {
+pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>, god: &mut bool) -> Option<Pause> {
     let mut out = None;
     panel(ctx, "pause", 460.0, |ui| {
         ui.label(RichText::new("PAUSE").size(28.0).strong());
@@ -169,7 +172,10 @@ pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, p
         if ui.button("Reprendre").clicked() {
             out = Some(Pause::Resume);
         }
-        options(ui, settings);
+        if players.is_some() {
+            ui.checkbox(god, "Mode dieu : invincible, et l'ordinateur t'ignore (F9)");
+        }
+        ui.scope(|ui| options(ui, settings));
         if ui.button("Quitter la partie").clicked() {
             out = Some(Pause::Leave);
         }
@@ -182,8 +188,21 @@ pub struct Flight<'a> {
     pub camera: &'a Camera,
     pub pilot: &'a Pilot,
     pub target: u16,
+    pub leader: &'a Leader,
     pub hint: bool,
-    pub style_changed: bool,
+    /// The player asked for the helm of a frigate.
+    pub helm: bool,
+    /// At the helm, how far the fold being prepared goes.
+    pub reach: Option<f32>,
+    /// In a rush, the ship it leads to.
+    pub rush: Option<Option<usize>>,
+    /// On their feet on the bridge: what is within reach.
+    pub walk: Option<Near>,
+    /// How long E has been held to leave, 0 to 1.
+    pub leaving: Option<f32>,
+    pub god: bool,
+    /// The camera is behind the ship rather than in it.
+    pub camera_outside: bool,
 }
 
 pub fn flight(ctx: &egui::Context, f: &Flight) {
@@ -192,153 +211,188 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     let size = [area.width(), area.height()];
     let at = |p: Vec3| f.camera.on_screen(p, size).map(|s| pos2(s[0], s[1]));
     let centre = area.center();
-    let (me, score) = (f.battle.me(), f.battle.score());
+    let me = f.battle.me();
 
-    text(&paint, pos2(centre.x - 20.0, 18.0), Align2::RIGHT_TOP, 26.0, BLUE, &score[0].to_string());
-    text(&paint, pos2(centre.x + 20.0, 18.0), Align2::LEFT_TOP, 26.0, RED, &score[1].to_string());
-    text(&paint, pos2(centre.x, 50.0), Align2::CENTER_TOP, 13.0, SOFT, "vaisseaux détruits par chaque équipe");
-    if let Status::Connected { ping_ms: Some(ms), relayed } = f.battle.status() {
-        let how = if relayed { "par relais" } else { "direct" };
-        text(&paint, pos2(area.right() - 16.0, 16.0), Align2::RIGHT_TOP, 13.0, SOFT, &format!("{ms} ms, {how}"));
-    }
     if f.battle.silence > 2.0 {
         text(&paint, centre - vec2(0.0, 120.0), Align2::CENTER_CENTER, 20.0, AMBER, "L'hôte ne répond plus…");
     }
     let Some(me) = me else { return };
     if !me.state.alive() {
-        text(&paint, centre, Align2::CENTER_CENTER, 34.0, AMBER, "Vaisseau détruit");
+        let low = centre + vec2(0.0, area.height() * 0.30);
+        // Below the ship that burns.
+        text(&paint, low, Align2::CENTER_CENTER, 34.0, AMBER, "Vaisseau détruit");
         let left = f.battle.respawn_in().ceil();
-        text(&paint, centre + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
+        text(&paint, low + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
+        let (c, what) = if f.helm { (AMBER, "Tu repartiras à la barre d'une frégate (E : annuler)") } else { (SOFT, "E : repartir à la barre d'une frégate") };
+        text(&paint, low + vec2(0.0, 66.0), Align2::CENTER_CENTER, 16.0, c, what);
         return;
     }
 
-    if f.pilot.style == Style::Plane {
-        horizon(&paint, f.camera, me, &at);
-    }
-
-    for (id, s) in f.battle.living() {
-        if Some(id) == f.battle.my_id() || id as u16 == f.target {
-            continue;
-        }
-        let dist = (s.pos - me.pos).length();
-        let Some(p) = at(s.pos).filter(|p| area.contains(*p)) else { continue };
-        let c = color(s.state.team);
-        if s.state.human {
-            text(&paint, p - vec2(0.0, 16.0), Align2::CENTER_BOTTOM, 13.0, c, "Joueur");
-            diamond(&paint, p, 7.0, c);
-        } else if s.state.class == Class::Frigate {
-            text(&paint, p - vec2(0.0, 14.0), Align2::CENTER_BOTTOM, 12.0, c.gamma_multiply(0.7), &format!("Frégate {}", metres(dist)));
-        } else if dist < 2500.0 {
-            paint.circle_filled(p + vec2(0.0, -9.0), 1.8, c.gamma_multiply(0.8));
+    // Nothing is where it seems to be while space folds.
+    let journey = f.battle.journey();
+    let clear = !journey.under_way() || f.pilot.helm && f.camera_outside && !me.away && me.state.fold.is_some();
+    // Projected on the glass: only what helps to aim. Who is around, and how the
+    // ship does, is on its own displays, see `instruments`.
+    for (id, s) in f.battle.living().filter(|_| clear) {
+        if f.leader.locked(id as u16)
+            && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
+        {
+            diamond(&paint, p, 12.0, AMBER);
+            let sent = f.leader.attackers(id as u16);
+            if sent > 0 {
+                text(&paint, p + vec2(16.0, 0.0), Align2::LEFT_CENTER, 13.0, LIGHT, &format!("×{sent}"));
+            }
         }
     }
-    if let Some(t) = f.battle.alive_target(f.target) {
+    if clear {
+        folds(&paint, f, me, &at);
+    }
+    if let Some(t) = f.battle.alive_target(f.target).filter(|_| clear) {
         target(&paint, f, me, t, &at);
     }
 
     // Where the shots go, and where the mouse is pulling the nose.
-    if let Some(p) = at(me.pos + me.rot.rotate(Vec3::FORWARD) * 900.0) {
-        let c = if f.battle.since_i_hit < 0.12 || f.pilot.locked { AMBER } else { Color32::WHITE.gamma_multiply(0.85) };
+    if f.walk.is_some() {
+        paint.circle_filled(centre, 2.0, SOFT);
+    } else if clear
+        && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * if f.pilot.helm { SHELL_RANGE * 0.6 } else { 900.0 })
+    {
+        let c = if f.battle.since_i_hit < 0.12 || f.pilot.locked { AMBER } else { LIGHT };
         for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
             paint.line_segment([p + d * 6.0, p + d * 15.0], Stroke::new(2.0, c));
         }
-        if !f.pilot.style.points() {
+        if f.pilot.helm {
+            turrets(&paint, f, p);
+        } else {
             let pull = Vec2::from(f.pilot.stick) * 110.0;
             if pull.length() > 14.0 {
                 paint.line_segment([p + pull.normalized() * 18.0, p + pull], Stroke::new(1.0, SOFT.gamma_multiply(0.35)));
             }
             paint.circle_stroke(p + pull, 5.0, Stroke::new(1.5, SOFT));
+            // Thrust gathered by braking.
+            if f.battle.charge > 0.0 {
+                gauge(&paint, p, f.battle.charge, if f.battle.charge >= 1.0 { AMBER } else { BLUE });
+            }
         }
-        if f.battle.since_kill < 1.6 {
-            text(&paint, p + vec2(0.0, 56.0), Align2::CENTER_CENTER, 20.0, AMBER, "Ennemi détruit !");
-        }
+        hunters(&paint, f, p);
     }
 
-    // Thrust gathered by braking.
-    if f.battle.charge > 0.0
+    if let Some(zone) = f.leader.zone()
         && let Some(p) = at(me.pos + f.pilot.sight(me.rot) * 900.0)
     {
-        let n = (f.battle.charge * 40.0).ceil() as usize;
-        let points = (0..=n).map(|i| p + 27.0 * Vec2::angled(i as f32 / 40.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2)).collect();
-        let c = if f.battle.charge >= 1.0 { AMBER } else { BLUE };
-        paint.add(egui::Shape::line(points, Stroke::new(3.0, c)));
+        let radius = zone.tan() / (f.camera.fov * 0.5).tan() * area.height() * 0.5;
+        paint.circle_stroke(p, radius, Stroke::new(1.5, AMBER));
     }
-    // Where the player points, which the ship follows.
-    if f.pilot.style.points()
-        && let Some(p) = at(me.pos + f.pilot.look.rotate(Vec3::FORWARD) * 900.0)
-    {
-        let c = if f.pilot.locked { AMBER } else { Color32::WHITE };
-        paint.circle_stroke(p, 17.0, Stroke::new(2.0, c));
-        paint.circle_filled(p, 2.0, c);
-    }
-    let mut x = 24.0;
-    for (i, s) in Style::ALL.into_iter().enumerate() {
-        let on = s == f.pilot.style;
-        let label = format!("{} {}", i + 1, s.name());
-        let c = if on { AMBER } else { SOFT.gamma_multiply(0.55) };
-        text(&paint, pos2(area.left() + x, 24.0), Align2::LEFT_CENTER, 13.0, c, &label);
-        x += 14.0 + label.chars().count() as f32 * 7.0;
-    }
-    if f.style_changed {
-        text(&paint, centre - vec2(0.0, 190.0), Align2::CENTER_CENTER, 24.0, AMBER, f.pilot.style.name());
-        text(&paint, centre - vec2(0.0, 160.0), Align2::CENTER_CENTER, 15.0, Color32::WHITE, f.pilot.style.how());
+    let offer = if let Some(share) = f.leaving.filter(|s| *s > 0.3) {
+        let left = pos2(centre.x - 60.0, area.bottom() - 84.0);
+        paint.line_segment([left, left + vec2(120.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
+        paint.line_segment([left, left + vec2(120.0 * share.min(1.0), 0.0)], Stroke::new(5.0, GREEN));
+        Some("Tu repars en chasseur…".to_owned())
+    } else if let Some(near) = f.walk {
+        let what = match near {
+            Near::Seat => "E : s'asseoir et commander la frégate",
+            Near::Door => "E : repartir en chasseur",
+            Near::Nothing => "",
+        };
+        text(&paint, centre + vec2(0.0, 60.0), Align2::CENTER_CENTER, 18.0, GREEN, what);
+        None
+    } else {
+        None
+    };
+    if let Some(what) = offer {
+        text(&paint, pos2(centre.x, area.bottom() - 56.0), Align2::CENTER_CENTER, 15.0, GREEN, &what);
     }
 
-    // Ship's state, bottom left.
-    for (i, (name, hp)) in ["Coque", "Moteurs", "Armes"].iter().zip(me.state.hp).enumerate() {
-        let y = area.bottom() - 92.0 + i as f32 * 26.0;
-        bar(&paint, pos2(24.0, y), name, hp as f32 / 15.0);
-    }
-    let x = area.right() - 24.0;
-    text(&paint, pos2(x, area.bottom() - 92.0), Align2::RIGHT_CENTER, 24.0, Color32::WHITE, &format!("{:.0} m/s", me.vel.length()));
-    text(&paint, pos2(x, area.bottom() - 66.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Gaz {:.0} %", f.pilot.throttle * 100.0));
-    text(&paint, pos2(x, area.bottom() - 40.0), Align2::RIGHT_CENTER, 14.0, SOFT, &format!("Ennemis détruits : {}", f.battle.kills()));
     if f.hint {
-        let line = "1 à 5 : pilotage    Clic gauche : tirer    F : cible et zoom    Maj : pleine puissance    V : cockpit    Échap : commandes";
-        text(&paint, pos2(centre.x, area.bottom() - 26.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
+        let line = if f.walk.is_some() {
+            "Z Q S D : marcher    Maj : courir    Souris : regarder    E : s'asseoir, ou sortir par la porte du fond    Échap : aide"
+        } else if f.pilot.helm {
+            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : pont    E : se lever    Échap : aide"
+        } else {
+            "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    G : foncer au loin    Maj : pleine puissance    V : cockpit    Échap : aide"
+        };
+        text(&paint, pos2(centre.x, 18.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
 }
 
-/// Lines that stay level while the ship tilts, as in a fighter plane.
-fn horizon(paint: &Painter, camera: &Camera, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
-    let up = vec3(0.0, 1.0, 0.0);
-    let ahead = camera.rot.rotate(Vec3::FORWARD);
-    let flat = ahead - up * ahead.dot(up);
-    // Looking straight up or down, there is no side to draw it on.
-    let shown = ((flat.length() - 0.15) * 5.0).clamp(0.0, 1.0);
-    let heading = flat.normalized_or(Vec3::FORWARD);
-    let side = up.cross(heading);
-    let point = |pitch: f32, x: f32| at(camera.pos + (heading * pitch.cos() + up * pitch.sin() + side * x) * 1000.0);
-    for step in -5i32..=5 {
-        let pitch = (step as f32 * 15.0).to_radians();
-        let (from, to, light) = if step == 0 { (0.10, 0.42, 0.55) } else { (0.10, 0.18, 0.3) };
-        let c = SOFT.gamma_multiply(light * shown);
-        for s in [-1.0, 1.0] {
-            let (Some(a), Some(b)) = (point(pitch, s * from), point(pitch, s * to)) else { continue };
-            if step < 0 {
-                paint.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(1.5, c), 6.0, 5.0));
-            } else {
-                paint.line_segment([a, b], Stroke::new(1.5, c));
-            }
-            if step != 0 {
-                paint.text(b + (b - a).normalized() * 14.0, Align2::CENTER_CENTER, (step * 15).abs(), FontId::proportional(11.0), c);
-            }
-        }
+/// Where the player's frigate would come out of folded space, and what a rush leads
+/// to.
+fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    let area = paint.clip_rect();
+    let shown = |p: Vec3| at(p).filter(|p| area.contains(*p));
+    let sight = f.pilot.sight(me.rot);
+    if let Some(reach) = f.reach
+        && let Some(p) = shown(me.pos + sight * reach)
+    {
+        paint.circle_stroke(p, 22.0, Stroke::new(2.0, GREEN));
+        text(paint, p + vec2(0.0, -28.0), Align2::CENTER_BOTTOM, 15.0, GREEN, &format!("Arrivée à {}  (relâche G)", metres(reach)));
     }
-    // Where the ship is really going: it slides outwards in turns.
-    if let Some(p) = at(me.pos + me.vel.normalized_or(Vec3::FORWARD) * 900.0) {
-        let stroke = Stroke::new(1.5, BLUE.gamma_multiply(0.7));
-        paint.circle_stroke(p, 4.0, stroke);
-        for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0)] {
-            paint.line_segment([p + d * 4.0, p + d * 10.0], stroke);
-        }
+    if f.pilot.helm || !me.works(Kind::Drive) {
+        return;
+    }
+    let goal = match f.rush {
+        Some(goal) => goal.and_then(|id| Some((id, (f.battle.alive_target(id as u16)?.pos - me.pos).length()))),
+        None if f.battle.warp < 0.0 => return,
+        None => f.battle.rush_goal(sight),
+    };
+    if let Some((id, dist)) = goal
+        && let Some(p) = f.battle.alive_target(id as u16).and_then(|s| shown(s.pos))
+    {
+        let what = if f.rush.is_some() { metres(dist) } else { format!("G : y foncer ({})", metres(dist)) };
+        paint.circle_stroke(p, 15.0, Stroke::new(1.5, GREEN.gamma_multiply(0.8)));
+        text(paint, p + vec2(20.0, 0.0), Align2::LEFT_CENTER, 13.0, GREEN, &what);
+    }
+}
+
+/// Around the sight: an arc for each heavy turret. It fills up while the
+/// turret loads, and lights up when it points at the sight.
+fn turrets(paint: &Painter, f: &Flight, at: Pos2) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let Some(turrets) = f.battle.my_turrets() else { return };
+    let step = TAU / turrets.len() as f32;
+    for (i, (aligned, loaded)) in turrets.into_iter().enumerate() {
+        let from = i as f32 * step - FRAC_PI_2 + 0.07;
+        let arc = |share: f32| (0..=8).map(|k| at + 28.0 * Vec2::angled(from + (step - 0.14) * share * k as f32 / 8.0)).collect();
+        paint.add(egui::Shape::line(arc(1.0), Stroke::new(3.0, Color32::from_black_alpha(130))));
+        let c = if !aligned { SOFT.gamma_multiply(0.35) } else if loaded >= 1.0 { AMBER } else { SOFT };
+        paint.add(egui::Shape::line(arc(loaded), Stroke::new(3.0, c)));
+    }
+    if turrets.iter().all(|t| !t.0) {
+        text(paint, at + vec2(0.0, 44.0), Align2::CENTER_CENTER, 13.0, SOFT, "les canons tournent ou n'ont pas l'angle");
+    }
+}
+
+/// Around the sight: an arrow towards each enemy that aims at the player,
+/// bright if it can hit now.
+fn hunters(paint: &Painter, f: &Flight, sight: Pos2) {
+    let hunters = f.battle.hunters();
+    if hunters.is_empty() {
+        return;
+    }
+    for (pos, close) in &hunters {
+        let v = f.camera.rot.conjugate().rotate(*pos - f.camera.pos);
+        let dir = vec2(v.x, -v.y).normalized();
+        let side = vec2(-dir.y, dir.x) * if *close { 7.0 } else { 5.0 };
+        let p = sight + dir * 46.0;
+        let c = if *close { RED } else { RED.gamma_multiply(0.75) };
+        paint.add(egui::Shape::convex_polygon(vec![p + dir * if *close { 13.0 } else { 9.0 }, p + side, p - side], c, Stroke::NONE));
     }
 }
 
 fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
     let area = paint.clip_rect();
-    let c = color(t.state.team);
+    let c = LIGHT;
     let dist = (t.pos - me.pos).length();
+    let speed = if f.pilot.helm { SHELL_SPEED } else { SHOT_SPEED };
+    let aimed = f.battle.aimed_part(t, f.pilot.sight(me.rot), speed);
+    if let Some((i, place)) = aimed
+        && let Some(p) = at(place).filter(|p| area.contains(*p))
+    {
+        // The system in the sight, and how much of it is left.
+        let share = t.state.parts[i] as f32 / state::PART_LEVELS as f32;
+        paint.circle_stroke(p, 12.0, Stroke::new(1.5, AMBER));
+        text(paint, p - vec2(0.0, 16.0), Align2::CENTER_BOTTOM, 14.0, AMBER, &format!("{}  {:.0} %", single(parts(t.state.class, t.state.team)[i].kind), share * 100.0));
+    }
     if let Some(p) = at(t.pos).filter(|p| area.contains(*p)) {
         let sp = t.state.class.specs();
         let half = ((sp.radius + sp.half_length) / dist.max(1.0) * area.height()).clamp(14.0, 260.0);
@@ -347,15 +401,14 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
             paint.line_segment([corner, corner - vec2(x * 9.0, 0.0)], Stroke::new(2.0, c));
             paint.line_segment([corner, corner - vec2(0.0, y * 9.0)], Stroke::new(2.0, c));
         }
-        text(paint, p + vec2(0.0, half + 6.0), Align2::CENTER_TOP, 13.0, c, &metres(dist));
-        let hull = t.state.hp[0] as f32 / 15.0;
-        let left = p + vec2(-24.0, half + 24.0);
-        paint.line_segment([left, left + vec2(48.0, 0.0)], Stroke::new(3.0, Color32::from_black_alpha(140)));
-        paint.line_segment([left, left + vec2(48.0 * hull, 0.0)], Stroke::new(3.0, c));
+        let shield = t.state.shield as f32 / 15.0;
+        let what = if shield > 0.0 { format!("{}   bouclier {:.0} %", metres(dist), shield * 100.0) } else { format!("{}   coque {:.0} %", metres(dist), t.state.hull as f32 / 0.15) };
+        text(paint, p + vec2(0.0, half + 6.0), Align2::CENTER_TOP, 14.0, c, &what);
         // Aim here to hit a moving target.
-        if dist < Class::Fighter.specs().range {
-            let aim = lead(me.pos, t.pos, t.vel, SHOT_SPEED);
-            if let Some(a) = at(me.pos + aim * 900.0) {
+        let range = if f.pilot.helm { SHELL_RANGE } else { Class::Fighter.specs().range };
+        if dist < range {
+            let aim = lead(me.pos, aimed.map_or(t.pos, |a| a.1), t.vel, speed);
+            if let Some(a) = at(me.pos + aim * dist) {
                 paint.circle_stroke(a, 9.0, Stroke::new(2.0, AMBER));
                 paint.circle_filled(a, 2.0, AMBER);
             }
@@ -371,7 +424,14 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
     text(paint, p - dir * 18.0, Align2::CENTER_CENTER, 13.0, c, &metres(dist));
 }
 
-fn metres(d: f32) -> String {
+/// A ring around the sight that fills up.
+fn gauge(paint: &Painter, at: Pos2, share: f32, c: Color32) {
+    let n = (share * 40.0).ceil() as usize;
+    let points = (0..=n).map(|i| at + 27.0 * Vec2::angled(i as f32 / 40.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2)).collect();
+    paint.add(egui::Shape::line(points, Stroke::new(3.0, c)));
+}
+
+pub fn metres(d: f32) -> String {
     if d < 1000.0 { format!("{d:.0} m") } else { format!("{:.1} km", d / 1000.0).replace('.', ",") }
 }
 
@@ -386,14 +446,37 @@ fn text(paint: &Painter, at: Pos2, align: Align2, size: f32, c: Color32, what: &
     paint.text(at, align, what, font, c);
 }
 
-fn bar(paint: &Painter, at: Pos2, name: &str, share: f32) {
-    let c = if share > 0.5 { BLUE } else if share > 0.25 { AMBER } else { RED };
-    text(paint, at, Align2::LEFT_CENTER, 14.0, SOFT, name);
-    let left = at + vec2(76.0, 0.0);
-    paint.line_segment([left, left + vec2(180.0, 0.0)], Stroke::new(8.0, Color32::from_black_alpha(150)));
-    if share > 0.0 {
-        paint.line_segment([left, left + vec2(180.0 * share, 0.0)], Stroke::new(8.0, c));
-    } else {
-        text(paint, left, Align2::LEFT_CENTER, 13.0, RED, "hors service");
+fn single(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Engine => "Moteur",
+        Kind::Gun => "Canon",
+        Kind::Heavy => "Tourelle d'artillerie",
+        Kind::Flak => "Canon DCA",
+        Kind::Bridge => "Passerelle",
+        Kind::Drive => "Trou noir",
+    }
+}
+
+pub fn destroyed(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Engine => "Moteur détruit",
+        Kind::Gun => "Canon détruit",
+        Kind::Heavy => "Tourelle d'artillerie détruite",
+        Kind::Flak => "Canon DCA détruit",
+        Kind::Bridge => "Passerelle détruite",
+        Kind::Drive => "Trou noir détruit",
+    }
+}
+
+/// What the player reads when they lose one.
+pub fn loss(kind: Kind, helm: bool) -> &'static str {
+    match kind {
+        Kind::Engine => "Tu as perdu un moteur",
+        Kind::Gun => "Tu as perdu un canon",
+        Kind::Heavy => "Tu as perdu une tourelle d'artillerie",
+        Kind::Flak => "Tu as perdu un canon DCA",
+        Kind::Bridge => "Passerelle détruite : la frégate ne tourne plus",
+        Kind::Drive if helm => "Trou noir détruit : plus de saut",
+        Kind::Drive => "Trou noir détruit : tu ne peux plus foncer",
     }
 }

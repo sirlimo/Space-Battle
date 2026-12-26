@@ -7,10 +7,52 @@ struct Scene {
     lens: vec4f,
     // Direction of the sun.
     sun: vec4f,
+    // Folded space: all that is outside draws in towards this direction, and how
+    // much of it is left, 1 for all.
+    fold: vec4f,
+    // The other place beyond: how bright, how far gone there, how fast.
+    beyond: vec4f,
+    unused: vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
+// How much is left of each part of two ships, for their holograms.
+@group(0) @binding(5) var<uniform> systems: array<vec4f, 12>;
+// What the displays show, see `instruments.rs`.
+@group(0) @binding(6) var sheet: texture_2d<f32>;
+@group(0) @binding(7) var sheet_smooth: sampler;
 
-fn project(p: vec3f) -> vec4f {
+const PI = 3.14159265;
+
+// Space drawn in through a wormhole ahead. What is seen at the share x of the way
+// from the middle of its mouth to the edge comes from the direction at this share
+// of the way from ahead to behind: nearly undisturbed in the middle, while the rest
+// of the sky crowds along the edge.
+fn drawn(x: f32, mouth: f32) -> f32 { return mouth * x + (1.0 - mouth) * x * x * x * x; }
+// The hole drags space around with it.
+fn dragged(x: f32, mouth: f32) -> f32 { return 1.4 * (1.0 - mouth) * (1.0 - mouth) * (1.0 - x) * x * 2.0; }
+
+// Where something there is seen: the inverse of what `sky_fragment` does.
+fn bend(p: vec3f) -> vec3f {
+    let mouth = scene.fold.w;
+    if mouth >= 0.999 { return p; }
+    let far = length(p);
+    let d = p / max(far, 0.0001);
+    let along = clamp(dot(d, scene.fold.xyz), -1.0, 1.0);
+    let share = acos(along) / PI;
+    var x = 1.0;
+    for (var i = 0; i < 9; i++) {
+        x -= (drawn(x, mouth) - share) / (mouth + 4.0 * (1.0 - mouth) * x * x * x);
+    }
+    x = clamp(x, 0.0, 1.0);
+    let off = x * mouth * PI;
+    let side = normalize(d - scene.fold.xyz * along + vec3f(0.00001, 0.0, 0.0));
+    let a = -dragged(x, mouth);
+    let turned = side * cos(a) + cross(scene.fold.xyz, side) * sin(a);
+    return (scene.fold.xyz * cos(off) + turned * sin(off)) * far;
+}
+
+fn project(place: vec3f) -> vec4f {
+    let p = bend(place);
     let v = vec3f(dot(p, scene.right.xyz), dot(p, scene.up.xyz), dot(p, scene.forward.xyz));
     // Depth goes from 1 at the near plane to 0 at infinity.
     return vec4f(v.x * scene.lens.x, v.y * scene.lens.y, scene.lens.z, v.z);
@@ -54,7 +96,11 @@ struct Ship {
     @location(4) place: vec4f, // position, scale
     @location(5) rot: vec4f,
     @location(6) tint: vec4f,  // team colour, engine power
-    @location(7) state: vec4f, // damage, recent hit
+    @location(7) state: vec4f, // damage, recent hit, light of its black hole, parts destroyed
+    // How much is left of each zone of its hull, 3 bits each, port then starboard;
+    // then 1 for a frigate, 2 for a piece of one, 3 for one of a fighter, 0 for the rest;
+    // then its stern.
+    @location(8) hull: vec4f,
 }
 struct ShipOut {
     @builtin(position) clip: vec4f,
@@ -65,12 +111,50 @@ struct ShipOut {
     @location(4) @interpolate(flat) kind: f32,
     @location(5) @interpolate(flat) power: f32,
     @location(6) @interpolate(flat) state: vec4f,
+    @location(7) to_core: vec3f,
+    @location(8) @interpolate(flat) lit: vec3f,
+    @location(9) @interpolate(flat) wrecked: f32,
+    @location(10) bare: vec3f, // the normal as in the mesh
+    @location(11) @interpolate(flat) part: f32,
+    @location(12) @interpolate(flat) hull: vec4f,
+    @location(13) ray: vec3f, // from the eye, in the ship's axes
 }
 
+fn zone_left(hull: vec4f, side: u32, slice: i32) -> f32 {
+    let all = u32(select(hull.x, hull.y, side == 1u));
+    return f32((all >> (3u * u32(clamp(slice, 0, 7)))) & 7u) / 7.0;
+}
+
+fn o_at(s: Ship, pos: vec3f) -> vec3f { return turn(s.rot, pos * abs(s.place.w)) + s.place.xyz; }
+
 @vertex
-fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32, s: Ship) -> ShipOut {
+fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) paint: f32, s: Ship) -> ShipOut {
     var o: ShipOut;
-    o.at = turn(s.rot, pos * s.place.w) + s.place.xyz;
+    // What the paint also tells is in `mesh/wreck.rs`. A negative state means that
+    // all of this is destroyed, a negative scale that the player is on the bridge.
+    let code = u32(paint);
+    let kind = f32(code & 7u);
+    let part = (code >> 3u) & 31u;
+    let bits = u32(max(s.state.w, 0.0));
+    let lost = part > 0u && (s.state.w < 0.0 || ((bits >> (part - 1u)) & 1u) == 1u);
+    if part > 0u && (lost != ((code & 256u) != 0u) || (s.place.w < 0.0 && (code & 512u) != 0u)) {
+        // Not in this state: all corners in one point.
+        o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    let zone = code >> 10u;
+    if zone > 0u && (s.hull.z < 0.5 || zone_left(s.hull, (zone - 1u) / 8u, i32((zone - 1u) % 8u)) > 0.0) {
+        o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    o.hull = s.hull;
+    o.ray = turn(vec4f(-s.rot.xyz, s.rot.w), o_at(s, pos));
+    o.part = f32(part);
+    o.wrecked = f32(lost);
+    o.bare = normal;
+    o.at = o_at(s, pos);
+    // Frigates carry their black hole in their middle.
+    o.to_core = turn(s.rot, -pos);
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
     o.color = select(color, s.tint.rgb, kind == 1.0 || kind == 2.0);
@@ -78,16 +162,195 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
     o.kind = kind;
     o.power = s.tint.a;
     o.state = s.state;
+    o.lit = mix(s.tint.rgb, vec3f(1.0), 0.25);
     return o;
 }
 
-@fragment
-fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
-    if i.kind == 2.0 {
-        return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), 1.0);
+// Kept with the image, for `lens`. 0 is infinitely far.
+fn nearness(at: vec3f) -> f32 { return 1.0 / max(length(at), 0.01); }
+
+// A screen at work: lines of text, a curve that runs, cells that blink.
+fn screen(i: ShipOut, p: vec3f) -> vec3f {
+    let n = abs(i.bare);
+    let q = select(select(p.xz, p.zy, n.x > 0.8), p.xy, n.z > 0.8) * select(7.0, 3.2, n.z > 0.8 || n.x > 0.8);
+    let t = scene.lens.w;
+    let pane = floor(q / 4.0);
+    let mood = hash(vec3f(pane, 5.0));
+    let line = floor(q.y * 2.5);
+    let text = step(0.35, hash(vec3f(floor(q.x * 5.0), line, floor(t * (0.3 + mood.x)))).x) * step(0.35, fract(q.y * 2.5));
+    let curve = 2.0 + sin(q.x * 2.1 + t * (1.0 + 2.0 * mood.y)) * 0.8 + sin(q.x * 5.3 - t * 2.3) * 0.35;
+    let wave = smoothstep(0.16, 0.0, abs(q.y - pane.y * 4.0 - curve));
+    let grid = step(0.94, max(fract(q.x), fract(q.y)));
+    let shown = select(wave * 1.4 + grid * 0.18, text * 0.55, mood.z > 0.5);
+    return i.color * (0.10 + shown);
+}
+
+// Inside the bridge. `power` is -1, less when all goes wrong there.
+fn indoors(i: ShipOut) -> vec3f {
+    let alarm = clamp(-i.power - 1.0, 0.0, 1.0);
+    let p = i.local + i.state.xyz;
+    let t = scene.lens.w;
+    let flicker = 1.0 - 0.7 * alarm * step(0.6, hash(vec3f(floor(t * 9.0), 1.0, 2.0)).x);
+    if i.kind == 5.0 {
+        // Some screens are out.
+        return screen(i, p) * 1.5 * (1.0 - alarm * step(0.55, hash(vec3f(floor(t * 5.0) * 0.1, floor(p.x / 1.2), floor(p.z / 2.0))).x));
     }
-    if i.kind == 3.0 {
-        return vec4f(i.color * 2.2, 1.0);
+    if i.kind == 3.0 { return i.color * 1.5 * flicker; }
+    let n = normalize(i.bare);
+    // Lamps in the ceiling at the back, sky ahead.
+    let deep = smoothstep(0.0, -1.7, p.y);
+    var light = vec3f(0.17, 0.20, 0.26) * (0.75 + 0.25 * n.y);
+    light += vec3f(0.85, 0.92, 1.0) * max(n.y, 0.0) * mix(0.40, 0.16, smoothstep(-6.0, 4.0, p.z));
+    light += vec3f(0.35, 0.5, 0.8) * max(n.z * 0.9 + n.y * 0.4, 0.0) * smoothstep(-9.0, 9.0, p.z) * 0.6;
+    // Screens light the faces and hands of those in the pits.
+    light += vec3f(0.15, 0.75, 1.0) * max(n.z * 0.8 + 0.35, 0.0) * deep * 0.9;
+    // Strips along the edge of the walkway.
+    light += vec3f(0.7, 0.85, 1.0) * exp(-abs(abs(p.x) - 1.75) * 1.6) * smoothstep(0.1, -0.3, p.y) * 0.5;
+    light = mix(light * flicker, vec3f(1.0, 0.10, 0.05) * (0.35 + 0.35 * sin(t * 5.0)), alarm * 0.6);
+    let rim = pow(1.0 - abs(dot(normalize(i.normal), normalize(i.at))), 3.0);
+    return i.color * light * 1.5 + vec3f(0.10, 0.18, 0.28) * rim * 0.10;
+}
+
+@fragment
+fn ship_fragment(i: ShipOut) -> @location(0) vec4f { return painted(i); }
+
+fn displayed(uv: vec3f) -> vec3f { return pow(textureSampleLevel(sheet, sheet_smooth, uv.xy, 0.0).rgb, vec3f(2.2)); }
+
+// Inside a fighter. `power` is -4, less when all goes wrong.
+fn cabin(i: ShipOut) -> vec3f {
+    let alarm = clamp(-i.power - 4.0, 0.0, 1.0);
+    let t = scene.lens.w;
+    if i.kind == 6.0 {
+        let line = 0.92 + 0.08 * sin(i.color.y * 1024.0 * 1.6);
+        let noise_ = 1.0 - 0.8 * alarm * step(0.86, hash(vec3f(floor(t * 14.0), floor(i.color.y * 40.0), 2.0)).x);
+        return vec3f(0.003, 0.006, 0.010) + displayed(i.color) * 1.9 * line * noise_;
+    }
+    if i.kind == 3.0 { return i.color * 1.6; }
+    let p = i.local + i.state.xyz;
+    let n = normalize(i.bare);
+    // The sun comes through the canopy, and does not reach the floor.
+    let open = smoothstep(0.55, 1.12, p.y);
+    var light = vec3f(0.16, 0.20, 0.28) * (0.65 + 0.35 * n.y) * (0.35 + 0.65 * open);
+    light += vec3f(1.0, 0.92, 0.80) * max(dot(normalize(i.normal), scene.sun.xyz), 0.0) * open * 1.5;
+    // Light of the screens.
+    let to = vec3f(clamp(p.x, -0.35, 0.35), 0.96, 0.72) - p;
+    let far = length(to);
+    light += vec3f(0.20, 0.65, 1.0) * max(dot(n, to / max(far, 0.01)) * 0.8 + 0.2, 0.0) * 0.16 / (far * far * 4.0 + 0.15);
+    light += vec3f(1.0, 0.08, 0.04) * alarm * (0.5 + 0.5 * sin(t * 7.0)) * (0.5 + 0.5 * n.y);
+    // Light of the other place, from ahead.
+    light += vec3f(0.55, 0.60, 1.3) * scene.beyond.x * max(0.35 * n.y - 0.6 * n.z + 0.25, 0.0) * open;
+    let eye = normalize(-i.at);
+    let shine = pow(max(dot(reflect(-scene.sun.xyz, normalize(i.normal)), eye), 0.0), 20.0) * open;
+    return i.color * light * 1.5 + vec3f(1.0, 0.95, 0.85) * shine * 0.10;
+}
+
+// Light in the air: a display, or a ship whose parts tell how they are.
+@fragment
+fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
+    let t = scene.lens.w;
+    let ripple = 0.90 + 0.10 * sin(i.clip.y * 1.4 - t * 5.0);
+    let flicker = 0.96 + 0.04 * sin(t * 31.0) * sin(t * 17.0);
+    if i.kind == 6.0 {
+        // It also dims what is behind, or nothing could be read over a planet.
+        let shade = textureSampleLevel(sheet, sheet_smooth, i.color.xy, 0.0).a;
+        return vec4f(displayed(i.color) * 1.5 * i.power * ripple * flicker, shade * 0.76);
+    }
+    let n = normalize(i.normal);
+    let rim = 1.0 - abs(dot(n, normalize(i.at)));
+    let shape = 0.05 + 0.40 * rim * rim + 0.08 * max(n.y, 0.0);
+    var left = i.state.y;
+    if i.hull.z > 0.5 { left = 1.0 - wear(i); }
+    var strength = 1.0;
+    let part = u32(i.part);
+    if part > 0u && part <= 24u {
+        let k = u32(i.state.x) * 24u + part - 1u;
+        left = systems[k / 4u][k % 4u];
+        strength = select(2.2, 1.4 + 1.4 * step(0.0, sin(t * 7.0)), left < 0.34);
+    }
+    var c = mix(vec3f(1.0, 0.45, 0.05), vec3f(0.12, 0.62, 1.0), smoothstep(0.45, 0.75, left));
+    c = mix(vec3f(1.0, 0.06, 0.03), c, smoothstep(0.05, 0.36, left));
+    return vec4f(c * shape * strength * i.power * ripple * flicker, 0.0);
+}
+
+// How worn the hull is here, 0 to 1: zones run into each other.
+fn wear(i: ShipOut) -> f32 {
+    let along = (i.local.z - i.hull.w) / 40.0 - 0.5;
+    let slice = i32(floor(along));
+    let t = smoothstep(0.15, 0.85, fract(along));
+    let port = mix(zone_left(i.hull, 0u, slice), zone_left(i.hull, 0u, slice + 1), t);
+    let starboard = mix(zone_left(i.hull, 1u, slice), zone_left(i.hull, 1u, slice + 1), t);
+    return 1.0 - mix(port, starboard, smoothstep(-5.0, 5.0, i.local.x));
+}
+
+// What shows through a hole in the hull: decks and walls, lit by fires.
+fn insides(i: ShipOut, heat: f32) -> vec3f {
+    let cell = select(vec3f(9.0, 4.6, 11.0), vec3f(1.1, 0.7, 1.3), i.hull.z > 2.5);
+    let d = normalize(i.ray) + vec3f(0.00013, 0.00017, 0.00011);
+    var p = i.local + d * 0.02;
+    var gone = 0.0;
+    var c = vec3f(0.0);
+    let t = scene.lens.w;
+    // Through three rooms at most: some walls are torn away.
+    for (var k = 0; k < 3; k++) {
+        let room = floor(p / cell);
+        let ahead = ((room + select(vec3f(0.0), vec3f(1.0), d > vec3f(0.0))) * cell - p) / d;
+        let far = min(ahead.x, min(ahead.y, ahead.z));
+        let h = p + d * far;
+        gone += far;
+        let luck = hash(room + 19.0);
+        let fire = step(0.74, luck.x) * heat;
+        let grain = clouds(h * 0.9, 2);
+        let flame = smoothstep(0.30, 0.62, clouds(h * 0.45 + vec3f(0.0, -t * 0.7, t * 0.2), 3));
+        let deck = select(0.045, 0.085, far == ahead.y);
+        let beam = 0.6 + 0.9 * step(0.90, max(fract(h.x / 3.0), fract(h.z / 3.0)));
+        var lit = vec3f(0.22, 0.27, 0.36) + fire * vec3f(3.4, 1.1, 0.25) * (0.25 + 1.1 * flame) * (0.8 + 0.2 * sin(t * 13.0 + luck.y * 40.0));
+        // A lamp still burns here and there.
+        lit += vec3f(0.5, 0.8, 1.2) * step(0.93, luck.y) * step(0.25, fract(t * (0.4 + luck.z) + luck.x));
+        c = lit * (deck * beam * (0.6 + grain)) + vec3f(2.2, 0.62, 0.10) * fire * flame * flame * 0.25;
+        c *= exp(-gone * 0.035);
+        if hash(floor(h / (cell * 0.31)) + 5.0).x > 0.38 { break; }
+        p = h + d * 0.02;
+    }
+    return c;
+}
+
+fn painted(i: ShipOut) -> vec4f {
+    if i.power < -3.5 {
+        return vec4f(cabin(i), nearness(i.at));
+    }
+    if i.power < -0.5 {
+        return vec4f(indoors(i), nearness(i.at));
+    }
+    if i.kind == 4.0 {
+        // The torn edge of a part.
+        let heat = clouds(i.local * 1.1 + 3.0, 3);
+        let glow = smoothstep(0.38, 0.62, heat) * (0.75 + 0.25 * sin(scene.lens.w * 2.6 + i.local.x * 0.7 + i.local.z));
+        let cooled = select(1.0, i.power, i.hull.z > 1.5);
+        return vec4f(vec3f(0.03) + vec3f(3.2, 0.75, 0.12) * glow * cooled, nearness(i.at));
+    }
+    // Pieces cool down, and show their inside.
+    let heat = select(1.0, i.power, i.hull.z > 1.5);
+    if i.hull.z > 1.5 && i.part == 0.0 && dot(i.normal, i.at) > 0.0 {
+        return vec4f(insides(i, heat), nearness(i.at));
+    }
+    var worn = i.state.x;
+    var hole = 0.0;
+    if i.hull.z > 0.5 && i.hull.z < 2.5 && i.part == 0.0 {
+        worn = wear(i);
+        // Above 0, the plates are gone.
+        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 + 11.0, 5);
+        hole = select(-1.0, hole, worn > 0.3);
+        if hole > 0.0 {
+            let edge = smoothstep(0.010, 0.0, hole);
+            return vec4f(insides(i, heat) + vec3f(3.0, 0.75, 0.12) * edge * heat * (0.6 + 0.4 * sin(scene.lens.w * 2.3 + i.local.z)), nearness(i.at));
+        }
+    }
+    if i.kind == 2.0 && i.wrecked == 0.0 {
+        return vec4f(mix(i.color, vec3f(1.0), 0.35) * (0.3 + 7.0 * i.power), nearness(i.at));
+    }
+    // Lamps go out around the damage.
+    if i.kind == 3.0 && i.wrecked == 0.0 && hash(floor(i.local * 0.4)).x > worn * 1.3 * f32(i.hull.z > 0.5) {
+        return vec4f(i.color * 2.2, nearness(i.at));
     }
     let n = normalize(i.normal);
     let eye = normalize(-i.at);
@@ -95,13 +358,54 @@ fn ship_fragment(i: ShipOut) -> @location(0) vec4f {
     let gleam = pow(max(dot(reflect(-scene.sun.xyz, n), eye), 0.0), 24.0);
     let rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0);
     // Burns spread as the hull is damaged.
-    let burnt = smoothstep(0.62, 0.42, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - i.state.x)) * i.state.x;
-    let base = mix(i.color, vec3f(0.02), burnt * 0.85);
+    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - worn)) * worn;
+    // Soot around the holes.
+    let soot = smoothstep(-0.085, -0.003, hole) * 0.92;
+    let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
+    let base = mix(mix(i.color, vec3f(0.02), max(burnt * 0.85, soot)), vec3f(0.06) * ash, i.wrecked * 0.45);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
-    c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - burnt);
+    c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - max(burnt, i.wrecked));
+    if i.wrecked > 0.0 {
+        // Embers.
+        let glow = smoothstep(0.66, 0.76, clouds(i.local * 0.9 + 7.0, 3));
+        c += vec3f(2.4, 0.6, 0.12) * glow * (0.7 + 0.3 * sin(scene.lens.w * 3.0 + i.local.x + i.local.z));
+    }
     c += vec3f(0.25, 0.4, 0.7) * rim * 0.18;
     c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.8;
-    return vec4f(c, 1.0);
+    if i.state.z > 0.0 {
+        // Lit by the matter around the hole.
+        let d = length(i.to_core);
+        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d + 500.0);
+    }
+    return vec4f(c, nearness(i.at));
+}
+
+// For what is around the player: tells how much of a point it covers instead.
+@fragment
+fn near_fragment(i: ShipOut) -> @location(0) vec4f { return vec4f(painted(i).rgb, 1.0); }
+
+// How near a point is to the edge of a honeycomb cell, 0 to 1.
+fn honeycomb(p: vec2f) -> f32 {
+    let s = vec2f(1.0, 1.7320508);
+    let a = (fract(p / s) - 0.5) * s;
+    let b = (fract(p / s + 0.5) - 0.5) * s;
+    let q = abs(select(b, a, dot(a, a) < dot(b, b)));
+    return smoothstep(0.36, 0.5, max(q.x, dot(q, s * 0.5)));
+}
+
+// A shield is only seen where something has just hit it.
+@fragment
+fn shield_fragment(i: ShipOut) -> @location(0) vec4f {
+    let fresh = i.power;
+    let d = distance(i.local, i.state.xyz) / i.state.w;
+    if d > 1.0 { discard; }
+    let age = 1.0 - fresh;
+    let fade = (1.0 - d) * (1.0 - d);
+    let wave = exp(-pow((d - age * 0.95) * 7.0, 2.0)) * (1.0 - d);
+    let rim = 1.0 - abs(dot(normalize(i.normal), normalize(i.at)));
+    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0) / 5.5);
+    let light = fresh * fresh * (fade * (0.28 + 1.1 * cells) + wave * (0.35 + 0.9 * cells)) * (0.55 + 0.9 * rim);
+    return vec4f(mix(i.color, vec3f(0.75, 0.9, 1.0), 0.3 + 0.4 * fade) * light * 1.5, 0.0);
 }
 
 // ---- Sky
@@ -131,11 +435,96 @@ fn stars(d: vec3f, scale: f32, rarity: f32) -> vec3f {
     return light * mix(vec3f(1.0, 0.75, 0.55), vec3f(0.65, 0.8, 1.0), h.z);
 }
 
+// The other place, where distance means nothing: light drawn out into threads
+// along the way, and a web of space that goes by faster and faster.
+fn beyond(d: vec3f) -> vec3f {
+    let n = scene.fold.xyz;
+    let gone = scene.beyond.y;
+    let pace = scene.beyond.z;
+    let a = normalize(cross(n, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+    let b = cross(n, a);
+    let along = dot(d, n);
+    let off = sqrt(max(1.0 - along * along, 0.0));
+    let round_ = vec2f(dot(d, a), dot(d, b)) / max(off, 0.0001);
+    let around = atan2(round_.y, round_.x) / (2.0 * PI) + 0.5;
+    // Constant speed in this measure is a constant speed past the ship.
+    let depth = along / max(off, 0.015);
+    let path = depth + gone;
+    // Far ahead everything runs together.
+    let clear = smoothstep(0.03, 0.30, off);
+    let long_ = 1.0 / (1.0 + 7.0 * pace);
+
+    // Veils of light.
+    let twist = 0.10 * sin(path * 0.11 * long_);
+    let q = vec2f(round_.x * cos(twist) - round_.y * sin(twist), round_.x * sin(twist) + round_.y * cos(twist));
+    let veil = clouds(vec3f(q * 2.2, path * 0.16 * long_), 4);
+    let fine = noise(vec3f(q * 11.0, path * 0.30 * long_)) * noise(vec3f(q * 23.0, path * 0.22 * long_ + 9.0));
+    var c = mix(vec3f(0.03, 0.05, 0.20), vec3f(0.16, 0.05, 0.34), smoothstep(0.35, 0.65, veil)) * (0.35 + 1.1 * veil * veil);
+    c += mix(vec3f(0.10, 0.35, 1.0), vec3f(0.65, 0.40, 1.0), veil) * pow(fine * 1.9, 3.0) * (0.7 + 2.2 * pace) * clear;
+
+    // Threads: stars drawn out.
+    for (var k = 0; k < 3; k++) {
+        let lanes = 70.0 + 60.0 * f32(k);
+        let lane = floor(around * lanes);
+        let h = hash(vec3f(lane, f32(k) * 7.0, 3.0));
+        let across = abs(fract(around * lanes) - 0.5) * 2.0;
+        let period = (6.0 + 12.0 * h.y) * (1.0 + 6.0 * pace);
+        let t = fract((path * (0.8 + 0.5 * h.z)) / period + h.x);
+        let line = smoothstep(0.55 - 0.45 * pace, 0.97, t) * smoothstep(1.0, 0.985, t);
+        c += mix(vec3f(0.45, 0.70, 1.0), vec3f(1.0, 0.95, 1.0), h.z) * line * smoothstep(0.9, 0.0, across) * step(0.45, h.x) * (0.5 + 1.1 * pace) * clear;
+    }
+
+    // The web: rings across the way and lines along it. At speed the rings melt.
+    let ring = abs(fract(path / 5.0) - 0.5) * 2.0;
+    let rings = smoothstep(0.10 + 0.05 * abs(depth) * 0.3, 0.0, 1.0 - ring) * (1.0 - smoothstep(0.15, 0.6, pace));
+    let spoke = abs(fract(around * 24.0) - 0.5) * 2.0;
+    let spokes = smoothstep(0.06, 0.0, 1.0 - spoke);
+    c += vec3f(0.20, 0.45, 1.0) * (rings * 0.9 + spokes * 0.22) * clear;
+
+    // Bluer and brighter ahead, redder and dimmer behind, as light is at speed.
+    let fast = 0.35 + 0.5 * pace;
+    let doppler = sqrt(1.0 - fast * fast) / (1.0 - fast * along);
+    c *= clamp(pow(vec3f(doppler), vec3f(0.6, 0.9, 1.3)), vec3f(0.15), vec3f(2.2, 2.6, 3.4));
+    // Bright, but never so much that it hides the way or dazzles.
+    c = c * 0.30 / (1.0 + 0.16 * max(c.r, max(c.g, c.b)));
+    // The end of the way.
+    c += vec3f(0.75, 0.88, 1.0) * (exp(-off * (26.0 - 14.0 * pace)) * (0.6 + 2.0 * pace) + exp(-off * 5.0) * 0.25 * pace) * step(0.0, along);
+    return c;
+}
+
 const PLANET = vec3f(-0.62, -0.30, 0.72);
 
 @fragment
 fn sky_fragment(i: SkyOut) -> @location(0) vec4f {
-    let d = normalize(i.ray);
+    let seen = normalize(i.ray);
+    let mouth = scene.fold.w;
+    if mouth >= 0.999 { return vec4f(space(seen), 0.0); }
+    let n = scene.fold.xyz;
+    let along = clamp(dot(seen, n), -1.0, 1.0);
+    let off = acos(along);
+    let edge = mouth * PI;
+    let side = normalize(seen - n * along + vec3f(0.00001, 0.0, 0.0));
+    var c = vec3f(0.0);
+    if off > edge - 0.01 && scene.beyond.x > 0.0 { c = beyond(seen) * scene.beyond.x; }
+    if off < edge {
+        let x = off / edge;
+        let from_ = drawn(x, mouth) * PI;
+        let a = dragged(x, mouth);
+        let turned = side * cos(a) + cross(n, side) * sin(a);
+        // Falling light gains energy: bluer as space closes.
+        let shift = mix(vec3f(1.0), vec3f(0.75, 1.05, 1.55), 1.0 - mouth);
+        c = mix(c, space(n * cos(from_) + turned * sin(from_)) * shift, smoothstep(edge, edge - 0.01, off));
+    }
+    // Light that goes around the mouth gathers along its edge.
+    let bent = smoothstep(1.0, 0.75, mouth) * smoothstep(0.0, 0.02, mouth);
+    let away = abs(off - edge);
+    let grain = 0.5 + 0.8 * noise(side * 5.0 + vec3f(scene.lens.w * 0.8));
+    c += vec3f(0.60, 0.80, 1.0) * bent * (exp(-away * 90.0) * 1.6 * grain + exp(-away * 14.0) * 0.28);
+    return vec4f(c, 0.0);
+}
+
+// The sky as it is.
+fn space(d: vec3f) -> vec3f {
     let sun = dot(d, scene.sun.xyz);
     var c = vec3f(0.004, 0.006, 0.012);
     c += stars(d, 90.0, 0.93) + stars(d, 190.0, 0.95) * 0.5;
@@ -163,7 +552,7 @@ fn sky_fragment(i: SkyOut) -> @location(0) vec4f {
     if !hidden {
         c += vec3f(1.0, 0.92, 0.78) * (smoothstep(0.99945, 0.99965, sun) * 30.0 + pow(max(sun, 0.0), 900.0) * 1.6 + pow(max(sun, 0.0), 40.0) * 0.10);
     }
-    return vec4f(c, 1.0);
+    return c;
 }
 
 // ---- Glows: shots, engines, explosions, dust
@@ -242,6 +631,186 @@ fn full_vertex(@builtin(vertex_index) n: u32) -> Full {
     o.clip = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
     o.uv = vec2f(p.x, 1.0 - p.y);
     return o;
+}
+
+// ---- Black holes
+
+struct Hole {
+    place: vec4f,  // from the camera, in its axes; radius of the shadow
+    axis: vec4f,   // of the matter turning around it; how bright that is
+    side: vec4f,   // any direction across the axis; how far light may bend
+    color: vec4f,  // light of that matter; strength of the ring of light
+}
+struct Holes {
+    view: vec4f,   // horizontal and vertical scale, seconds, how many
+    list: array<Hole, 24>,
+}
+@group(0) @binding(4) var<uniform> holes: Holes;
+
+// Follows a ray of light around a hole, step by step, and gathers what the
+// matter turning around it shines: its light, then the share of what is behind
+// that still shows. Lengths are in Schwarzschild radii; the shadow of a hole is
+// 2.6 of them wide.
+fn orbit(from_: vec3f, dir: vec3f, hole: Hole) -> vec4f {
+    let axis = hole.axis.xyz;
+    var p = from_ + dir * max(-dot(from_, dir) - 9.0, 0.0);
+    var v = dir;
+    let turn_ = cross(p, v);
+    let momentum = dot(turn_, turn_);
+    var light = vec3f(0.0);
+    var clear = 1.0;
+    var above = dot(p, axis);
+    for (var i = 0; i < 60; i++) {
+        let r = length(p);
+        if r < 1.02 || (r > 9.2 && dot(p, v) > 0.0) { break; }
+        let step_ = clamp(0.16 * r, 0.08, 1.2);
+        v -= p * (1.5 * momentum / pow(r, 5.0) * step_);
+        let next = p + v * step_;
+        let after = dot(next, axis);
+        if above * after < 0.0 {
+            let q = mix(p, next, above / (above - after));
+            let far = length(q);
+            if far > 2.3 && far < 7.2 {
+                let edge = smoothstep(2.3, 3.0, far) * smoothstep(7.2, 4.6, far);
+                // Matter near the hole turns at a good share of the speed of
+                // light: brighter on the side that comes to us. Climbing away
+                // from the hole costs light some of its energy.
+                let speed = sqrt(0.5 / far);
+                let towards = dot(cross(axis, q) / far, -normalize(v));
+                let shift = sqrt(max(1.0 - 1.5 / far, 0.02)) / (1.0 - speed * towards);
+                let heat = pow(3.0 / far, 0.75) * shift;
+                let a = atan2(dot(q, cross(axis, hole.side.xyz)), dot(q, hole.side.xyz)) - holes.view.z * 1.6;
+                let grain = 0.45 + 1.1 * noise(vec3f(cos(a) * 2.5, sin(a) * 2.5, far * 3.4)) * noise(vec3f(cos(a) * 1.2, sin(a) * 1.2, far * 9.0 + 5.0)) * 2.0;
+                let tone = mix(hole.color.rgb, vec3f(1.0, 0.96, 0.9), clamp(heat * 1.1 - 0.45, 0.0, 0.85));
+                light += clear * tone * edge * grain * heat * heat * heat * 3.2 * hole.axis.w;
+                clear *= 1.0 - 0.8 * edge * min(grain, 1.0);
+            }
+        }
+        p = next;
+        above = after;
+    }
+    return vec4f(light, clear);
+}
+
+fn on_screen(p: vec3f) -> vec2f { return p.xy / max(p.z, 0.001) * holes.view.xy; }
+
+// Follows a ray back through the space that ships fold around themselves. Within
+// a bubble, all that is seen is drawn in towards the middle, the ship too, and
+// turns with it; what lay outside closes over it. `near` tells what stands before
+// a bubble, which is left alone.
+struct Folded { dir: vec3f, light: vec3f }
+fn unfold(from_: vec3f, near: f32) -> Folded {
+    var o = Folded(from_, vec3f(0.0));
+    for (var k = 0; k < i32(holes.view.w); k++) {
+        let b = holes.list[k];
+        if b.axis.w >= 0.0 { break; }
+        let r = b.place.w;
+        let far = length(b.place.xyz);
+        if far > r && near * (far - r) > 1.0 { continue; }
+        let centre = b.place.xyz / max(far, 0.001);
+        let edge = min(asin(min(r / max(far, 0.001), 1.0)), 1.3);
+        let along = clamp(dot(o.dir, centre), -1.0, 1.0);
+        let off = acos(along);
+        let x = off / edge;
+        let pinch = b.side.w;
+        var to = off;
+        var spin = 0.0;
+        if b.axis.w < -1.5 {
+            if x > 1.3 { continue; }
+            let front = exp(-pow((x - 1.0) / 0.09, 2.0));
+            to = off * (1.0 - 0.3 * pinch * front);
+            o.light += b.color.rgb * front * b.color.a;
+        } else {
+            if x >= 1.6 { continue; }
+            // Light that only passes by bends too, less and less.
+            let aside = edge * 0.22 * pinch * pow(min((1.6 - x) / 0.6, 1.0), 2.0);
+            to = edge * pow(clamp(x, 0.0001, 1.0), 1.0 - pinch) + max(off - edge, 0.0) - aside * min(x, 1.0);
+            let in_ = max(1.0 - x, 0.0);
+            spin = pinch * pinch * 2.2 * in_ * in_;
+            // Light gathers at the edge, and in the middle as it closes.
+            let rim = (0.15 + 0.75 * noise(normalize(o.dir - centre * along) * 3.0 + holes.view.z * 0.9)) * exp(-pow((x - 1.0) / 0.014, 2.0)) + 0.16 * exp(-abs(x - 1.0) * 9.0) + 0.5 * pinch * pinch * exp(-x * x * 14.0);
+            o.light += mix(b.color.rgb, vec3f(1.0), 0.35) * rim * b.color.a;
+        }
+        let out_ = normalize(o.dir - centre * along + vec3f(0.00001, 0.0, 0.0));
+        let turned = out_ * cos(spin) + cross(centre, out_) * sin(spin);
+        o.dir = centre * cos(to) + turned * sin(to);
+    }
+    o.dir = normalize(vec3f(o.dir.xy, max(o.dir.z, 0.05)));
+    return o;
+}
+
+// Lays what is around the player over the rest.
+@fragment
+fn overlay(i: Full) -> @location(0) vec4f { return textureSampleLevel(image, smooth_, i.uv, 0.0); }
+
+// Bends the finished image around black holes. The image keeps how near each
+// point is, so that what stands before a hole is left alone, and that light
+// from far behind it bends more than light from just behind, as it should.
+@fragment
+fn lens(i: Full) -> @location(0) vec4f {
+    let flat_ = vec2f(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    let folded = unfold(normalize(vec3f(flat_ / holes.view.xy, 1.0)), textureSampleLevel(image, smooth_, i.uv, 0.0).a);
+    let dir = folded.dir;
+    let uv = on_screen(dir) * vec2f(0.5, -0.5) + 0.5;
+    let here = textureSampleLevel(image, smooth_, uv, 0.0);
+    let pixel = 2.0 / (holes.view.y * f32(textureDimensions(image).y));
+    var light = folded.light;
+    var clear = 1.0;
+    var moved = vec2f(0.0);
+    var front = 0.0;
+    var most_moved = -1.0;
+    for (var k = 0; k < i32(holes.view.w); k++) {
+        let hole = holes.list[k];
+        if hole.axis.w < 0.0 { continue; }
+        let r = hole.place.w;
+        let along = dot(hole.place.xyz, dir);
+        if along <= 0.0 { continue; }
+        let foot = dir * along;
+        let off = foot - hole.place.xyz;
+        let miss = length(off);
+        if miss > hole.side.w || here.a * along > 1.0 { continue; }
+        let dot_ = along * pixel;
+        if hole.axis.w > 0.0 && miss < r * 3.2 && r > dot_ * 0.8 {
+            let scale = 2.598 / r;
+            let seen = orbit(-hole.place.xyz * scale, dir, hole);
+            light += clear * seen.rgb;
+            clear *= seen.a;
+        }
+        // Light that went around the hole before it left.
+        let width = 0.035 + dot_ / r;
+        let ring = exp(-pow((miss / r - 1.03) / width, 2.0)) * 0.05 / width;
+        light += clear * mix(hole.color.rgb, vec3f(1.0), 0.6) * ring * hole.color.a;
+        clear *= smoothstep(r - dot_, r + dot_, miss);
+        // The deflection of light by a mass: 2 Rs / b. Here as a distance
+        // across the hole, for a source this far behind it.
+        let behind = select(1.0 / max(here.a, 0.00001) - along, 1e6, here.a < 0.00002);
+        let depth = along * behind / (along + behind);
+        let fade = 1.0 - pow(miss / hole.side.w, 2.0);
+        let most = hole.side.w * 0.3;
+        let bend = min(0.77 * r * depth, most * most) * fade * fade;
+        let source = miss - bend / max(miss, r * 0.5);
+        let shift = on_screen(hole.place.xyz + off / max(miss, 0.0001) * source) - on_screen(foot);
+        moved += shift;
+        if length(shift) > most_moved {
+            most_moved = length(shift);
+            front = 1.0 / along;
+        }
+    }
+    var c = here;
+    var at = uv;
+    if front > 0.0 {
+        at = uv + moved * vec2f(0.5, -0.5);
+        c = textureSampleLevel(image, smooth_, at, 0.0);
+        // What stands before the hole has no image behind it.
+        if c.a > front { c = here; at = uv; }
+    }
+    // Folded space bends blue light a little more than red.
+    let split = (uv - i.uv) * 0.035;
+    if dot(split, split) > 1e-9 {
+        c.r = mix(c.r, textureSampleLevel(image, smooth_, at - split, 0.0).r, 0.8);
+        c.b = mix(c.b, textureSampleLevel(image, smooth_, at + split, 0.0).b, 0.8);
+    }
+    return vec4f(light + clear * c.rgb, 1.0);
 }
 
 fn blur(uv: vec2f, spread: f32) -> vec3f {
