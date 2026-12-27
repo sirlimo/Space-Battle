@@ -71,7 +71,7 @@ impl ClientView {
         let low = r.read(16)?;
         let seq = widen(low, self.newest_seq.unwrap_or(low));
         let tick = r.read(32)?;
-        let own = Own::read(r)?;
+        let own = Own::read(r, self.own.map(|o| o.brief).unwrap_or_default())?;
         let mut wrecks = Vec::new();
         while r.flag()? {
             wrecks.push(Wreck::read(r).filter(|w| w.born <= tick)?);
@@ -102,6 +102,10 @@ impl ClientView {
         }
         for w in wrecks {
             self.add_wreck(w);
+        }
+        // Another battle has begun since.
+        if let Some(first) = self.own.map(|o| o.brief.first) {
+            self.wrecks.retain(|w| w.serial.wrapping_sub(first[w.state.class as usize]) as i16 >= 0);
         }
         let now = self.tick;
         for class in [Class::Fighter, Class::Frigate] {

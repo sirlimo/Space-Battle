@@ -166,7 +166,7 @@ fn squad(p: &mut Page, f: &Flight, me: &Shown) {
             continue;
         };
         if !s.state.alive() {
-            p.left(150.0, y, 26.0, RED, "détruit, il revient");
+            p.left(150.0, y, 26.0, RED, if f.battle.brief().left.is_some() { "détruit" } else { "détruit, il revient" });
             continue;
         }
         let share = s.state.hull as f32 / 15.0;
@@ -233,8 +233,20 @@ fn radar(p: &mut Page, f: &Flight, me: &Shown) {
     p.outline(&[(cx, cy - 11.0), (cx + 7.0, cy + 8.0), (cx - 7.0, cy + 8.0)], 2.0, Color32::WHITE, ICE);
     let score = f.battle.score();
     let ours = me.state.team as usize;
-    p.left(22.0, 32.0, 30.0, ICE, format!("Victoires {}", score[ours]));
-    p.right(490.0, 32.0, 30.0, AMBER, format!("Pertes {}", score[1 - ours]));
+    let brief = f.battle.brief();
+    p.left(22.0, 32.0, 30.0, ICE, format!("Nous {}", score[ours]));
+    p.right(490.0, 32.0, 30.0, AMBER, format!("Eux {}", score[1 - ours]));
+    if let Some(left) = f.battle.seconds_left().filter(|_| brief.outcome.is_none()) {
+        p.middle(256.0, 32.0, 30.0, if left < 60 { AMBER } else { ICE }, clock(left));
+    }
+    if let Some(left) = brief.left {
+        // Ships that each side has or can still get.
+        p.left(22.0, 64.0, 24.0, DIM, format!("reste {}", left[ours]));
+        p.right(490.0, 64.0, 24.0, DIM, format!("reste {}", left[1 - ours]));
+    }
+    if brief.goal > 0 {
+        p.middle(256.0, 482.0, 26.0, DIM, format!("but {}", brief.goal));
+    }
     p.left(26.0, 480.0, 30.0, DIM, format!("Toi : {}", f.battle.kills()));
     let corner = match f.battle.status() {
         _ if f.god => Some((AMBER, "MODE DIEU".to_owned())),
@@ -244,6 +256,10 @@ fn radar(p: &mut Page, f: &Flight, me: &Shown) {
     if let Some((c, what)) = corner {
         p.right(486.0, 480.0, 28.0, c, what);
     }
+}
+
+pub fn clock(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 /// The player's fighter seen from above, each system beside its place.
@@ -382,6 +398,9 @@ fn target(p: &mut Page, me: &Shown, t: &Shown) {
 fn drive(f: &Flight, me: &Shown) -> (Color32, String) {
     if !me.works(Kind::Drive) {
         return (RED, "détruit".into());
+    }
+    if !f.battle.brief().jumps {
+        return (DIM, "verrouillé".into());
     }
     if let Some(fold) = me.state.fold {
         let left = f.battle.drawn_in(&fold).1;

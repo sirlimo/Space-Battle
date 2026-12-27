@@ -14,6 +14,7 @@ use battle_core::sim::{
 };
 use battle_core::state::{Fold, NetState, PART_LEVELS, Pilot, unpack_dir};
 use battle_core::parts::{HULL_LENGTH, SLICES, ZONES, stern};
+use battle_core::rules::Brief;
 use battle_core::wrecks::{Chunk, Wreck, chunks};
 use session::link::{GuestLink, Status};
 
@@ -359,6 +360,14 @@ impl Battle {
     pub fn me(&self) -> Option<&Shown> {
         self.ships.get(self.my_id()?)?.as_ref()
     }
+    /// The rules, and how the battle goes.
+    pub fn brief(&self) -> Brief {
+        self.view.own().map(|o| o.brief).unwrap_or_default()
+    }
+    /// Seconds before time runs out, or before the next battle.
+    pub fn seconds_left(&self) -> Option<u32> {
+        self.brief().seconds_left(self.view.tick)
+    }
     pub fn kills(&self) -> u32 {
         self.view.own().map_or(0, |o| o.kills)
     }
@@ -417,7 +426,7 @@ impl Battle {
     /// Seconds before the player gets a new ship.
     pub fn respawn_in(&self) -> f32 {
         let died = self.died_at.unwrap_or(0);
-        (died + self.me().map_or(0, |m| respawn_ticks(m.state.class))).saturating_sub(self.view.tick) as f32 * DT
+        (died + self.me().map_or(0, |m| respawn_ticks(m.state.class, self.brief().delay as u32))).saturating_sub(self.view.tick) as f32 * DT
     }
     pub fn living(&self) -> impl Iterator<Item = (usize, &Shown)> {
         self.ships.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))).filter(|(_, s)| s.state.alive()).filter(|(i, s)| !s.away || Some(*i) == self.my_id())

@@ -113,6 +113,17 @@ bords rougeoyants, des tôles tordues, des poutres à nu. Les deux sont dans le 
 garde que celui qui convient, sans rien dessiner de plus. Le pont et son équipage sont dans `mesh/bridge.rs` ;
 `scene::add_bridge` les anime.
 
+## Règles d'une partie
+
+`rules.rs` décrit ce que l'hôte choisit en créant une partie (`setup.rs` pour l'écran) : flottes et niveau des
+pilotes de chaque camp, ailiers, taille du champ de bataille, écart, épaves, durée, score, renforts, délai de
+retour, dégâts, boucliers, coques, trous noirs et tir ami. `World::with_rules` crée la bataille, `World::judge` dit
+quand elle est finie, et l'hôte en relance une quinze secondes après avec les mêmes joueurs (`World::restart`).
+
+Les joueurs reçoivent de temps en temps un résumé (`Brief`) : temps, score à atteindre, vaisseaux restants, vainqueur.
+Quand il n'y a plus de renforts, un joueur détruit reprend un des derniers vaisseaux de son camp. S'il n'y a pas
+assez de chasseurs pour les joueurs, la flotte s'agrandit (`World::enlist`) : un duel sans ordinateur est possible.
+
 ## Coque et épaves
 
 La coque d'une frégate est découpée en 16 zones, huit tranches de chaque bord (`parts::zone_at`). Un tir abîme la

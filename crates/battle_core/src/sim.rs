@@ -4,6 +4,7 @@ use crate::ai::{self, Brain};
 use crate::groups::Groups;
 use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED};
 use crate::math::{Quat, Rng, Vec3, vec3};
+use crate::rules::{Brief, End, Outcome, PAUSE, Rules, Skill, worth};
 use crate::parts::{self, Able, Kind, PARTS, ZONES, parts, zone_at};
 use crate::state::{Fold, MAX_SHIPS, NetState, PART_LEVELS, Pilot, WORLD_HALF, unpack_dir, unpack_place};
 use crate::wrecks::{Chunk, Wreck, burn_ticks, chunks};
@@ -13,9 +14,9 @@ pub const DT: f32 = 1.0 / TICK_RATE as f32;
 pub const NO_TARGET: u16 = MAX_SHIPS as u16 - 1;
 
 pub const SHOT_SPEED: f32 = 1200.0;
-/// How long after its last hit a ship is replaced.
-pub const fn respawn_ticks(class: Class) -> u32 {
-    4 * TICK_RATE + burn_ticks(class)
+/// How long after its last hit a ship is replaced, given `Rules::delay`.
+pub const fn respawn_ticks(class: Class, delay: u32) -> u32 {
+    delay * TICK_RATE + burn_ticks(class)
 }
 
 /// A player who changes ships waits this long before their first shot.
@@ -449,10 +450,64 @@ pub struct Ship {
     pub away: Option<Vec3>,
     /// Nothing harms it, and the computer leaves it alone.
     pub god: bool,
+    pub(crate) terms: Terms,
     pub(crate) brain: Brain,
 }
 
+/// The rules of the battle that concern one ship.
+#[derive(Clone, Copy)]
+pub(crate) struct Terms {
+    /// How much its shield and its hull resist, 1 being usual.
+    shield: f32,
+    hull: f32,
+    delay: u32,
+    jumps: bool,
+    /// Of the computer, when it flies the ship.
+    pub(crate) skill: Skill,
+}
+
+/// `Ship::respawn_at` of a place in the list that no ship uses.
+const NEVER: u32 = u32::MAX;
+
 impl Ship {
+    fn new(class: Class, team: Team, human: bool, rules: &Rules) -> Ship {
+        let terms = Terms { shield: rules.shield, hull: rules.hull, delay: rules.delay, jumps: rules.jumps, skill: rules.fleets[team as usize].skill };
+        let mut ship = Ship {
+            class,
+            team,
+            human,
+            body: Body::default(),
+            hull: 0.0,
+            parts: [0.0; PARTS],
+            zones: [ZONE; ZONES],
+            input: Input::default(),
+            life: 0,
+            shots: 0,
+            kills: 0,
+            respawn_at: 0,
+            leader: NO_TARGET,
+            slot: 0,
+            ready_at: 0,
+            bumped_at: 0,
+            wreck: None,
+            exposure: 0.0,
+            hunted: false,
+            guns: Box::new(Guns::new(team)),
+            volleys: 0,
+            salvo: 0,
+            shield: 0.0,
+            shield_hit_at: 0,
+            fold: None,
+            fold_ready: 0,
+            away: None,
+            god: false,
+            terms,
+            brain: Brain::default(),
+        };
+        renew(&mut ship, Body::default());
+        ship
+    }
+
     /// Alive, and in the same world as the others: one that travels through
     /// folded space is not.
     pub fn solid(&self) -> bool {
@@ -465,7 +520,8 @@ impl Ship {
     }
 
     pub fn able(&self) -> Able {
-        parts::able(self.class, self.team, |i| self.parts[i] > 0.0)
+        let able = parts::able(self.class, self.team, |i| self.parts[i] > 0.0);
+        Able { drive: able.drive && self.terms.jumps, ..able }
     }
     /// Has it any gun left?
     pub fn armed(&self) -> bool {
@@ -481,13 +537,25 @@ pub(crate) struct Shot {
     owner: u16,
     pub(crate) team: Team,
     damage: f32,
+    /// It harms its own side as well.
+    wild: bool,
 }
 
 pub struct World {
     pub tick: u32,
     pub ships: Vec<Ship>,
-    /// Ships destroyed by each team.
+    pub rules: Rules,
+    /// Points of each team, see `rules::worth`.
     pub score: [u32; 2],
+    /// Once the battle is over: how, and since when.
+    pub outcome: Option<(Outcome, u32)>,
+    began: u32,
+    /// Ships of each team and class that can still come, unless there is no limit.
+    reserves: [[Option<u32>; 2]; 2],
+    /// Teams that have had a ship: one that waits for its players has not lost.
+    seen: [bool; 2],
+    /// Serials of the first wrecks of this battle.
+    first_wrecks: [u16; 2],
     shots: Vec<Shot>,
     /// Of destroyed ships, oldest first.
     pub wrecks: Vec<Wreck>,
@@ -505,14 +573,34 @@ pub struct World {
 
 impl World {
     /// `humans` fighters flown by players, then `frigates` and `fighters`
-    /// flown by the computer, split between the two teams.
+    /// flown by the computer, split between the two teams, with the usual rules.
     pub fn new(humans: usize, frigates: usize, fighters: usize, seed: u64) -> World {
-        let total = humans + frigates + fighters;
-        assert!(total < MAX_SHIPS, "at most {} ships", MAX_SHIPS - 1);
+        let of = |i: usize| {
+            let class = if (humans..humans + frigates).contains(&i) { Class::Frigate } else { Class::Fighter };
+            (class, if i.is_multiple_of(2) { Team::Blue } else { Team::Red })
+        };
+        World::with(Rules::default(), (0..humans + frigates + fighters).map(of), humans, 0, seed)
+    }
+
+    /// The battle that these rules describe, with the computer in every ship.
+    pub fn with_rules(rules: Rules, seed: u64) -> World {
+        // Wrecks that are already there need a past.
+        World::with(rules, roster(&rules).into_iter(), 0, OLD * 2, seed)
+    }
+
+    fn with(rules: Rules, ships: impl Iterator<Item = (Class, Team)>, humans: usize, tick: u32, seed: u64) -> World {
+        let ships: Vec<Ship> = ships.enumerate().map(|(i, (class, team))| Ship::new(class, team, i < humans, &rules)).collect();
+        assert!(ships.len() < MAX_SHIPS, "at most {} ships", MAX_SHIPS - 1);
         let mut w = World {
-            tick: 0,
-            ships: Vec::with_capacity(total),
+            tick,
+            ships,
+            rules,
             score: [0; 2],
+            outcome: None,
+            began: tick,
+            reserves: [Team::Blue, Team::Red].map(|t| [Class::Fighter, Class::Frigate].map(|c| rules.reserve(t, c))),
+            seen: [false; 2],
+            first_wrecks: [1; 2],
             shots: Vec::new(),
             wrecks: Vec::new(),
             buried: [0; 2],
@@ -522,49 +610,133 @@ impl World {
             grid: Grid::default(),
             rng: Rng::new(seed),
         };
-        for i in 0..total {
-            let class = if (humans..humans + frigates).contains(&i) { Class::Frigate } else { Class::Fighter };
-            let team = if i % 2 == 0 { Team::Blue } else { Team::Red };
-            let mut ship = Ship {
-                class,
-                team,
-                human: i < humans,
-                body: Body::default(),
-                hull: 0.0,
-                parts: [0.0; PARTS],
-                zones: [ZONE; ZONES],
-                input: Input::default(),
-                life: 0,
-                shots: 0,
-                kills: 0,
-                respawn_at: 0,
-                leader: NO_TARGET,
-                slot: 0,
-                ready_at: 0,
-                bumped_at: 0,
-                wreck: None,
-                exposure: 0.0,
-                hunted: false,
-                guns: Box::new(Guns::new(team)),
-                volleys: 0,
-                salvo: 0,
-                shield: 0.0,
-                shield_hit_at: 0,
-                fold: None,
-                fold_ready: 0,
-                away: None,
-                god: false,
-                brain: Brain::default(),
-            };
-            renew(&mut ship, Body::default());
-            w.ships.push(ship);
-        }
         w.line_up();
+        w.scatter_wrecks();
         for i in 0..humans {
             w.recruit(i);
             w.muster(i);
         }
         w
+    }
+
+    /// Another battle with the same rules, for players who stay connected: time
+    /// goes on, and every ship is a new one. Nobody has a ship yet.
+    pub fn restart(&mut self, seed: u64) {
+        let mut new = World::with(self.rules, roster(&self.rules).into_iter(), 0, self.tick, seed);
+        // Those added for players keep their place, which their screens know.
+        for old in self.ships.iter().skip(new.ships.len()) {
+            let mut spare = Ship::new(old.class, old.team, false, &self.rules);
+            (spare.hull, spare.respawn_at) = (0.0, NEVER);
+            new.ships.push(spare);
+        }
+        for (s, old) in new.ships.iter_mut().zip(&self.ships) {
+            s.life = (old.life + 1) & 3;
+        }
+        new.first_wrecks = self.buried.map(|n| n.wrapping_add(1));
+        for w in &mut new.wrecks {
+            w.serial = w.serial.wrapping_add(self.buried[w.state.class as usize]);
+        }
+        new.buried = std::array::from_fn(|c| new.buried[c].wrapping_add(self.buried[c]));
+        *self = new;
+    }
+
+    /// What the players are told about the battle.
+    pub fn brief(&self) -> Brief {
+        let time = (self.rules.minutes > 0).then(|| self.began + self.rules.minutes * 60 * TICK_RATE);
+        let limited = self.rules.waves < crate::rules::ENDLESS;
+        Brief {
+            delay: self.rules.delay as u8,
+            jumps: self.rules.jumps,
+            goal: self.rules.goal as u16,
+            ends: self.outcome.map(|(_, at)| at + PAUSE * TICK_RATE).or(time),
+            left: limited.then(|| [Team::Blue, Team::Red].map(|t| self.strength(t).min(0xFFFF) as u16)),
+            outcome: self.outcome.map(|o| o.0),
+            first: self.first_wrecks,
+        }
+    }
+
+    /// Is it time for the next battle?
+    pub fn finished(&self) -> bool {
+        self.outcome.is_some_and(|(_, at)| self.tick >= at + PAUSE * TICK_RATE)
+    }
+
+    /// Ships that a team has, or can still get.
+    fn strength(&self, team: Team) -> u32 {
+        let there = self.ships.iter().filter(|s| s.team == team && (s.hull > 0.0 || s.fold.is_some())).count() as u32;
+        there + self.reserves[team as usize].iter().map(|r| r.unwrap_or(0)).sum::<u32>()
+    }
+
+    fn judge(&mut self) {
+        if self.outcome.is_some() {
+            return;
+        }
+        let strength = [self.strength(Team::Blue), self.strength(Team::Red)];
+        for (seen, left) in self.seen.iter_mut().zip(strength) {
+            *seen |= left > 0;
+        }
+        let best = |of: [u32; 2]| match of[0].cmp(&of[1]) {
+            std::cmp::Ordering::Less => Some(Team::Red),
+            std::cmp::Ordering::Greater => Some(Team::Blue),
+            std::cmp::Ordering::Equal => None,
+        };
+        let r = &self.rules;
+        let end = if r.goal > 0 && self.score.iter().any(|&s| s >= r.goal) {
+            Outcome { winner: best(self.score), why: End::Goal }
+        } else if r.waves < crate::rules::ENDLESS && self.seen == [true; 2] && strength.contains(&0) {
+            Outcome { winner: best(strength), why: End::Fleet }
+        } else if r.minutes > 0 && self.tick >= self.began + r.minutes * 60 * TICK_RATE {
+            Outcome { winner: best(self.score), why: End::Time }
+        } else {
+            return;
+        };
+        self.outcome = Some((end, self.tick));
+    }
+
+    /// Can a ship of this kind still come?
+    fn expected(&self, team: Team, class: Class) -> bool {
+        self.reserves[team as usize][class as usize] != Some(0)
+    }
+
+    /// Takes one out of the reserve. False if there is none.
+    fn draw(&mut self, team: Team, class: Class) -> bool {
+        match &mut self.reserves[team as usize][class as usize] {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        }
+    }
+
+    /// Frigates lost in an earlier battle, between the two fleets.
+    fn scatter_wrecks(&mut self) {
+        for n in 0..self.rules.wrecks {
+            let taken: Vec<Vec3> =
+                self.ships.iter().map(|s| s.body.pos).chain(self.wrecks.iter().map(|w| w.state.position())).collect();
+            let (size, deep) = (self.rules.size, self.rules.gap * 500.0);
+            let mut best = (-1.0, Vec3::ZERO);
+            for _ in 0..12 {
+                let p = vec3(self.rng.range(-2600.0, 2600.0) * size, self.rng.range(-1500.0, 1500.0) * size, self.rng.range(-deep, deep));
+                let room = taken.iter().map(|&t| (t - p).length()).fold(ELBOW_ROOM, f32::min);
+                if room > best.0 {
+                    best = (room, p);
+                }
+            }
+            let mut ship = Ship::new(Class::Frigate, if n.is_multiple_of(2) { Team::Blue } else { Team::Red }, false, &self.rules);
+            let turn = Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), self.rng.range(-3.1, 3.1));
+            ship.body = Body { pos: best.1, rot: turn, ..Body::default() };
+            ship.hull = 0.0;
+            for z in &mut ship.zones {
+                *z *= if self.rng.unit() < 0.5 { 0.0 } else { 0.5 };
+            }
+            let count = &mut self.buried[Class::Frigate as usize];
+            *count += 1;
+            let hit = vec3(0.0, 0.0, self.rng.range(-120.0, 120.0));
+            let mut wreck = Wreck::new(net_state(&ship), hit, false, self.tick.saturating_sub(OLD));
+            (wreck.serial, wreck.ship) = (*count, NO_TARGET);
+            self.wrecks.push(wreck);
+        }
     }
 
     pub fn shots_in_flight(&self) -> usize {
@@ -588,13 +760,15 @@ impl World {
             let ship = &mut self.ships[i];
             if ship.hull <= 0.0 {
                 // Fighters of the computer come back together, see `reinforce`.
-                if self.tick >= ship.respawn_at && (ship.human || ship.class == Class::Frigate) {
+                let (team, due) = (ship.team, self.tick >= ship.respawn_at);
+                // A frigate was taken from the reserve when its fold opened.
+                if due && if ship.class == Class::Frigate { ship.fold.is_some() } else { ship.human && self.draw(team, Class::Fighter) } {
                     self.revive(i);
                 }
                 continue;
             }
             if self.tick > ship.shield_hit_at + SHIELD_REST {
-                ship.shield = (ship.shield + SHIELD_GAIN * DT).min(SHIELD);
+                ship.shield = (ship.shield + SHIELD_GAIN * DT).min(if ship.terms.shield > 0.0 { SHIELD } else { 0.0 });
             }
             let able = ship.able();
             ship.body.fly(ship.class, able, &ship.input);
@@ -617,6 +791,7 @@ impl World {
         self.grid.build(&self.ships);
         self.move_shots();
         self.leave_wrecks();
+        self.judge();
     }
 
     fn leave_wrecks(&mut self) {
@@ -670,7 +845,11 @@ impl World {
                 self.ships[i].fold = Some((to, self.tick + FOLD_TICKS));
             }
             None if ship.respawn_at <= self.tick + FOLD_TICKS => {
-                let (team, at) = (ship.team, ship.respawn_at);
+                let (team, at) = (ship.team, ship.respawn_at.max(self.tick + AWAY_TICKS));
+                if !self.draw(team, Class::Frigate) {
+                    return;
+                }
+                self.ships[i].respawn_at = at;
                 let to = self.free_post(team);
                 self.ships[i].fold = Some((to, at));
             }
@@ -684,7 +863,7 @@ impl World {
         let taken: Vec<Vec3> = friends.filter_map(|s| s.fold.map(|f| f.0).or((s.hull > 0.0).then_some(s.body.pos))).collect();
         let wrecks = self.wrecks.iter().filter(|w| w.state.class == Class::Frigate).map(|w| w.whole(100.0).0);
         let taken: Vec<Vec3> = taken.into_iter().chain(wrecks).collect();
-        post(team, &taken, &mut self.rng)
+        post(team, &taken, &self.rules, &mut self.rng)
     }
 
     fn unfold(&mut self, i: usize) {
@@ -725,7 +904,7 @@ impl World {
             // there are few of those.
             let mut posts: Vec<Vec3> = Vec::new();
             for _ in 0..frigates.len().max(PLACES) {
-                posts.push(post(team, &posts, &mut self.rng));
+                posts.push(post(team, &posts, &self.rules, &mut self.rng));
             }
             for (&i, &pos) in frigates.iter().zip(&posts) {
                 self.ships[i].body = Body { pos, vel: rot.rotate(Vec3::FORWARD) * FRIGATE.speed, rot, ..Body::default() };
@@ -761,14 +940,22 @@ impl World {
             .filter(|s| s.class == Class::Frigate && s.team == team && s.hull > 0.0)
             .map(|s| s.body.pos)
             .min_by(|a, b| (*a - was).length().total_cmp(&(*b - was).length()))
-            .unwrap_or(vec3(was.x.clamp(-2500.0, 2500.0), was.y.clamp(-1500.0, 1500.0), side * 1800.0));
+            .unwrap_or_else(|| {
+                let size = self.rules.size;
+                vec3(was.x.clamp(-2500.0 * size, 2500.0 * size), was.y.clamp(-1500.0 * size, 1500.0 * size), side * self.near_side())
+            });
         self.arrive_at(team, base)
+    }
+
+    /// Fighters do not arrive closer than this to the middle of the battle.
+    fn near_side(&self) -> f32 {
+        self.rules.gap * 360.0
     }
 
     fn arrive_at(&mut self, team: Team, base: Vec3) -> Body {
         let (side, rot) = home(team);
         let mut pos = base + vec3(0.0, 260.0, side * 900.0) + self.rng.in_box(220.0);
-        pos.z = side * (side * pos.z).max(1800.0);
+        pos.z = side * (side * pos.z).max(self.near_side());
         Body { pos, vel: rot.rotate(Vec3::FORWARD) * FIGHTER.speed, rot, ..Body::default() }
     }
 
@@ -800,13 +987,17 @@ impl World {
         }
         let lead = self.ships[leader].body;
         for id in self.squad(leader) {
-            let Some(ship) = self.ships.get_mut(id as usize) else { continue };
+            let Some(ship) = self.ships.get(id as usize) else { continue };
             if ship.hull > 0.0 && (ship.body.pos - lead.pos).length() < 100.0 {
                 continue;
             }
-            let body = in_formation(&lead, ship.slot as usize + 1);
+            let (body, team, lost) = (in_formation(&lead, ship.slot as usize + 1), ship.team, ship.hull <= 0.0);
+            if lost && !self.draw(team, Class::Fighter) {
+                continue;
+            }
+            let ship = &mut self.ships[id as usize];
             ship.life = (ship.life + 1) & 3;
-            if ship.hull > 0.0 { ship.body = body } else { renew(ship, body) }
+            if lost { renew(ship, body) } else { ship.body = body }
         }
     }
 
@@ -814,7 +1005,7 @@ impl World {
     fn reinforce(&mut self) {
         /// Past this, a group comes incomplete.
         const PATIENCE: u32 = 8 * TICK_RATE;
-        let due = |s: &Ship, tick: u32| !s.human && s.class == Class::Fighter && s.hull <= 0.0 && tick >= s.respawn_at;
+        let due = |s: &Ship, tick: u32| !s.human && s.class == Class::Fighter && s.hull <= 0.0 && tick >= s.respawn_at && s.respawn_at != NEVER;
         // Wingmen come back together to a living leader. Without one, they
         // wait for `muster`.
         for leader in 0..self.ships.len() {
@@ -822,12 +1013,15 @@ impl World {
                 continue;
             }
             let lost: Vec<usize> = self.squad(leader).iter().map(|&i| i as usize).filter(|&i| self.ships.get(i).is_some_and(|s| due(s, self.tick))).collect();
-            if !lost.is_empty() {
+            if !lost.is_empty() && self.expected(self.ships[leader].team, Class::Fighter) {
                 let lead = self.arrival(leader);
                 self.bring(&lost, &lead);
             }
         }
         for team in [Team::Blue, Team::Red] {
+            if !self.expected(team, Class::Fighter) {
+                continue;
+            }
             let mut lost: Vec<usize> =
                 (0..self.ships.len()).filter(|&i| self.ships[i].team == team && self.ships[i].leader == NO_TARGET && due(&self.ships[i], self.tick)).collect();
             lost.sort_by_key(|&i| self.ships[i].respawn_at);
@@ -847,7 +1041,7 @@ impl World {
         let frigates = self.ships.iter().filter(|s| s.team == team && s.class == Class::Frigate && s.hull > 0.0);
         let mut places: Vec<Vec3> = frigates.map(|s| s.body.pos).collect();
         while places.len() < PLACES {
-            places.push(post(team, &places, &mut self.rng));
+            places.push(post(team, &places, &self.rules, &mut self.rng));
         }
         let crowd = |at: Vec3| self.ships.iter().filter(|s| s.class == Class::Fighter && s.hull > 0.0 && (s.body.pos - at).length() < 1500.0).count();
         places.into_iter().min_by_key(|&p| crowd(p)).unwrap_or(Vec3::ZERO)
@@ -855,6 +1049,9 @@ impl World {
 
     fn bring(&mut self, group: &[usize], lead: &Body) {
         for (slot, &i) in group.iter().enumerate() {
+            if !self.draw(self.ships[i].team, Class::Fighter) {
+                return;
+            }
             let ship = &mut self.ships[i];
             ship.life = (ship.life + 1) & 3;
             renew(ship, in_formation(lead, slot));
@@ -865,7 +1062,7 @@ impl World {
     /// that follow nobody.
     fn recruit(&mut self, leader: usize) {
         let (team, pos) = (self.ships[leader].team, self.ships[leader].body.pos);
-        for (slot, _) in self.squad(leader).into_iter().enumerate().filter(|(_, id)| *id == NO_TARGET) {
+        for (slot, _) in self.squad(leader).into_iter().enumerate().take(self.rules.squad as usize).filter(|(_, id)| *id == NO_TARGET) {
             let nearest = self
                 .ships
                 .iter_mut()
@@ -886,10 +1083,21 @@ impl World {
     }
 
     /// Gives a player a fresh fighter, taken over from the computer, and a
-    /// squad. Other players' wingmen are only taken when nothing else is left.
+    /// squad. Other players' wingmen are only taken when no other is left, and one
+    /// more ship joins the fleet when there is none at all.
     pub fn take_ship(&mut self, team: Team) -> Option<usize> {
-        let free = |s: &Ship| !s.human && s.class == Class::Fighter && s.team == team;
-        let (i, _) = self.ships.iter().enumerate().filter(|(_, s)| free(s)).min_by_key(|(_, s)| s.leader != NO_TARGET)?;
+        let more = self.expected(team, Class::Fighter);
+        let free = |s: &Ship| !s.human && s.class == Class::Fighter && s.team == team && s.respawn_at != NEVER && (more || s.hull > 0.0);
+        let found = self.ships.iter().enumerate().filter(|(_, s)| free(s)).min_by_key(|(_, s)| (s.leader != NO_TARGET, s.hull <= 0.0));
+        let i = match found.map(|f| f.0) {
+            Some(i) => {
+                if self.ships[i].hull <= 0.0 {
+                    self.draw(team, Class::Fighter);
+                }
+                i
+            }
+            None => self.enlist(team)?,
+        };
         let ship = &mut self.ships[i];
         ship.human = true;
         ship.input = Input::default();
@@ -897,6 +1105,19 @@ impl World {
         ship.kills = 0;
         self.revive(i);
         Some(i)
+    }
+
+    /// A place for one more fighter.
+    fn enlist(&mut self, team: Team) -> Option<usize> {
+        if let Some(i) = self.ships.iter().position(|s| s.team == team && s.class == Class::Fighter && s.respawn_at == NEVER) {
+            self.ships[i].respawn_at = 0;
+            return Some(i);
+        }
+        if self.ships.len() + 1 >= MAX_SHIPS {
+            return None;
+        }
+        self.ships.push(Ship::new(Class::Fighter, team, false, &self.rules));
+        Some(self.ships.len() - 1)
     }
 
     /// Gives a ship the orders of its player. One who walks around leaves the
@@ -910,14 +1131,18 @@ impl World {
     /// fighter, if they can. Returns the ship they now fly.
     ///
     /// Alive, they board a friendly frigate nearby or leave theirs in a new
-    /// fighter. Destroyed, they start again in the other kind of ship.
+    /// fighter. Destroyed, they start again in the other kind of ship, or take over
+    /// one of the last of their team if no other can come.
     pub fn change_ship(&mut self, i: usize) -> usize {
         let old = &self.ships[i];
         let (aboard, dead) = (old.class == Class::Frigate, old.hull <= 0.0);
-        if old.input.helm == aboard || dead && self.tick + 1 < old.respawn_at {
+        let wants = old.input.helm != aboard;
+        if !wants && !dead || dead && self.tick + 1 < old.respawn_at {
             return i;
         }
-        let Some(new) = (if aboard { self.launch(i) } else { self.board(i) }) else { return i };
+        let (team, stuck) = (old.team, dead && old.fold.is_none() && !self.expected(old.team, old.class));
+        let new = if !wants { None } else if aboard { self.launch(i) } else { self.board(i) };
+        let Some(new) = new.or_else(|| if stuck { self.survivor(team) } else { None }) else { return i };
         let input = std::mem::take(&mut self.ships[i].input);
         let kills = std::mem::take(&mut self.ships[i].kills);
         self.ships[i].human = false;
@@ -933,6 +1158,12 @@ impl World {
             self.muster(new);
         }
         new
+    }
+
+    /// One of the last ships of a team, flown by the computer.
+    fn survivor(&self, team: Team) -> Option<usize> {
+        let free = self.ships.iter().enumerate().filter(|(_, s)| !s.human && s.team == team && s.solid());
+        free.min_by_key(|(_, s)| (s.class == Class::Frigate, s.leader != NO_TARGET)).map(|f| f.0)
     }
 
     /// The nearest friendly frigate that no player flies.
@@ -951,12 +1182,16 @@ impl World {
     /// A fighter leaving a frigate, or its fleet if the frigate is destroyed.
     fn launch(&mut self, frigate: usize) -> Option<usize> {
         let (team, body, alive) = (self.ships[frigate].team, self.ships[frigate].body, self.ships[frigate].hull > 0.0);
+        let more = self.expected(team, Class::Fighter);
         let (new, _) = self
             .ships
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.human && s.class == Class::Fighter && s.team == team)
+            .filter(|(_, s)| !s.human && s.class == Class::Fighter && s.team == team && s.respawn_at != NEVER && (more || s.hull > 0.0))
             .min_by_key(|(_, s)| (s.leader != NO_TARGET, s.hull > 0.0))?;
+        if self.ships[new].hull <= 0.0 {
+            self.draw(team, Class::Fighter);
+        }
         let start = if alive {
             Body {
                 pos: body.pos + body.rot.rotate(vec3(0.0, -FRIGATE.radius - 35.0, 40.0)),
@@ -1067,16 +1302,21 @@ impl World {
         if !ship.input.fire || self.tick < ship.ready_at || guns == 0 || ship.body.warp > 0.0 {
             return;
         }
-        let dir = ship.body.shot_direction(&ship.input);
+        let mut dir = ship.body.shot_direction(&ship.input);
+        if !ship.human && ship.terms.skill == Skill::Rookie {
+            dir = (dir + self.rng.in_box(0.03)).normalized_or(dir);
+        }
         let from = ship.body.pos + dir * (FIGHTER.radius + 5.0);
         ship.ready_at = self.tick + FIGHTER.fire_ticks;
         ship.shots = (ship.shots + 1) & 15;
-        self.add_shot(i, from, dir, SHOT_SPEED, FIGHTER.range, FIGHTER.damage * guns as f32 / 2.0);
+        self.add_shot(i, from, dir, SHOT_SPEED, FIGHTER.range, FIGHTER.damage * guns as f32 / 2.0, true);
     }
 
-    fn add_shot(&mut self, owner: usize, pos: Vec3, dir: Vec3, speed: f32, range: f32, damage: f32) {
+    fn add_shot(&mut self, owner: usize, pos: Vec3, dir: Vec3, speed: f32, range: f32, damage: f32, aimed: bool) {
+        let by = &self.ships[owner];
+        let wild = aimed && self.rules.friendly_fire && by.human && !by.input.stand;
         let dies_at = self.tick + (range / speed * TICK_RATE as f32) as u32;
-        self.shots.push(Shot { pos, vel: dir * speed, dies_at, owner: owner as u16, team: self.ships[owner].team, damage });
+        self.shots.push(Shot { pos, vel: dir * speed, dies_at, owner: owner as u16, team: self.ships[owner].team, damage: damage * self.rules.damage, wild });
     }
 
     /// Turns and shoots the guns of a frigate.
@@ -1096,7 +1336,7 @@ impl World {
         }
         for gun in (0..HEAVY).filter(|g| salvo & 1 << g != 0) {
             let (from, dir) = guns.heavy_muzzle(gun, &body);
-            self.add_shot(i, from, dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE);
+            self.add_shot(i, from, dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE, true);
         }
 
         let (team, wanted) = (self.ships[i].team, self.ships[i].input.target);
@@ -1110,7 +1350,7 @@ impl World {
             self.ships[p.id as usize].hunted = true;
         }
         let mut rng = self.rng.clone();
-        guns.defend(&body, tick, wanted, &prey, &mut rng, |r| self.add_shot(i, r.from, r.dir, SHOT_SPEED, FLAK_RANGE, FRIGATE.damage));
+        guns.defend(&body, tick, wanted, &prey, &mut rng, |r| self.add_shot(i, r.from, r.dir, SHOT_SPEED, FLAK_RANGE, FRIGATE.damage, false));
         (self.rng, self.prey) = (rng, prey);
         self.ships[i].guns = guns;
     }
@@ -1123,7 +1363,8 @@ impl World {
             let from = shot.pos;
             let to = from + shot.vel * DT;
             shot.pos = to;
-            let hit = self.grid.first_hit(&self.ships, from, to, shot.team);
+            let own = if shot.wild { shot.owner as usize } else { ANY };
+            let hit = self.grid.first_hit(&self.ships, from, to, shot.team, own);
             // What is left of frigates is good cover.
             let far = hit.map_or(to - from, |h| h.1 - from).length();
             let blocked = self.chunks.iter().any(|c| c.stops(from, to).is_some_and(|t| t * (to - from).length() < far));
@@ -1132,8 +1373,14 @@ impl World {
                 let ship = &mut self.ships[target];
                 let at = ship.body.rot.conjugate().rotate(at - ship.body.pos);
                 if damage_ship(ship, part, at, damage, tick) {
-                    self.ships[owner].kills += 1;
-                    self.score[self.ships[owner].team as usize] += 1;
+                    let points = worth(ship.class);
+                    let (team, foe) = (shot.team, ship.team != shot.team);
+                    if foe {
+                        self.ships[owner].kills += 1;
+                    }
+                    if foe && self.outcome.is_none() {
+                        self.score[team as usize] += points;
+                    }
                 }
             }
             if hit.is_some() || blocked || tick >= self.shots[i].dies_at {
@@ -1156,7 +1403,7 @@ fn net_state(s: &Ship) -> NetState {
     }
     let pilot = match (s.human, s.input.flight) {
         (true, _) => Pilot::Human,
-        (false, Flight::Plane) => Pilot::Computer,
+        (false, Flight::Plane) if s.input.aim == [0; 2] => Pilot::Computer,
         (false, _) => Pilot::Wingman,
     };
     let state = NetState::new(&s.body, level(s.hull, sp.hull, 15), left, s.life, s.shots, s.input.target, s.class, s.team, pilot);
@@ -1183,14 +1430,17 @@ fn damage_ship(ship: &mut Ship, part: Option<usize>, at: Vec3, damage: f32, tick
     }
     let mut damage = damage;
     if ship.class == Class::Frigate {
-        let taken = damage.min(ship.shield);
-        ship.shield -= taken;
+        let taken = damage.min(ship.shield * ship.terms.shield);
+        if taken > 0.0 {
+            ship.shield = (ship.shield - taken / ship.terms.shield).max(0.0);
+        }
         ship.shield_hit_at = tick;
         damage -= taken;
         if damage <= 0.0 {
             return false;
         }
     }
+    damage /= ship.terms.hull;
     if let Some(left) = part.map(|p| &mut ship.parts[p]).filter(|left| **left > 0.0) {
         *left = (*left - damage).max(0.0);
         // The parts of a frigate are big enough to spare its hull.
@@ -1231,14 +1481,29 @@ fn destroy(ship: &mut Ship, at: Vec3, sudden: bool, tick: u32) {
     if !ship.human {
         ship.input.target = NO_TARGET;
     }
-    ship.respawn_at = tick + respawn_ticks(ship.class);
+    ship.respawn_at = tick + respawn_ticks(ship.class, ship.terms.delay);
 }
+
+/// Every ship of a battle. Both teams are mixed, so that neither moves first.
+fn roster(rules: &Rules) -> Vec<(Class, Team)> {
+    let mut out = Vec::new();
+    for class in [Class::Frigate, Class::Fighter] {
+        let count = rules.fleets.map(|f| if class == Class::Frigate { f.frigates } else { f.fighters });
+        for n in 0..count[0].max(count[1]) {
+            out.extend([Team::Blue, Team::Red].into_iter().filter(|&t| n < count[t as usize]).map(|t| (class, t)));
+        }
+    }
+    out
+}
+
+/// Age of the wrecks that are there from the start.
+const OLD: u32 = 60 * TICK_RATE;
 
 /// Puts a ship somewhere, as good as new.
 fn renew(ship: &mut Ship, body: Body) {
     let sp = ship.class.specs();
     ship.body = body;
-    (ship.exposure, ship.shield, ship.fold, ship.away) = (0.0, SHIELD, None, None);
+    (ship.exposure, ship.shield, ship.fold, ship.away) = (0.0, if ship.terms.shield > 0.0 { SHIELD } else { 0.0 }, None, None);
     (ship.hull, ship.zones) = (sp.hull, [ZONE; ZONES]);
     for (left, p) in ship.parts.iter_mut().zip(parts(ship.class, ship.team)) {
         *left = p.health;
@@ -1266,10 +1531,13 @@ const ELBOW_ROOM: f32 = 1300.0;
 
 /// A place for a frigate to come in: anywhere on its team's side, at any
 /// height, but away from those already there.
-fn post(team: Team, taken: &[Vec3], rng: &mut Rng) -> Vec3 {
+fn post(team: Team, taken: &[Vec3], rules: &Rules, rng: &mut Rng) -> Vec3 {
     let mut best = (-1.0, Vec3::ZERO);
+    let (size, deep) = (rules.size, rules.gap * 500.0);
+    // Never on the other side.
+    let depth = (1000.0 * size).min(deep * 0.7);
     for _ in 0..12 {
-        let p = vec3(rng.range(-2600.0, 2600.0), rng.range(-1700.0, 1700.0), home(team).0 * 2500.0 + rng.range(-1000.0, 1000.0));
+        let p = vec3(rng.range(-2600.0, 2600.0) * size, rng.range(-1700.0, 1700.0) * size, home(team).0 * deep + rng.range(-depth, depth));
         let room = taken.iter().map(|&t| (t - p).length()).fold(ELBOW_ROOM, f32::min);
         if room > best.0 {
             best = (room, p);
@@ -1294,6 +1562,9 @@ struct Grid {
 
 /// No part of a frigate is farther than this from its axis.
 pub const FRIGATE_REACH: f32 = 68.0;
+
+/// See `Grid::first_hit`.
+const ANY: usize = usize::MAX;
 
 const CELL: f32 = 200.0;
 const BUCKETS: usize = 4096;
@@ -1332,11 +1603,12 @@ impl Grid {
         }
     }
 
-    fn first_hit(&self, ships: &[Ship], from: Vec3, to: Vec3, team: Team) -> Option<(usize, Vec3, Option<usize>)> {
+    /// `wild` is the ship that shot, if friends are not spared, or `ANY`.
+    fn first_hit(&self, ships: &[Ship], from: Vec3, to: Vec3, team: Team, wild: usize) -> Option<(usize, Vec3, Option<usize>)> {
         let mut best: Option<(f32, usize, Option<usize>)> = None;
         let mut test = |i: u16| {
             let s = &ships[i as usize];
-            if s.team == team || !s.solid() {
+            if s.team == team && (wild == ANY || wild == i as usize) || !s.solid() {
                 return;
             }
             let sp = s.class.specs();
@@ -1560,7 +1832,7 @@ mod tests {
         for i in mine(&w) {
             destroy(&mut w.ships[i], Vec3::ZERO, false, w.tick);
         }
-        (0..=respawn_ticks(Class::Fighter) + 1).for_each(|_| w.step());
+        (0..=respawn_ticks(Class::Fighter, 4) + 1).for_each(|_| w.step());
         assert!(mine(&w).iter().all(|&i| w.ships[i].hull > 0.0) && tight(&w, &mine(&w)));
     }
 
@@ -1712,7 +1984,7 @@ mod tests {
         destroy(&mut w.ships[out], Vec3::ZERO, false, w.tick);
         w.ships[out].input.helm = true;
         assert_eq!(w.change_ship(out), out);
-        w.tick += respawn_ticks(w.ships[out].class);
+        w.tick += respawn_ticks(w.ships[out].class, 4);
         assert_eq!(w.change_ship(out), friendly);
     }
 
@@ -1743,7 +2015,7 @@ mod tests {
         w.ships[1].body.pos = vec3(0.0, 0.0, 500.0);
         w.ships[1].body.rot = Quat::IDENTITY; // seen from behind by ship 0
         w.grid.build(&w.ships);
-        let hit = w.grid.first_hit(&w.ships, vec3(1.9, 0.0, 480.0), vec3(1.9, 0.0, 500.0), Team::Blue);
+        let hit = w.grid.first_hit(&w.ships, vec3(1.9, 0.0, 480.0), vec3(1.9, 0.0, 500.0), Team::Blue, ANY);
         let (i, _, part) = hit.expect("shot passes through the ship");
         assert_eq!(i, 1);
         assert_eq!(parts(Class::Fighter, Team::Red)[part.expect("an engine")].kind, Kind::Engine);
@@ -1971,7 +2243,7 @@ mod tests {
                 if n % 12 == 0 {
                     let from = w.ships[1].body.pos;
                     let dir = ai::lead(from, w.ships[prey].body.pos, w.ships[prey].body.vel, SHOT_SPEED);
-                    w.shots.push(Shot { pos: from, vel: dir * SHOT_SPEED, dies_at: w.tick + 60, owner: 1, team: Team::Red, damage: 12.0 });
+                    w.shots.push(Shot { pos: from, vel: dir * SHOT_SPEED, dies_at: w.tick + 60, owner: 1, team: Team::Red, damage: 12.0, wild: false });
                 }
                 w.step();
                 for i in w.squad(0) {
@@ -2045,7 +2317,7 @@ mod tests {
         assert_eq!(w.wrecks.iter().filter(|w| w.state.class == Class::Frigate).count(), 1);
         let at = w.chunks.iter().find(|c| c.number == 2).unwrap().middle;
         // A shot does not go through.
-        w.add_shot(0, at - vec3(0.0, 0.0, 300.0), Vec3::FORWARD, SHOT_SPEED, 2000.0, 1.0);
+        w.add_shot(0, at - vec3(0.0, 0.0, 300.0), Vec3::FORWARD, SHOT_SPEED, 2000.0, 1.0, false);
         let mine = w.shots.len();
         (0..TICK_RATE / 2).for_each(|_| w.move_shots());
         assert!(w.shots.len() < mine);

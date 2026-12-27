@@ -12,6 +12,7 @@ pub mod guns;
 pub mod math;
 pub mod parts;
 pub mod protocol;
+pub mod rules;
 pub mod server;
 pub mod sim;
 pub mod state;

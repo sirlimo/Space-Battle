@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use battle_core::protocol::{InputQueue, Own};
+use battle_core::rules::Rules;
 use battle_core::server::Replicator;
 use battle_core::sim::{TICK_RATE, Team, World};
 
@@ -15,8 +16,7 @@ use crate::link::{HostEvent, HostLink, PeerId};
 
 #[derive(Clone, Copy)]
 pub struct Settings {
-    pub frigates: usize,
-    pub fighters: usize,
+    pub rules: Rules,
     pub max_players: usize,
     /// Everyone on the same side, against the computer.
     pub cooperative: bool,
@@ -35,6 +35,7 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     players: Arc<AtomicU32>,
     god: Arc<AtomicBool>,
+    again: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -43,14 +44,19 @@ impl Host {
         let stop = Arc::new(AtomicBool::new(false));
         let players = Arc::new(AtomicU32::new(0));
         let god = Arc::new(AtomicBool::new(false));
-        let shared = (stop.clone(), players.clone(), god.clone());
-        let thread = thread::spawn(move || run(settings, links, &shared.0, &shared.1, &shared.2));
-        Host { stop, players, god, thread: Some(thread) }
+        let again = Arc::new(AtomicBool::new(false));
+        let shared = (stop.clone(), players.clone(), god.clone(), again.clone());
+        let thread = thread::spawn(move || run(settings, links, &shared.0, &shared.1, &shared.2, &shared.3));
+        Host { stop, players, god, again, thread: Some(thread) }
     }
     /// Whoever plays on this computer cannot be harmed, and the computer's ships
     /// leave them alone.
     pub fn set_god(&self, on: bool) {
         self.god.store(on, Ordering::Relaxed);
+    }
+    /// Starts another battle now, with the same rules and players.
+    pub fn restart(&self) {
+        self.again.store(true, Ordering::Relaxed);
     }
     pub fn players(&self) -> u32 {
         self.players.load(Ordering::Relaxed)
@@ -67,8 +73,8 @@ impl Drop for Host {
     }
 }
 
-fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool, count: &AtomicU32, god: &AtomicBool) {
-    let mut world = World::new(0, settings.frigates, settings.fighters, settings.seed);
+fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool, count: &AtomicU32, god: &AtomicBool, again: &AtomicBool) {
+    let mut world = World::with_rules(settings.rules, settings.seed);
     world.fold_in();
     let mut players: HashMap<(usize, PeerId), Player> = HashMap::new();
     let mut states = Vec::new();
@@ -117,6 +123,16 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
             }
         }
         count.store(players.len() as u32, Ordering::Relaxed);
+
+        if again.swap(false, Ordering::Relaxed) || world.finished() {
+            let teams: Vec<Team> = players.values().map(|p| world.ships[p.ship].team).collect();
+            world.restart(settings.seed ^ world.tick as u64);
+            world.fold_in();
+            for (p, team) in players.values_mut().zip(teams) {
+                // There were enough ships for them in the last one.
+                p.ship = world.take_ship(team).expect("no ship left");
+            }
+        }
 
         world.ships.iter_mut().for_each(|s| s.god = false);
         for ((link, _), p) in &mut players {

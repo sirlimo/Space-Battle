@@ -27,6 +27,8 @@ const PIXELS: f32 = 960.0;
 /// many in one packet.
 const WRECK_TICKS: u32 = TICK_RATE / 3;
 const WRECKS_PER_PACKET: usize = 4;
+/// One packet in this many tells how the battle goes.
+const BRIEF_EVERY: u32 = 8;
 
 #[derive(Clone, Copy)]
 struct Baseline {
@@ -122,7 +124,7 @@ impl Replicator {
         let mut w = BitWriter::default();
         w.write(self.seq & 0xFFFF, 16);
         w.write(tick, 32);
-        own.write(&mut w);
+        own.write(&mut w, self.seq % BRIEF_EVERY == 1);
         let wrecks = self.write_wrecks(&mut w, tick, wrecks);
         let mut included = Vec::with_capacity(64);
         for &(_, id) in &self.order {

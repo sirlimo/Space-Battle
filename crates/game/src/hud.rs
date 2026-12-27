@@ -4,6 +4,7 @@ use battle_core::ai::lead;
 use battle_core::math::Vec3;
 use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
 use battle_core::parts::{Kind, parts};
+use battle_core::rules::End;
 use battle_core::sim::{Class, SHOT_SPEED};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
@@ -12,6 +13,7 @@ use crate::battle::{Battle, Shown};
 use crate::pilot::Pilot;
 use crate::render::Camera;
 use crate::settings::Settings;
+use crate::setup;
 use crate::squad::Leader;
 use crate::walk::Near;
 
@@ -20,6 +22,21 @@ pub struct Menu {
     pub code: String,
     pub message: Option<String>,
     show_options: bool,
+    /// The battle being created.
+    new: Option<New>,
+}
+
+impl Menu {
+    /// Returns to the first page. False if it is there already.
+    pub fn back(&mut self) -> bool {
+        self.new.take().is_some() || std::mem::take(&mut self.show_options)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum New {
+    Alone,
+    Host,
 }
 
 pub enum Choice {
@@ -65,9 +82,19 @@ fn panel(ctx: &egui::Context, name: &str, width: f32, add: impl FnOnce(&mut egui
 
 pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Option<Choice> {
     let mut choice = None;
+    if let Some(new) = menu.new {
+        panel(ctx, "new", 900.0, |ui| match setup::draw(ui, settings, new == New::Host) {
+            Some(setup::Done::Start) => {
+                menu.new = None;
+                choice = Some(if new == New::Host { Choice::Host } else { Choice::Alone });
+            }
+            Some(setup::Done::Back) => menu.new = None,
+            None => {}
+        });
+        return choice;
+    }
     panel(ctx, "menu", 460.0, |ui| {
         if menu.show_options {
-            battle_options(ui, settings);
             ui.scope(|ui| options(ui, settings));
             if ui.button("Retour").clicked() {
                 menu.show_options = false;
@@ -80,10 +107,10 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
             ui.label(RichText::new(m).color(AMBER));
         }
         if ui.button("Jouer seul").clicked() {
-            choice = Some(Choice::Alone);
+            menu.new = Some(New::Alone);
         }
         if ui.button("Héberger une partie").clicked() {
-            choice = Some(Choice::Host);
+            menu.new = Some(New::Host);
         }
         ui.separator();
         ui.label("Rejoindre un ami : colle ici le code qu'il t'a envoyé (Ctrl+V)");
@@ -100,11 +127,6 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
         }
     });
     choice
-}
-
-fn battle_options(ui: &mut egui::Ui, s: &mut Settings) {
-    ui.add(egui::Slider::new(&mut s.ships, 40..=600).text("vaisseaux dans la bataille"));
-    ui.checkbox(&mut s.cooperative, "Tous les joueurs dans la même équipe");
 }
 
 fn options(ui: &mut egui::Ui, s: &mut Settings) {
@@ -153,6 +175,8 @@ pub fn waiting(ctx: &egui::Context) -> bool {
 
 pub enum Pause {
     Resume,
+    /// Another battle with the same rules.
+    Again,
     Leave,
 }
 
@@ -174,6 +198,9 @@ pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, p
         }
         if players.is_some() {
             ui.checkbox(god, "Mode dieu : invincible, et l'ordinateur t'ignore (F9)");
+        }
+        if players.is_some() && ui.button("Recommencer la bataille").clicked() {
+            out = Some(Pause::Again);
         }
         ui.scope(|ui| options(ui, settings));
         if ui.button("Quitter la partie").clicked() {
@@ -217,12 +244,14 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         text(&paint, centre - vec2(0.0, 120.0), Align2::CENTER_CENTER, 20.0, AMBER, "L'hôte ne répond plus…");
     }
     let Some(me) = me else { return };
+    ending(&paint, f, me, centre - vec2(0.0, area.height() * 0.30));
     if !me.state.alive() {
         let low = centre + vec2(0.0, area.height() * 0.30);
         // Below the ship that burns.
         text(&paint, low, Align2::CENTER_CENTER, 34.0, AMBER, "Vaisseau détruit");
         let left = f.battle.respawn_in().ceil();
-        text(&paint, low + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &format!("Nouveau vaisseau dans {left:.0} s"));
+        let next = if left > 0.0 { format!("Nouveau vaisseau dans {left:.0} s") } else { "Plus de renforts : en attente d'un vaisseau libre".into() };
+        text(&paint, low + vec2(0.0, 36.0), Align2::CENTER_CENTER, 18.0, SOFT, &next);
         let (c, what) = if f.helm { (AMBER, "Tu repartiras à la barre d'une frégate (E : annuler)") } else { (SOFT, "E : repartir à la barre d'une frégate") };
         text(&paint, low + vec2(0.0, 66.0), Align2::CENTER_CENTER, 16.0, c, what);
         return;
@@ -313,6 +342,28 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         };
         text(&paint, pos2(centre.x, 18.0), Align2::CENTER_CENTER, 14.0, SOFT, line);
     }
+}
+
+/// Who won, once the battle is over.
+fn ending(paint: &Painter, f: &Flight, me: &Shown, at: Pos2) {
+    let Some(end) = f.battle.brief().outcome else { return };
+    let (c, title) = match end.winner {
+        Some(team) if team == me.state.team => (GREEN, "VICTOIRE"),
+        Some(_) => (RED, "DÉFAITE"),
+        None => (AMBER, "ÉGALITÉ"),
+    };
+    let why = match (end.why, end.winner == Some(me.state.team)) {
+        (End::Goal, _) => "Le score à atteindre est atteint",
+        (End::Time, _) => "Le temps est écoulé",
+        (End::Fleet, true) => "La flotte ennemie est anéantie",
+        (End::Fleet, false) => "Ta flotte est anéantie",
+    };
+    let (score, ours) = (f.battle.score(), me.state.team as usize);
+    let next = f.battle.seconds_left().unwrap_or(0);
+    paint.rect_filled(egui::Rect::from_center_size(at + vec2(0.0, 28.0), vec2(520.0, 150.0)), 6.0, Color32::from_black_alpha(130));
+    text(paint, at - vec2(0.0, 10.0), Align2::CENTER_CENTER, 48.0, c, title);
+    text(paint, at + vec2(0.0, 32.0), Align2::CENTER_CENTER, 20.0, SOFT, &format!("{why}.   {} points contre {}", score[ours], score[1 - ours]));
+    text(paint, at + vec2(0.0, 66.0), Align2::CENTER_CENTER, 16.0, SOFT, &format!("Nouvelle bataille dans {next} s"));
 }
 
 /// Where the player's frigate would come out of folded space, and what a rush leads

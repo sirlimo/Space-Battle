@@ -10,6 +10,7 @@ mod pilot;
 mod render;
 mod scene;
 mod settings;
+mod setup;
 mod sound;
 mod squad;
 mod walk;
@@ -41,8 +42,6 @@ use sound::Sounds;
 use squad::{Key, Leader};
 use walk::{Near, Walker};
 
-const MAX_PLAYERS: usize = 40;
-const FRIGATE_SHARE: usize = 30;
 
 /// Command-line options, for tests: `--solo`, `--host`, `--join CODE`, and
 /// `--autopilot` to fly without anyone at the controls. `--model 40,20,420,0`
@@ -231,11 +230,9 @@ impl App {
         }
         let (host_side, own) = memory();
         links.insert(0, Box::new(host_side));
-        let frigates = (self.settings.ships / FRIGATE_SHARE).max(2);
         let battle = host::Settings {
-            frigates,
-            fighters: self.settings.ships - frigates,
-            max_players: MAX_PLAYERS,
+            rules: self.settings.rules.sound(),
+            max_players: self.settings.players as usize,
             cooperative: self.settings.cooperative,
             seed: std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs()),
         };
@@ -396,6 +393,10 @@ impl App {
                 c.leader.say(if c.pilot.helm { "Le trou noir est détruit : plus de saut" } else { "Le trou noir est détruit : impossible de foncer" });
                 return;
             }
+            if !game.battle.brief().jumps {
+                c.leader.say("Les trous noirs sont verrouillés dans cette partie");
+                return;
+            }
             if c.pilot.helm {
                 let rest = game.battle.fold_rest();
                 if me.state.fold.is_some() {
@@ -485,6 +486,7 @@ impl App {
                     self.controls.leader.release_all();
                     self.controls.reach = None;
                 }
+                None if self.menu.back() => {}
                 None => event_loop.exit(),
             },
             _ => {}
@@ -597,6 +599,12 @@ impl App {
                     if g.paused {
                         match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), &mut g.god) {
                             Some(Pause::Resume) => resume = true,
+                            Some(Pause::Again) => {
+                                if let Some(h) = &g.host {
+                                    h.restart();
+                                }
+                                resume = true;
+                            }
                             Some(Pause::Leave) => leave = true,
                             None => {}
                         }

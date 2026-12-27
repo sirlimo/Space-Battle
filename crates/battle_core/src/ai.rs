@@ -4,6 +4,7 @@ use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::groups::{self, Groups};
 use crate::guns::{RELOAD_TICKS, SHELL_RANGE, SHELL_SPEED};
 use crate::parts::parts;
+use crate::rules::Skill;
 use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
 use crate::state::{pack_dir, pack_place};
 use crate::wrecks::Chunk;
@@ -190,7 +191,12 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     // Gunners are only human: each salvo goes a little aside. They keep at the
     // same part for a while, then choose another.
     let salvo = (tick / RELOAD_TICKS) as u64;
-    let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(0.006);
+    let spread = match ships[i].terms.skill {
+        Skill::Rookie => 0.016,
+        Skill::Regular => 0.006,
+        Skill::Ace => 0.002,
+    };
+    let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(spread);
     let mut taste = Rng::new(salvo / 5 * 1013 + i as u64 * 37);
     let mark = prey.map(|t| weak_spot(t, |_| taste.unit()));
     let me = &mut ships[i];
@@ -280,6 +286,9 @@ fn weak_spot(prey: &Ship, mut cost: impl FnMut((usize, Vec3)) -> f32) -> Vec3 {
         .map_or(prey.body.pos, |b| b.1)
 }
 
+/// Cosine of how far the best pilots turn their guns.
+const ACE_CONE: f32 = 0.9982;
+
 /// Fights the ship's current target. False if it has none.
 pub(crate) fn attack(ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard]) -> bool {
     let target = ships[i].input.target;
@@ -295,8 +304,17 @@ pub(crate) fn attack(ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard]
     }
     let ship = &mut ships[i];
     let mut plan = ship.brain.dogfight(&ship.body, pos, vel, tick);
+    let shot = plan.dir;
     plan.dir = around(ship.body.pos, plan.dir, hazards);
     ship.input = plan.input(&ship.body, target);
+    // The best do not wait to have the enemy dead ahead: they turn their guns.
+    if ship.terms.skill == Skill::Ace
+        && plan.attack
+        && ship.body.forward().dot(shot) > ACE_CONE
+        && let Some(at) = aim(ship.body.rot, shot)
+    {
+        (ship.input.aim, ship.input.fire) = (at, true);
+    }
     true
 }
 

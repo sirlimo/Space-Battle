@@ -5,12 +5,13 @@ use std::collections::VecDeque;
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
 use crate::parts::Able;
+use crate::rules::Brief;
 use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
 use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/16";
+pub const VERSION: &[u8] = b"space-battle/17";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -193,6 +194,8 @@ pub struct Own {
     pub squad: [u16; SQUAD],
     /// At the helm of a frigate: seconds before it can fold space again.
     pub fold_rest: u8,
+    /// Not in every packet.
+    pub brief: Brief,
 }
 
 impl Own {
@@ -207,10 +210,12 @@ impl Own {
             score: world.score,
             squad: world.squad(ship),
             fold_rest: s.fold_ready.saturating_sub(world.tick).div_ceil(TICK_RATE).min(255) as u8,
+            brief: world.brief(),
         }
     }
 
-    pub fn write(&self, w: &mut BitWriter) {
+    /// With or without the brief, which hardly changes.
+    pub fn write(&self, w: &mut BitWriter, whole: bool) {
         w.write(self.ship as u32, ID_BITS);
         w.write(self.input_done, 32);
         let b = &self.body;
@@ -232,8 +237,13 @@ impl Own {
             w.write(id as u32, ID_BITS);
         }
         w.write(self.fold_rest as u32, 8);
+        w.flag(whole);
+        if whole {
+            self.brief.write(w);
+        }
     }
-    pub fn read(r: &mut BitReader) -> Option<Own> {
+    /// `brief` is the last one received.
+    pub fn read(r: &mut BitReader, brief: Brief) -> Option<Own> {
         let ship = r.read(ID_BITS)? as u16;
         let input_done = r.read(32)?;
         let mut v = [Vec3::ZERO; 5];
@@ -270,6 +280,7 @@ impl Own {
                 squad
             },
             fold_rest: r.read(8)? as u8,
+            brief: if r.flag()? { Brief::read(r)? } else { brief },
         })
     }
 }
