@@ -579,6 +579,9 @@ impl App {
                 None => choice = hud::menu(ctx, menu, settings),
                 Some(g) if g.battle.me().is_none() => leave = hud::waiting(ctx),
                 Some(g) => {
+                    if let Some(me) = g.battle.me() {
+                        scene::see_as(me.state.team);
+                    }
                     let flight = Flight {
                         battle: &g.battle,
                         camera: &scene.camera,

@@ -5,7 +5,7 @@ use crate::groups::{self, Groups};
 use crate::guns::{RELOAD_TICKS, SHELL_RANGE, SHELL_SPEED};
 use crate::parts::parts;
 use crate::rules::Skill;
-use crate::sim::{AIM_CONE, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
+use crate::sim::{AIM_CONE, Grid, Body, Class, Flight, Input, NO_TARGET, SHOT_SPEED, SQUAD, Ship, Shot, TICK_RATE, Task, Team, agile_turn, segment_gap};
 use crate::state::{pack_dir, pack_place};
 use crate::wrecks::Chunk;
 
@@ -135,7 +135,7 @@ pub(crate) fn seek(ships: &mut [Ship], i: usize, tick: u32, claims: &mut Claims,
 /// Something large to fly around: where, how fast it moves, how wide a berth to give.
 pub(crate) type Hazard = (Vec3, Vec3, f32);
 
-pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], groups: &mut Groups, tick: u32) {
+pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], grid: &Grid, groups: &mut Groups, tick: u32) {
     groups.update(ships, tick);
     let mut claims = Claims::new(ships);
     let frigates = ships.iter().filter(|s| s.class == Class::Frigate && s.hull > 0.0).map(|s| (s.body.pos, s.body.vel, 260.0));
@@ -147,14 +147,21 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], groups
             continue;
         }
         if ships[i].class == Class::Fighter {
+            // Also flies around the fighters it is about to run into.
+            let mut own = Vec::new();
+            near_misses(ships, i, grid, &mut own);
+            if !own.is_empty() {
+                own.extend_from_slice(&hazards);
+            }
+            let hazards = if own.is_empty() { &hazards } else { &own };
             let before = ships[i].input.target;
-            if follow_orders(ships, i, tick, &hazards, shots, &claims) {
+            if follow_orders(ships, i, tick, hazards, shots, &claims) {
                 claims.add(before, -1);
                 claims.add(ships[i].input.target, 1);
-            } else if !groups.fly(ships, i, tick, &hazards, &mut claims) {
+            } else if !groups.fly(ships, i, tick, hazards, &mut claims) {
                 // On its own, such as a wingman whose leader is destroyed.
                 seek(ships, i, tick, &mut claims, f32::MAX, f32::MAX, Vec3::ZERO);
-                if !attack(ships, i, tick, &hazards) {
+                if !attack(ships, i, tick, hazards) {
                     ships[i].input = groups::wander();
                 }
             }
@@ -162,6 +169,67 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], groups
         }
         command(ships, i, tick);
     }
+}
+
+/// Fighters that will soon come too close to this one if both keep their course:
+/// where they will be then.
+fn near_misses(ships: &[Ship], i: usize, grid: &Grid, out: &mut Vec<Hazard>) {
+    const SOON: f32 = 1.1;
+    const BERTH: f32 = 20.0;
+    let me = &ships[i].body;
+    grid.near(me.pos, 260.0, |j| {
+        let Some(other) = ships.get(j).filter(|s| j != i && s.solid()) else { return };
+        let (gap, closing) = (other.body.pos - me.pos, me.vel - other.body.vel);
+        let when = gap.dot(closing) / closing.dot(closing).max(1.0);
+        if (0.0..SOON).contains(&when) && (gap - closing * when).length() < BERTH {
+            // Each keeps to its own right, so that they do not dodge the same way.
+            let right = me.rot.rotate(vec3(1.0, 0.0, 0.0));
+            out.push((other.body.pos + other.body.vel * when - right * 4.0, Vec3::ZERO, BERTH));
+        }
+    });
+}
+
+/// Small thrusters keep computer pilots who fly side by side from drifting into
+/// each other, or into the player they follow. Returns a change of speed.
+pub(crate) fn elbow_room(ships: &[Ship], i: usize, grid: &Grid) -> Vec3 {
+    const ROOM: f32 = 22.0;
+    let me = &ships[i];
+    let mut push = Vec3::ZERO;
+    grid.near(me.body.pos, 60.0, |j| {
+        let Some(other) = ships.get(j).filter(|s| j != i && s.team == me.team && s.solid()) else { return };
+        let gap = me.body.pos - other.body.pos;
+        // Where they will be in a moment.
+        let soon = gap + (me.body.vel - other.body.vel) * 0.4;
+        let near = 1.0 - soon.length().min(gap.length()) / ROOM;
+        if near > 0.0 {
+            let side = me.body.rot.rotate(vec3(if i < j { 1.0 } else { -1.0 }, 0.0, 0.0));
+            push += (gap + soon).normalized_or(side) * near;
+        }
+    });
+    push * (1.0 / push.length().max(1.0)) * (240.0 / TICK_RATE as f32)
+}
+
+/// How a frigate gets out of the way of the others: a push, of 1 at most, to the
+/// side and up or down. It looks far ahead, as they are slow to turn.
+fn give_way(ships: &[Ship], i: usize) -> Vec3 {
+    const SOON: f32 = 16.0;
+    const BERTH: f32 = 330.0;
+    let me = &ships[i];
+    let mut push = Vec3::ZERO;
+    for (j, s) in ships.iter().enumerate().filter(|(j, s)| *j != i && s.class == Class::Frigate && s.solid()) {
+        let (gap, closing) = (me.body.pos - s.body.pos, s.body.vel - me.body.vel);
+        let when = (gap.dot(closing) / closing.dot(closing).max(1.0)).clamp(0.0, SOON);
+        let miss = gap - closing * when;
+        // They are longer than high: a smaller difference in height is enough.
+        let miss = vec3(miss.x, miss.y * 1.6, miss.z);
+        let near = 1.0 - miss.length() / BERTH;
+        if near > 0.0 {
+            let up = if miss.y.abs() > 4.0 { miss.y.signum() } else if i < j { 1.0 } else { -1.0 };
+            let level = vec3(miss.x, 0.0, miss.z).normalized_or(Vec3::ZERO);
+            push += (level + vec3(0.0, up * 2.0, 0.0)) * near;
+        }
+    }
+    push
 }
 
 /// Flies a frigate and aims its artillery. The computer's frigates share out
@@ -199,6 +267,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(spread);
     let mut taste = Rng::new(salvo / 5 * 1013 + i as u64 * 37);
     let mark = prey.map(|t| weak_spot(t, |_| taste.unit()));
+    let clear = give_way(ships, i);
     let me = &mut ships[i];
     let (dir, throttle) = match rival {
         Some(t) if (t.pos - pos).length() > STAND_OFF => (t.pos - pos, 220),
@@ -209,8 +278,10 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
             let aside = if aside.dot(me.body.forward()) < 0.0 { -aside } else { aside };
             (aside + to * 0.25, 130)
         }
-        None => (me.body.forward(), 60),
+        // Nobody to fight: they do not leave the battlefield.
+        None => (if pos.length() > 4000.0 { -pos } else { me.body.forward() }, 60),
     };
+    let dir = dir.normalized_or(Vec3::FORWARD) + vec3(clear.x, 0.0, clear.z) * 2.0;
     (me.input.pitch, me.input.yaw, me.input.roll) = helm(me.body.rot, dir);
     me.input.throttle = throttle;
     me.input.fold = None;
@@ -230,7 +301,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         let slope = to.y / to.x.hypot(to.z).max(1.0);
         (slope.abs() - 0.32).max(0.0).copysign(slope) * 6.0
     });
-    me.input.slide = [0, quantize(steep), 0];
+    me.input.slide = [0, quantize(steep + clear.y * 3.0), 0];
     let gun = rival.filter(|t| there && (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, mark.unwrap_or(t.pos), t.vel, SHELL_SPEED));
     me.input.fire = gun.is_some();
     me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));

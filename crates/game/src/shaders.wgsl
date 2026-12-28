@@ -158,6 +158,13 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
     o.color = select(color, s.tint.rgb, kind == 1.0 || kind == 2.0);
+    if s.tint.a > -0.5 && kind < 1.5 {
+        // Ships are painted in their team's colour: deep on its bands, lighter on
+        // the bare plates. What is dark stays dark.
+        let livery = s.tint.rgb * s.tint.rgb * 1.25 + 0.015;
+        let bright = max(color.r, max(color.g, color.b));
+        o.color = select(color * mix(0.06, 0.16, step(0.5, s.hull.z)) + livery * bright * 1.75, livery, kind == 1.0);
+    }
     o.local = pos;
     o.kind = kind;
     o.power = s.tint.a;
@@ -364,13 +371,15 @@ fn painted(i: ShipOut) -> vec4f {
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
     let base = mix(mix(i.color, vec3f(0.02), max(burnt * 0.85, soot)), vec3f(0.06) * ash, i.wrecked * 0.45);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
-    c += vec3f(1.0, 0.95, 0.85) * gleam * 0.5 * (1.0 - max(burnt, i.wrecked));
+    c += (vec3f(0.16, 0.15, 0.13) + i.color * 0.8) * gleam * (1.0 - max(burnt, i.wrecked));
     if i.wrecked > 0.0 {
         // Embers.
         let glow = smoothstep(0.66, 0.76, clouds(i.local * 0.9 + 7.0, 3));
         c += vec3f(2.4, 0.6, 0.12) * glow * (0.7 + 0.3 * sin(scene.lens.w * 3.0 + i.local.x + i.local.z));
     }
-    c += vec3f(0.25, 0.4, 0.7) * rim * 0.18;
+    // Fighters are small and often in the shade: their colour still has to show.
+    if i.hull.z < 0.5 || i.hull.z > 2.5 { c += base * base * 0.9 + base * 0.22; }
+    c += (vec3f(0.10, 0.15, 0.25) + i.color * 0.6) * rim * 0.25;
     c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.8;
     if i.state.z > 0.0 {
         // Lit by the matter around the hole.

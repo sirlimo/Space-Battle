@@ -9,6 +9,8 @@ use battle_core::wrecks::{Chunk, Wreck, chunks, piece_of};
 use battle_core::sim::{BOOST, Body, Class, TICK_RATE, NO_TARGET, Team};
 use battle_core::state::{NetState, PART_LEVELS, Pilot};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::battle::{Battle, Gun, Hulk, Journey, Mouth, Shown};
 use crate::mesh::FIGHTER_CORE;
 use crate::mesh::bridge::{self, Pose};
@@ -55,11 +57,17 @@ pub struct Scene {
     farewell: Option<(Vec3, f32)>,
 }
 
+/// Whether the player is on the red team.
+static RED_SIDE: AtomicBool = AtomicBool::new(false);
+
+/// Everyone sees their own side in blue and the other one in red, whichever team
+/// they are on, as the markers do.
+pub fn see_as(team: Team) {
+    RED_SIDE.store(team == Team::Red, Ordering::Relaxed);
+}
+
 pub fn team_light(team: Team) -> [f32; 3] {
-    match team {
-        Team::Blue => [0.18, 0.55, 1.0],
-        Team::Red => [1.0, 0.22, 0.10],
-    }
+    if (team == Team::Red) == RED_SIDE.load(Ordering::Relaxed) { [0.18, 0.55, 1.0] } else { [1.0, 0.22, 0.10] }
 }
 
 fn arr(v: Vec3, w: f32) -> [f32; 4] {

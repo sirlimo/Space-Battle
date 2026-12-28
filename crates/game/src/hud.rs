@@ -1,15 +1,19 @@
 //! Menus, and what is projected in front of the pilot.
 
+use std::collections::HashMap;
+
 use battle_core::ai::lead;
-use battle_core::math::Vec3;
+use battle_core::math::{Vec3, vec3};
 use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
 use battle_core::parts::{Kind, parts};
 use battle_core::rules::End;
-use battle_core::sim::{Class, SHOT_SPEED};
+use battle_core::sim::{Class, SHOT_SPEED, Team};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 
 use crate::battle::{Battle, Shown};
+use crate::mesh::bridge::seen_from;
+use crate::mesh::frigates::floor;
 use crate::pilot::Pilot;
 use crate::render::Camera;
 use crate::settings::Settings;
@@ -273,7 +277,12 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
             }
         }
     }
+    // On the bridge, only what one sees through the windows.
+    let inside = f.walk.is_some() || f.pilot.helm && !f.camera_outside;
+    let eye = me.rot.conjugate().rotate(f.camera.pos - me.pos) - floor(me.state.team);
+    let at = |p: Vec3| at(p).filter(|_| !inside || seen_from(eye, me.rot.conjugate().rotate(p - f.camera.pos).normalized_or(Vec3::FORWARD)));
     if clear {
+        markers(ctx, &paint, f, me, &at);
         folds(&paint, f, me, &at);
     }
     if let Some(t) = f.battle.alive_target(f.target).filter(|_| clear) {
@@ -430,9 +439,118 @@ fn hunters(paint: &Painter, f: &Flight, sight: Pos2) {
     }
 }
 
+/// How far each kind of ship is marked. Fighters farther than `ALONE` are marked
+/// by groups, so that a battle does not hide behind its own markers.
+const MARKED: f32 = 3200.0;
+const MARKED_FRIGATE: f32 = 6500.0;
+const ALONE: f32 = 900.0;
+/// Fighters this close to the first one of a group belong to it; they leave it a
+/// little farther away, or they would keep changing. Groups are larger far away.
+const GROUP: f32 = 240.0;
+
+/// 1 within `far`, then less and less.
+fn near(dist: f32, far: f32) -> f32 {
+    (1.0 - (dist - far) / (far * 0.15)).clamp(0.0, 1.0)
+}
+
+/// Four corners around something.
+fn corners(paint: &Painter, p: Pos2, half: f32, long: f32, stroke: Stroke) {
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = p + vec2(x, y) * half;
+        paint.line_segment([corner, corner - vec2(x * long, 0.0)], stroke);
+        paint.line_segment([corner, corner - vec2(0.0, y * long)], stroke);
+    }
+}
+
+/// Red on enemies, blue on friends.
+fn side(me: &Shown, s: &Shown) -> Color32 {
+    if s.state.team == me.state.team { BLUE } else { RED }
+}
+
+/// Sorts fighters into groups. `ships` are their number, team and place, and
+/// `before` tells in which group each was, by the number of its first ship.
+fn grouped(ships: &[(u32, Team, Vec3)], from: Vec3, before: &HashMap<u32, u32>) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    // Those who already led a group first, so that it stays the same.
+    let mut order: Vec<usize> = (0..ships.len()).collect();
+    order.sort_by_key(|&i| (before.get(&ships[i].0) != Some(&ships[i].0), ships[i].0));
+    for i in order {
+        let (id, team, pos) = ships[i];
+        let fits = |g: &Vec<usize>| {
+            let (first, its, at) = ships[g[0]];
+            let far = (at - pos).length();
+            let reach = GROUP.max((at - from).length() * 0.15) * if before.get(&id) == Some(&first) { 1.4 } else { 1.0 };
+            (its == team && far < reach).then_some(far)
+        };
+        let best = out.iter().enumerate().filter_map(|(n, g)| Some((fits(g)?, n))).min_by(|a, b| a.0.total_cmp(&b.0));
+        match best {
+            Some((_, n)) => out[n].push(i),
+            None => out.push(vec![i]),
+        }
+    }
+    out
+}
+
+/// Who is around: a small frame on each ship nearby, and one on each group
+/// farther away.
+fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    let area = paint.clip_rect();
+    let scale = area.height() * 0.5 / (f.camera.fov * 0.5).tan();
+    let mut far = Vec::new();
+    for (id, s) in f.battle.living() {
+        if Some(id) == f.battle.my_id() || s.away {
+            continue;
+        }
+        let dist = (s.pos - me.pos).length();
+        let big = s.state.class == Class::Frigate;
+        if !big && dist < MARKED * 1.2 {
+            far.push((id as u32, s.state.team, s.pos));
+        }
+        let light = near(dist, if big { MARKED_FRIGATE } else { ALONE });
+        // The target has its own, larger frame, and wingmen in formation need none.
+        let beside = dist < 150.0 && f.battle.squad().iter().flatten().any(|w| w.0 == id);
+        if light > 0.0
+            && !beside
+            && id as u16 != f.target
+            && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
+        {
+            let sp = s.state.class.specs();
+            let half = ((sp.radius + sp.half_length) / dist.max(1.0) * scale).clamp(9.0, 200.0);
+            corners(paint, p, half, if big { 9.0 } else { 5.0 }, Stroke::new(1.5, side(me, s).gamma_multiply(light * 0.85)));
+        }
+    }
+    let memory = egui::Id::unique("groups");
+    let before: HashMap<u32, u32> = ctx.data(|d| d.get_temp(memory)).unwrap_or_default();
+    let groups = grouped(&far, me.pos, &before);
+    for g in &groups {
+        let (first, team, lead) = far[g[0]];
+        let middle = g.iter().fold(Vec3::ZERO, |sum, &i| sum + (far[i].2 - lead)) * (1.0 / g.len() as f32);
+        let wide = g.iter().map(|&i| (far[i].2 - lead - middle).length()).fold(0.0, f32::max);
+        // Glides when someone joins or leaves.
+        let id = memory.with(first);
+        let glide = |k: u8, v: f32| ctx.animate_value_with_time(id.with(k), v, 0.35);
+        let middle = lead + vec3(glide(0, middle.x), glide(1, middle.y), glide(2, middle.z));
+        let wide = glide(3, wide) + 8.0;
+        let dist = (middle - me.pos).length();
+        let light = near(dist, MARKED) * (1.0 - near(dist, ALONE));
+        if light <= 0.0 || g.len() == 1 && first as u16 == f.target {
+            continue;
+        }
+        let Some(p) = at(middle).filter(|p| area.contains(*p)) else { continue };
+        let c = if team == me.state.team { BLUE } else { RED }.gamma_multiply(light * 0.9);
+        let half = (wide / dist * scale).clamp(9.0, 90.0);
+        corners(paint, p, half, if g.len() > 1 { 8.0 } else { 5.0 }, Stroke::new(1.5, c));
+        if g.len() > 1 {
+            text(paint, p + vec2(half + 5.0, -half), Align2::LEFT_CENTER, 13.0, c, &format!("×{}", g.len()));
+        }
+    }
+    let now: HashMap<u32, u32> = groups.iter().flat_map(|g| g.iter().map(|&i| (far[i].0, far[g[0]].0))).collect();
+    ctx.data_mut(|d| d.insert_temp(memory, now));
+}
+
 fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
     let area = paint.clip_rect();
-    let c = LIGHT;
+    let c = side(me, t);
     let dist = (t.pos - me.pos).length();
     let speed = if f.pilot.helm { SHELL_SPEED } else { SHOT_SPEED };
     let aimed = f.battle.aimed_part(t, f.pilot.sight(me.rot), speed);
@@ -447,11 +565,7 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
     if let Some(p) = at(t.pos).filter(|p| area.contains(*p)) {
         let sp = t.state.class.specs();
         let half = ((sp.radius + sp.half_length) / dist.max(1.0) * area.height()).clamp(14.0, 260.0);
-        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let corner = p + vec2(x, y) * half;
-            paint.line_segment([corner, corner - vec2(x * 9.0, 0.0)], Stroke::new(2.0, c));
-            paint.line_segment([corner, corner - vec2(0.0, y * 9.0)], Stroke::new(2.0, c));
-        }
+        corners(paint, p, half, (half * 0.4).clamp(9.0, 22.0), Stroke::new(2.5, c));
         let shield = t.state.shield as f32 / 15.0;
         let what = if shield > 0.0 { format!("{}   bouclier {:.0} %", metres(dist), shield * 100.0) } else { format!("{}   coque {:.0} %", metres(dist), t.state.hull as f32 / 0.15) };
         text(paint, p + vec2(0.0, half + 6.0), Align2::CENTER_TOP, 14.0, c, &what);
@@ -529,5 +643,28 @@ pub fn loss(kind: Kind, helm: bool) -> &'static str {
         Kind::Bridge => "Passerelle détruite : la frégate ne tourne plus",
         Kind::Drive if helm => "Trou noir détruit : plus de saut",
         Kind::Drive => "Trou noir détruit : tu ne peux plus foncer",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn far_fighters_are_marked_by_groups() {
+        let at = |x: f32| vec3(x, 0.0, 0.0);
+        let mut ships = vec![(7, Team::Blue, at(0.0)), (3, Team::Blue, at(40.0)), (9, Team::Red, at(50.0)), (4, Team::Blue, at(900.0))];
+        let sizes = |g: &[Vec<usize>]| {
+            let mut n: Vec<usize> = g.iter().map(Vec::len).collect();
+            n.sort();
+            n
+        };
+        let g = grouped(&ships, Vec3::ZERO, &HashMap::new());
+        assert_eq!(sizes(&g), [1, 1, 2]);
+        // One that drifts a little too far still belongs to its group.
+        let before = g.iter().flat_map(|g| g.iter().map(|&i| (ships[i].0, ships[g[0]].0))).collect();
+        ships[0].2 = at(40.0 - GROUP * 1.2);
+        assert_eq!(sizes(&grouped(&ships, Vec3::ZERO, &before)), [1, 1, 2]);
+        assert_eq!(sizes(&grouped(&ships, Vec3::ZERO, &HashMap::new())), [1, 1, 1, 1]);
     }
 }

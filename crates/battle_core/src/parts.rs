@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use crate::guns::{FLAK, HEAVY, mounts};
-use crate::math::{Vec3, vec3};
+use crate::math::{Quat, Vec3, vec3};
 use crate::sim::{Class, Team};
 
 /// At most, on one ship.
@@ -225,6 +225,53 @@ pub fn strike(team: Team, from: Vec3, to: Vec3) -> Option<(f32, Option<usize>)> 
 /// ship's axes. A fighter is so small that most shots only hit its hull.
 pub fn fighter_part(at: Vec3, dir: Vec3) -> Option<usize> {
     first_part(plan(Class::Fighter, Team::Blue), at, at + dir * 24.0).map(|(_, i)| i)
+}
+
+/// Where something `margin` wide that moves along a segment, in a frigate's own
+/// axes, first touches it, from 0 to 1.
+pub fn touch(team: Team, from: Vec3, to: Vec3, margin: f32) -> Option<f32> {
+    let plan = plan(Class::Frigate, team);
+    let m = vec3(margin, margin, margin);
+    let hull = plan.blocks.iter().filter_map(|b| Block { low: b.low - m, high: b.high + m }.enter(from, to));
+    let parts = plan.parts.iter().filter_map(|p| enter_ball(from, to, p.pos, p.radius + margin));
+    hull.chain(parts).min_by(f32::total_cmp)
+}
+
+/// Points all through the hull of a frigate, close enough together that nothing
+/// as big as another one passes between them.
+fn hull_points(team: Team) -> &'static [Vec3] {
+    static ALL: LazyLock<[Vec<Vec3>; 2]> = LazyLock::new(|| {
+        [Team::Blue, Team::Red].map(|team| {
+            let mut out = Vec::new();
+            for b in hull_blocks(team) {
+                let size = b.high - b.low;
+                let n = [size.x, size.y, size.z].map(|s| (s / 9.0).ceil() as usize);
+                for (x, y, z) in (0..=n[0]).flat_map(|x| (0..=n[1]).flat_map(move |y| (0..=n[2]).map(move |z| (x, y, z)))) {
+                    let k = [x as f32 / n[0] as f32, y as f32 / n[1] as f32, z as f32 / n[2] as f32];
+                    out.push(b.low + vec3(size.x * k[0], size.y * k[1], size.z * k[2]));
+                }
+            }
+            let bridge = plan(Class::Frigate, team).parts.iter().filter(|p| p.kind == Kind::Bridge);
+            out.extend(bridge.flat_map(|p| [-9.0, 0.0, 9.0].map(|x| p.pos + vec3(x, 0.0, 0.0))));
+            out
+        })
+    });
+    &ALL[team as usize]
+}
+
+/// Where two frigates touch, if they do. Each is a team, a place and a direction.
+pub fn contact(a: (Team, Vec3, Quat), b: (Team, Vec3, Quat)) -> Option<Vec3> {
+    if (a.1 - b.1).length() > 2.0 * 180.0 {
+        return None;
+    }
+    let back = b.2.conjugate();
+    let bridge = plan(Class::Frigate, b.0).parts.iter().find(|p| p.kind == Kind::Bridge)?;
+    let inside = |p: Vec3| {
+        let near = |v: f32, low: f32, high: f32| (low - 1.5..=high + 1.5).contains(&v);
+        let hull = hull_blocks(b.0).iter().any(|k| near(p.x, k.low.x, k.high.x) && near(p.y, k.low.y, k.high.y) && near(p.z, k.low.z, k.high.z));
+        hull || (p - bridge.pos).length() < bridge.radius
+    };
+    hull_points(a.0).iter().map(|&p| a.1 + a.2.rotate(p)).find(|&p| inside(back.rotate(p - b.1)))
 }
 
 fn first_part(plan: &Plan, from: Vec3, to: Vec3) -> Option<(f32, usize)> {

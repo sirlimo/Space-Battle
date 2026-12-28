@@ -56,6 +56,26 @@ pub struct Sailor {
 /// Where the rows of consoles are in the pits.
 const ROWS: [f32; 4] = [-3.1, -0.4, 2.3, 5.0];
 
+/// Along the ship, the desks beside the side windows.
+const SIDE_DESKS: [f32; 2] = [-1.6, 3.4];
+
+/// Can one see out in this direction from there, or is there a wall or the floor?
+/// The floor is glass near the windows.
+pub fn seen_from(eye: Vec3, dir: Vec3) -> bool {
+    let reach = |at: f32, d: f32, low: f32, high: f32| if d.abs() < 1e-6 { f32::MAX } else { ((if d > 0.0 { high } else { low }) - at) / d };
+    let (side, height, along) = (reach(eye.x, dir.x, -10.0, 10.0), reach(eye.y, dir.y, PIT, 7.0), reach(eye.z, dir.z, -10.4, 10.7));
+    let out = eye + dir * side.min(height).min(along);
+    if along <= side && along <= height {
+        return dir.z > 0.0;
+    }
+    if height < side && dir.y < 0.0 {
+        return out.z > 7.2;
+    }
+    // Between the windows and the glass of the pits, the gallery is solid.
+    let crossing = |x: f32| eye.y + dir.y * (x * dir.x.signum() - eye.x) / dir.x;
+    out.z > -4.4 && (out.z > 7.2 || !(crossing(7.5) > 0.0 && crossing(8.9) < 0.0))
+}
+
 /// Height of the floor there, None outside the room.
 pub fn floor_at(x: f32, z: f32) -> Option<f32> {
     let side = x.abs();
@@ -101,8 +121,8 @@ pub fn crew() -> Vec<Sailor> {
             }
         }
         // At the consoles along the sides.
-        for z in [-1.6, 3.4] {
-            all.push(sailor(s * 8.1, 0.0, z, s * 1.57, Pose::Standing, false));
+        for z in SIDE_DESKS {
+            all.push(sailor(s * 8.55, 0.0, z, s * 1.57, Pose::Standing, false));
         }
         // On guard at the door.
         all.push(sailor(s * 2.2, 0.0, -9.0, 0.0, Pose::Standing, false));
@@ -226,9 +246,20 @@ fn room() -> Vec<Vertex> {
     let mut slab = |low: Vec3, high: Vec3, color, paint| b.block((low + high) * 0.5, (high - low) * 0.5, color, paint);
     // Floors: the walkway, the platforms at both ends, the sides, the pits.
     slab(vec3(-1.7, PIT, -5.0), vec3(1.7, 0.0, 7.2), FLOOR, Paint::Plain);
-    slab(vec3(-10.0, PIT - 0.2, 7.0), vec3(10.0, 0.0, 10.8), FLOOR, Paint::Plain);
     slab(vec3(-10.0, PIT, -10.5), vec3(10.0, 0.0, -4.9), FLOOR, Paint::Plain);
-    slab(vec3(-10.0, PIT - 0.3, -5.0), vec3(10.0, PIT, 7.2), FLOOR.map(|c| c * 0.7), Paint::Plain);
+    slab(vec3(-7.6, PIT - 0.3, -5.0), vec3(7.6, PIT, 7.2), FLOOR.map(|c| c * 0.7), Paint::Plain);
+    // Ahead of the pits the floor is glass, held by a frame, and so is the wall
+    // below it: one stands above the battle.
+    for z in [7.2, 9.0, 10.75] {
+        slab(vec3(-10.1, -0.10, z - 0.05), vec3(10.1, 0.0, z + 0.05), TRIM, Paint::Plain);
+    }
+    for i in [-6, -4, -2, -1, 1, 2, 4, 6] {
+        let x = i as f32 * 1.68;
+        slab(vec3(x - 0.035, -0.09, 7.2), vec3(x + 0.035, -0.005, 10.75), TRIM, Paint::Plain);
+    }
+    for x in [-1.72, 1.68] {
+        slab(vec3(x, -0.02, 7.2), vec3(x + 0.04, 0.012, 10.7), LAMP.map(|c| c * 0.35), Paint::Light);
+    }
     // Light let into the walkway.
     for z in [0.2, 2.2, 4.2] {
         slab(vec3(-0.5, 0.0, z), vec3(0.5, 0.012, z + 1.6), TRIM, Paint::Plain);
@@ -249,9 +280,9 @@ fn room() -> Vec<Vertex> {
     slab(vec3(-0.40, DAIS + 0.36, z - 0.54), vec3(0.40, DAIS + 1.50, z - 0.46), TRIM, Paint::Plain);
     slab(vec3(-0.22, DAIS + 1.42, z - 0.47), vec3(0.22, DAIS + 1.47, z - 0.44), HULL, Paint::Team);
     // Ceiling at the back; further ahead it is glass between beams.
-    slab(vec3(-10.4, 7.0, -10.8), vec3(10.4, 7.3, -1.0), WALL.map(|c| c * 0.7), Paint::Plain);
-    for z in [-1.0, 2.4, 5.8] {
-        slab(vec3(-10.4, 6.85, z - 0.16), vec3(10.4, 7.25, z + 0.16), WALL, Paint::Plain);
+    slab(vec3(-10.4, 7.0, -10.8), vec3(10.4, 7.3, -4.4), WALL.map(|c| c * 0.7), Paint::Plain);
+    for z in [-4.4, 0.2, 4.8] {
+        slab(vec3(-10.3, 6.9, z - 0.09), vec3(10.3, 7.15, z + 0.09), WALL, Paint::Plain);
     }
     // Back wall and its door.
     slab(vec3(-10.4, 0.0, -10.8), vec3(10.4, 7.0, -10.4), WALL, Paint::Plain);
@@ -268,53 +299,63 @@ fn room() -> Vec<Vertex> {
         };
         side((1.62, 1.74), (-0.10, 0.02), (-4.9, 7.2), TRIM, Paint::Plain);
         side((1.70, 1.76), (-0.16, -0.11), (-4.9, 7.0), LAMP, Paint::Light);
-        side((7.5, 10.0), (PIT, 0.0), (-5.0, 7.2), FLOOR, Paint::Plain);
+        side((7.5, 8.9), (-0.22, 0.0), (-5.0, 7.2), FLOOR, Paint::Plain);
+        // Under it, the sides of the pits are glass between a few struts.
+        side((7.5, 7.62), (PIT, PIT + 0.12), (-5.0, 7.2), TRIM, Paint::Plain);
+        for z in [-1.6, 1.3, 4.2, 7.1] {
+            side((7.5, 7.6), (PIT, -0.2), (z - 0.05, z + 0.05), TRIM, Paint::Plain);
+        }
+        // Along the windows, that floor is glass too.
+        side((10.0, 10.1), (-0.12, 0.0), (-5.0, 10.8), TRIM, Paint::Plain);
+        for k in 0..8 {
+            let z = -4.3 + k as f32 * 1.6;
+            side((8.9, 10.0), (-0.09, 0.0), (z - 0.035, z + 0.035), TRIM, Paint::Plain);
+        }
         side((7.44, 7.50), (-0.16, -0.11), (-4.8, 7.0), LAMP, Paint::Light);
         // Rail at the far edge of each pit, and steps down into it.
-        side((1.9, 7.4), (0.86, 0.91), (7.12, 7.18), TRIM, Paint::Plain);
-        for k in 0..5 {
-            let x = 1.95 + k as f32 * 1.35;
-            side((x, x + 0.05), (0.0, 0.88), (7.12, 7.18), TRIM, Paint::Plain);
+        side((1.9, 7.4), (0.87, 0.90), (7.13, 7.16), TRIM, Paint::Plain);
+        for k in 0..3 {
+            let x = 1.95 + k as f32 * 2.7;
+            side((x, x + 0.03), (0.0, 0.88), (7.13, 7.16), TRIM, Paint::Plain);
         }
         for k in 0..5 {
             let k = k as f32;
             side((6.4, 7.4), (PIT, PIT + 0.27 * (k + 1.0)), (-3.6 - k * 0.3, -3.3 - k * 0.3), TRIM, Paint::Plain);
         }
-        // Side walls: full at the back, then a sill, a beam and windows between.
+        // Side walls: full at the back, then windows from the floor up.
         side((10.0, 10.4), (0.0, 7.0), (-10.6, -4.4), WALL, Paint::Plain);
-        side((10.0, 10.4), (0.0, 1.25), (-4.4, 10.4), WALL, Paint::Plain);
-        side((9.9, 10.4), (6.5, 7.1), (-4.4, 9.2), WALL, Paint::Plain);
-        for z in [-4.4, -1.0, 2.4, 5.8, 9.2] {
-            side((9.95, 10.35), (1.2, 6.6), (z - 0.14, z + 0.14), WALL, Paint::Plain);
+        side((10.0, 10.2), (6.9, 7.1), (-4.4, 9.2), WALL, Paint::Plain);
+        for z in [-4.4, 0.2, 4.8] {
+            side((10.0, 10.16), (-0.1, 6.95), (z - 0.08, z + 0.08), WALL, Paint::Plain);
         }
         // Ribs across the ceiling and lamps between them.
-        for k in 0..3 {
+        for k in 0..2 {
             let z = -9.6 + k as f32 * 2.9;
             side((1.9, 10.0), (6.72, 7.0), (z - 0.22, z + 0.22), WALL, Paint::Plain);
             side((4.2, 4.5), (6.93, 6.99), (z + 0.5, z + 2.4), LAMP, Paint::Light);
         }
-        side((3.6, 3.85), (6.8, 7.15), (-10.4, 8.8), TRIM, Paint::Plain);
+        side((4.13, 4.27), (6.95, 7.12), (-4.4, 9.1), TRIM, Paint::Plain);
         // Large screens on the back wall.
         side((2.4, 5.6), (1.3, 4.0), (-10.4, -10.3), CYAN, Paint::Screen);
         side((6.1, 9.3), (1.3, 4.0), (-10.4, -10.3), if s > 0.0 { GREEN } else { AMBER }, Paint::Screen);
-        // Racks between the pits' rows and the gallery.
-        side((9.35, 10.0), (0.0, 0.95), (-4.2, 6.6), TRIM, Paint::Plain);
-        for k in 0..8 {
-            let z = -3.9 + k as f32 * 1.3;
-            side((9.30, 9.36), (0.55, 0.85), (z, z + 1.0), [CYAN, GREEN, AMBER][k % 3], Paint::Screen);
-            side((9.45, 9.9), (0.95, 0.965), (z, z + 1.0), [AMBER, CYAN, CYAN][k % 3], Paint::Screen);
+        // Desks in front of those who watch the sides, low enough to see over.
+        for (k, z) in SIDE_DESKS.into_iter().enumerate() {
+            side((9.42, 9.52), (0.0, 0.84), (z - 0.08, z + 0.08), TRIM, Paint::Plain);
+            side((9.25, 9.75), (0.84, 0.92), (z - 0.75, z + 0.75), TRIM, Paint::Plain);
+            side((9.29, 9.71), (0.92, 0.93), (z - 0.70, z - 0.03), [CYAN, GREEN][k], Paint::Screen);
+            side((9.29, 9.71), (0.92, 0.93), (z + 0.03, z + 0.70), [AMBER, CYAN][k], Paint::Screen);
         }
         // The arms of the seat, each with its screen.
         side((0.36, 0.52), (DAIS + 0.44, DAIS + 0.76), (SEAT[1] - 0.44, SEAT[1] + 0.34), TRIM, Paint::Plain);
         side((0.37, 0.60), (DAIS + 0.76, DAIS + 0.79), (SEAT[1] - 0.02, SEAT[1] + 0.42), CYAN, Paint::Screen);
     }
-    // Front: a low sill, and tall panes that lean inwards.
-    slab(vec3(-10.4, 0.0, 10.4), vec3(10.4, 0.40, 10.9), WALL, Paint::Plain);
-    slab(vec3(-10.4, 6.8, 8.7), vec3(10.4, 7.25, 9.4), WALL, Paint::Plain);
-    slab(vec3(-9.8, 0.40, 10.25), vec3(9.8, 0.43, 10.7), LAMP.map(|c| c * 0.35), Paint::Light);
-    for x in [-10.1, -6.7, -3.3, 3.3, 6.7, 10.1] {
-        let post = |y: f32, z: f32| vec![vec3(x - 0.13, y, z - 0.16), vec3(x + 0.13, y, z - 0.16), vec3(x + 0.13, y, z + 0.16), vec3(x - 0.13, y, z + 0.16)];
-        b.loft(&[post(0.3, 10.6), post(6.9, 9.1)], WALL, Paint::Plain);
+    // Front: tall panes that lean inwards, and others below the floor that come
+    // back under it.
+    slab(vec3(-10.2, 6.9, 8.98), vec3(10.2, 7.15, 9.2), WALL, Paint::Plain);
+    for x in [-10.1, -4.2, 4.2, 10.1] {
+        let post = |y: f32, z: f32| vec![vec3(x - 0.07, y, z - 0.09), vec3(x + 0.07, y, z - 0.09), vec3(x + 0.07, y, z + 0.09), vec3(x - 0.07, y, z + 0.09)];
+        b.loft(&[post(-0.05, 10.75), post(7.0, 9.1)], WALL, Paint::Plain);
+        b.loft(&[post(PIT - 0.2, 7.3), post(-0.02, 10.75)], WALL, Paint::Plain);
     }
     // The projector.
     let ring = |y: f32, r: f32| disc(vec3(0.0, y, TABLE), r);
@@ -332,4 +373,19 @@ fn room() -> Vec<Vertex> {
         }
     });
     b.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_sees_out_through_the_glass_only() {
+        let see = |eye: Vec3, dir: Vec3| seen_from(eye, dir.normalized_or(Vec3::FORWARD));
+        assert!(see(EYE, vec3(0.0, 0.0, 1.0)) && see(EYE, vec3(0.3, -0.28, 1.0)) && see(EYE, vec3(1.0, 0.1, 0.3)));
+        // The back wall, the floor of the pits, and the gallery.
+        assert!(!see(EYE, vec3(0.0, 0.0, -1.0)) && !see(EYE, vec3(0.1, -1.0, 0.2)) && !see(EYE, vec3(1.0, -0.27, 0.0)));
+        // Straight down through the glass floor.
+        assert!(see(vec3(3.0, 1.6, 9.0), vec3(0.0, -1.0, 0.1)));
+    }
 }

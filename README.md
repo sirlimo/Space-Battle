@@ -84,7 +84,7 @@ visée du capitaine et les salves passent par le réseau.
 
 ## Interface dans le vaisseau
 
-Presque toutes les indications sont des objets du jeu, sans barres de vie ni icônes de vaisseaux. `instruments.rs`
+Presque toutes les indications sont des objets du jeu, sans barres de vie. `instruments.rs`
 dessine tous les écrans sur une même feuille (`mesh/displays.rs`), que `scene::add_displays` montre :
 
 - dans le cockpit d'un chasseur (`mesh/cockpit.rs`), sur trois écrans (escouade, radar, intégrité), sur la vitre
@@ -237,3 +237,13 @@ voit un joueur et la réalité au même instant, à moins de 500 m, sur un écra
 
 Non mesuré : les relais de Steam, de vraies connexions internet, l'affichage 3D
 sur le PC de l'hôte et les personnages à bord des vaisseaux.
+
+## Repères, couleurs et collisions
+
+- Chacun voit son camp en bleu et l'autre en rouge, quelle que soit son équipe (`see_as` dans `scene.rs`). La
+  coque entière est teintée dans `ship_vertex` (`shaders.wgsl`).
+- Des cadres marquent les vaisseaux (`markers` dans `hud.rs`) : un par chasseur jusqu'à 900 m, un par groupe avec
+  son nombre jusqu'à 3,2 km, un par frégate jusqu'à 6,5 km. Depuis le pont, seulement à travers les vitres.
+- Deux vaisseaux de même taille qui se touchent explosent (`collide` dans `sim.rs`). Un chasseur explose sur une
+  frégate et l'abîme à peine. Les ailiers d'un joueur ne peuvent pas entrer en collision avec lui. Les pilotes de
+  l'ordinateur s'évitent (`near_misses`, `elbow_room`, `give_way` dans `ai.rs`).

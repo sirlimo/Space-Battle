@@ -228,9 +228,11 @@ pub fn fighter() -> Vec<Vertex> {
         let wing = |x: f32, back: f32, front: f32, t: f32, y: f32| {
             vec![vec3(s * x, y, back), vec3(s * x, y + t, back + (front - back) * 0.4), vec3(s * x, y, front), vec3(s * x, y - t, back + (front - back) * 0.4)]
         };
-        b.loft(&[wing(1.0, -4.8, 2.4, 0.35, 0.0), wing(3.2, -4.8, 0.4, 0.24, -0.25)], HULL, Paint::Plain);
+        b.loft(&[wing(1.0, -4.8, 2.4, 0.35, 0.0), wing(2.2, -4.8, 1.3, 0.29, -0.13)], HULL, Paint::Plain);
+        b.loft(&[wing(2.2, -4.8, 1.3, 0.31, -0.13), wing(3.2, -4.8, 0.4, 0.26, -0.25)], HULL, Paint::Team);
         b.loft(&[wing(3.2, -4.8, 0.4, 0.26, -0.25), wing(4.6, -4.8, -0.9, 0.2, -0.42)], HULL, Paint::Team);
-        b.loft(&[wing(4.6, -4.8, -0.9, 0.18, -0.42), wing(6.6, -4.9, -2.7, 0.06, -0.65)], HULL, Paint::Plain);
+        b.loft(&[wing(4.6, -4.8, -0.9, 0.18, -0.42), wing(5.6, -4.85, -1.8, 0.12, -0.53)], PALE, Paint::Plain);
+        b.loft(&[wing(5.6, -4.85, -1.8, 0.13, -0.53), wing(6.6, -4.9, -2.7, 0.06, -0.65)], HULL, Paint::Team);
         // Cannon.
         let side = if s < 0.0 { 0 } else { 1 };
         b.tag = tag_of(Class::Fighter, Team::Blue, Kind::Gun, side);

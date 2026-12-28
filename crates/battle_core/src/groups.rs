@@ -54,6 +54,8 @@ struct Situation {
     may_withdraw: bool,
     /// An enemy frigate nearby that no other group attacks.
     frigate: Option<u16>,
+    /// The enemy has no fighter left: only its frigates remain, for everyone.
+    alone: bool,
 }
 
 /// The decision tree. The first answer that fits wins: stay alive, then
@@ -82,7 +84,7 @@ fn decide(now: Order, s: &Situation) -> Order {
         return Order::Regroup;
     }
     match s.frigate {
-        Some(id) if s.strength > 2.0 => Order::Strike(id),
+        Some(id) if s.strength > 2.0 || s.alone => Order::Strike(id),
         _ => Order::Advance,
     }
 }
@@ -189,7 +191,9 @@ impl Groups {
         let enemy_frigates = ships.iter().enumerate().filter(|(_, s)| s.class == Class::Frigate && s.team != g.team && s.prey());
         // One group at a time: a frigate must last long enough to fight.
         let attacked = |id: u16| self.list.iter().enumerate().any(|(m, o)| m != n && o.order == Order::Strike(id));
+        let alone = !ships.iter().any(|s| s.class == Class::Fighter && s.team != g.team && s.prey());
         let s = Situation {
+            alone,
             age: (tick - g.since) as f32 / TICK_RATE as f32,
             strength: members().filter(|s| s.armed()).map(|s| s.hull / Class::Fighter.specs().hull).sum(),
             foes: around(false),
@@ -197,7 +201,7 @@ impl Groups {
             exposure: members().map(|s| s.exposure).fold(0.0, f32::max),
             scattered: members().filter(|s| far(s) > 350.0).count() * 3 > g.members.len(),
             may_withdraw: g.withdrew_at.is_none_or(|t| tick - t > 35 * TICK_RATE),
-            frigate: enemy_frigates.map(|(i, s)| (far(s), i as u16)).filter(|f| f.0 < 2800.0 && !attacked(f.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1),
+            frigate: enemy_frigates.map(|(i, s)| (far(s), i as u16)).filter(|f| f.0 < 2800.0 && (alone || !attacked(f.1))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1),
         };
         let order = decide(g.order, &s);
 
@@ -215,7 +219,7 @@ impl Groups {
         let goal = ships
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.team != g.team && s.prey() && (s.class == Class::Fighter || g.members.len() > 2))
+            .filter(|(_, s)| s.team != g.team && s.prey() && (s.class == Class::Fighter || g.members.len() > 2 || alone))
             .map(|(i, s)| (cost(i as u16, s) + if s.class == Class::Frigate { 1500.0 } else { 0.0 }, i as u16))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(NO_TARGET, |t| t.1);
@@ -325,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_group_decides() {
-        let calm = Situation { age: 5.0, strength: 5.0, foes: 0, friends: 5, exposure: 0.0, scattered: false, may_withdraw: true, frigate: None };
+        let calm = Situation { age: 5.0, strength: 5.0, foes: 0, friends: 5, exposure: 0.0, scattered: false, may_withdraw: true, alone: false, frigate: None };
         let from = |now, s| decide(now, &s);
         use Order::*;
         assert_eq!(from(Advance, calm), Advance);

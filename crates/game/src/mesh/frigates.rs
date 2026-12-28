@@ -265,20 +265,24 @@ pub(super) fn tower(b: &mut Builder, team: Team, foot: f32) {
         b.block(vec3(s * 9.6, foot + (step - foot) * 0.6, z - 6.0), vec3(1.2, 1.4, 8.0), HULL, Paint::Team);
     });
     b.tag = wreck::BRIDGE + tag_of(Class::Frigate, team, Kind::Bridge, 0);
-    b.loft(&[slab(y - 3.0, 7.0, -13.0, 8.0), slab(y - 0.6, 12.4, -14.0, 11.4), slab(y + 0.9, 12.6, -14.0, 11.8)], PALE, Paint::Plain);
-    // The windows, set back a little under the roof.
-    b.loft(&[slab(y + 0.9, 11.9, -13.4, 11.0), slab(y + 4.4, 11.2, -13.0, 9.4)], GLASS, Paint::Plain);
+    b.loft(&[slab(y - 3.0, 6.4, -13.0, 7.2), slab(y - 2.0, 8.6, -14.0, 7.8)], PALE, Paint::Plain);
+    // Glass all around, from under the floor to the roof, behind a thin frame.
+    b.loft(&[slab(y - 2.0, 8.4, -5.0, 7.6), slab(y - 0.1, 11.9, -5.0, 11.2)], GLASS, Paint::Plain);
+    b.loft(&[slab(y - 0.1, 12.1, -5.0, 11.5), slab(y + 0.15, 12.1, -5.0, 11.5)], HULL, Paint::Team);
+    b.loft(&[slab(y + 0.15, 11.9, -5.0, 11.2), slab(y + 4.4, 11.2, -5.0, 9.4)], GLASS, Paint::Plain);
+    // The back is closed.
+    b.loft(&[slab(y - 2.0, 9.0, -14.0, -4.6), slab(y - 0.4, 12.4, -14.0, -4.6), slab(y + 4.4, 12.2, -14.0, -4.6)], PALE, Paint::Plain);
     b.loft(&[slab(y + 4.4, 12.6, -14.0, 10.8), slab(y + 5.2, 12.4, -14.0, 10.2), slab(y + 6.4, 9.0, -12.0, 5.0)], PALE, Paint::Plain);
-    for i in 0..7 {
-        let x = (i as f32 - 3.0) * 3.1;
+    for i in 0..5 {
+        let x = (i as f32 - 2.0) * 4.4;
         b.loft(&[rect(x, y + 1.5, 1.25, 0.35, z + 11.1), rect(x, y + 1.5, 1.25, 0.35, z + 11.25)], [1.0, 0.86, 0.6], Paint::Light);
-        b.loft(&[rect(x + 1.55, y + 2.6, 0.18, 1.9, z + 9.8), rect(x + 1.55, y + 2.6, 0.18, 1.9, z + 11.2)], HULL, Paint::Plain);
+        b.loft(&[rect(x + 2.2, y + 2.3, 0.12, 2.1, z + 9.6), rect(x + 2.2, y + 2.3, 0.12, 2.1, z + 11.1)], HULL, Paint::Plain);
     }
     b.both_sides(|b, s| {
-        for i in 0..5 {
-            b.block(vec3(s * 11.7, y + 2.4, z - 9.0 + i as f32 * 3.6), vec3(0.25, 0.7, 1.2), [1.0, 0.86, 0.6], Paint::Light);
+        for i in 0..3 {
+            b.block(vec3(s * 11.75, y + 1.5, z - 2.0 + i as f32 * 3.6), vec3(0.25, 0.35, 1.2), [1.0, 0.86, 0.6], Paint::Light);
         }
-        b.block(vec3(s * 12.7, y + 0.1, z - 2.0), vec3(0.3, 0.45, 9.0), HULL, Paint::Team);
+        b.block(vec3(s * 12.35, y + 2.0, z - 9.3), vec3(0.3, 1.2, 4.0), HULL, Paint::Team);
         // Sensors on the roof.
         b.loft(&[disc(vec3(s * 3.4, y + 6.2, z - 8.0), 1.5), disc(vec3(s * 3.4, y + 7.4, z - 8.0), 1.1), disc(vec3(s * 3.4, y + 8.0, z - 8.0), 0.3)], PALE, Paint::Plain);
     });
