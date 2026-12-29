@@ -4,14 +4,14 @@ use std::collections::HashMap;
 
 use battle_core::ai::lead;
 use battle_core::math::{Vec3, vec3};
-use battle_core::guns::{SHELL_RANGE, SHELL_SPEED};
+use battle_core::guns::{FLAK_RANGE, HEAVY, SHELL_RANGE, SHELL_SPEED};
 use battle_core::parts::{Kind, parts};
 use battle_core::rules::End;
 use battle_core::sim::{Class, SHOT_SPEED, Team};
 use battle_core::state;
 use egui::{Align2, Color32, FontId, Painter, Pos2, RichText, Stroke, Vec2, pos2, vec2};
 
-use crate::battle::{Battle, Shown};
+use crate::battle::{Battle, Hangar, Shown};
 use crate::mesh::bridge::seen_from;
 use crate::mesh::frigates::floor;
 use crate::pilot::Pilot;
@@ -19,7 +19,7 @@ use crate::render::Camera;
 use crate::settings::Settings;
 use crate::setup;
 use crate::squad::Leader;
-use crate::walk::Near;
+use crate::walk::{Near, STOPS, Walker};
 
 #[derive(Default)]
 pub struct Menu {
@@ -141,15 +141,15 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add_space(4.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     for (key, what) in [
-        ("Clic gauche", "tirer"),
+        ("Clic gauche", "tirer ; sur la passerelle : désigner la cible"),
         ("F / X", "verrouiller, maintenir : toute une zone / tout libérer"),
         ("Clic molette", "zoomer"),
         ("Clic droit", "freiner et pivoter ; en frégate : zoomer"),
         ("Z / S", "accélérer, ralentir"),
         ("Q / D", "rouler ; en frégate : virer"),
         ("R / Ctrl", "en frégate : monter, descendre"),
-        ("E", "prendre la barre d'une frégate ; à bord : se lever, s'asseoir"),
-        ("E maintenu", "quitter la frégate en chasseur"),
+        ("E", "à bord d'une frégate : utiliser ce qui est devant toi"),
+        ("Hangar", "y entrer en volant pour monter à bord d'une frégate"),
         ("G", "foncer vers le combat visé, ou s'arrêter"),
         ("G (frégate)", "maintenir puis relâcher : plier l'espace jusque-là"),
         ("Maj", "pleine puissance"),
@@ -227,10 +227,10 @@ pub struct Flight<'a> {
     pub reach: Option<f32>,
     /// In a rush, the ship it leads to.
     pub rush: Option<Option<usize>>,
-    /// On their feet on the bridge: what is within reach.
-    pub walk: Option<Near>,
-    /// How long E has been held to leave, 0 to 1.
-    pub leaving: Option<f32>,
+    /// On their feet aboard.
+    pub walk: Option<&'a Walker>,
+    /// The gun that they work.
+    pub gun: Option<usize>,
     pub god: bool,
     /// The camera is behind the ship rather than in it.
     pub camera_outside: bool,
@@ -281,6 +281,8 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     let inside = f.walk.is_some() || f.pilot.helm && !f.camera_outside;
     let eye = me.rot.conjugate().rotate(f.camera.pos - me.pos) - floor(me.state.team);
     let at = |p: Vec3| at(p).filter(|_| !inside || seen_from(eye, me.rot.conjugate().rotate(p - f.camera.pos).normalized_or(Vec3::FORWARD)));
+    // In the rooms of the hull, there is nothing to see through the walls.
+    let clear = clear && !f.walk.is_some_and(|w| w.inside().below(me.state.team));
     if clear {
         markers(ctx, &paint, f, me, &at);
         folds(&paint, f, me, &at);
@@ -299,7 +301,9 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
             paint.line_segment([p + d * 6.0, p + d * 15.0], Stroke::new(2.0, c));
         }
-        if f.pilot.helm {
+        if let Some(gun) = f.gun {
+            by_hand(&paint, f, gun, p, &at);
+        } else if f.pilot.helm {
             turrets(&paint, f, p);
         } else {
             let pull = Vec2::from(f.pilot.stick) * 110.0;
@@ -321,31 +325,35 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
         let radius = zone.tan() / (f.camera.fov * 0.5).tan() * area.height() * 0.5;
         paint.circle_stroke(p, radius, Stroke::new(1.5, AMBER));
     }
-    let offer = if let Some(share) = f.leaving.filter(|s| *s > 0.3) {
-        let left = pos2(centre.x - 60.0, area.bottom() - 84.0);
-        paint.line_segment([left, left + vec2(120.0, 0.0)], Stroke::new(5.0, Color32::from_black_alpha(150)));
-        paint.line_segment([left, left + vec2(120.0 * share.min(1.0), 0.0)], Stroke::new(5.0, GREEN));
-        Some("Tu repars en chasseur…".to_owned())
-    } else if let Some(near) = f.walk {
-        let what = match near {
-            Near::Seat => "E : s'asseoir et commander la frégate",
-            Near::Door => "E : repartir en chasseur",
-            Near::Nothing => "",
+    if let Some(w) = f.walk {
+        let lost = |gun| f.battle.gun_lost(gun);
+        let what = match w.near() {
+            Near::Seat => "E : s'asseoir et commander la frégate".to_owned(),
+            Near::Fighter(_) => "E : monter dans ce chasseur et décoller".to_owned(),
+            Near::Gun(gun) if lost(gun) => "Tourelle détruite".to_owned(),
+            Near::Gun(gun) if gun < HEAVY => "E : prendre cette tourelle d'artillerie".to_owned(),
+            Near::Gun(_) => "E : prendre ce canon DCA".to_owned(),
+            Near::Lift(stop) => {
+                let floors: Vec<String> = STOPS.iter().enumerate().map(|(i, s)| format!("{} : {s}", i + 1)).collect();
+                text(&paint, centre + vec2(0.0, 86.0), Align2::CENTER_CENTER, 15.0, SOFT, &floors.join("     "));
+                format!("Ascenseur : {}     E : étage suivant", STOPS[stop])
+            }
+            Near::Nothing => String::new(),
         };
-        text(&paint, centre + vec2(0.0, 60.0), Align2::CENTER_CENTER, 18.0, GREEN, what);
-        None
-    } else {
-        None
-    };
-    if let Some(what) = offer {
-        text(&paint, pos2(centre.x, area.bottom() - 56.0), Align2::CENTER_CENTER, 15.0, GREEN, &what);
+        text(&paint, centre + vec2(0.0, 60.0), Align2::CENTER_CENTER, 18.0, GREEN, &what);
+        text(&paint, pos2(centre.x, area.bottom() - 34.0), Align2::CENTER_CENTER, 17.0, LIGHT, w.room());
+    }
+    if let Some(h) = f.battle.hangar_near().filter(|_| clear) {
+        hangar(&paint, &h, &at);
     }
 
     if f.hint {
         let line = if f.walk.is_some() {
-            "Z Q S D : marcher    Maj : courir    Souris : regarder    E : s'asseoir, ou sortir par la porte du fond    Échap : aide"
+            "Z Q S D : marcher    Maj : courir    Souris : regarder    E : utiliser ce qui est devant toi    Échap : aide"
+        } else if f.gun.is_some() {
+            "Souris : viser    Clic gauche : tirer    Clic droit : zoom    E : quitter la tourelle    Échap : aide"
         } else if f.pilot.helm {
-            "Clic gauche : artillerie    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : pont    E : se lever    Échap : aide"
+            "Clic gauche : désigner la cible    Q / D : virer    R / Ctrl : monter, descendre    G : plier l'espace    Clic droit : zoom    V : pont    E : se lever    Échap : aide"
         } else {
             "Clic gauche : tirer    F : verrouiller    1 à 4 : escouade    G : foncer au loin    Maj : pleine puissance    V : cockpit    Échap : aide"
         };
@@ -404,6 +412,39 @@ fn folds(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<P
     }
 }
 
+/// The force field of a hangar where the player could land.
+fn hangar(paint: &Painter, h: &Hangar, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    if h.far < 60.0 {
+        return;
+    }
+    let area = paint.clip_rect();
+    if let Some(p) = at(h.at).filter(|p| area.contains(*p)) {
+        let half = (22.0 / h.far * area.height()).clamp(9.0, 90.0);
+        for s in [-1.0, 1.0] {
+            let tip = p + vec2(s * (half + 5.0), 0.0);
+            paint.add(egui::Shape::line(vec![tip + vec2(s * 8.0, -8.0), tip, tip + vec2(s * 8.0, 8.0)], Stroke::new(2.0, GREEN)));
+        }
+        text(paint, p - vec2(0.0, half * 0.4 + 8.0), Align2::CENTER_BOTTOM, 13.0, GREEN, &format!("HANGAR  {}", metres(h.far)));
+    }
+}
+
+/// The gun that the player works: where its barrels are, and how ready it is.
+fn by_hand(paint: &Painter, f: &Flight, gun: usize, sight: Pos2, at: &impl Fn(Vec3) -> Option<Pos2>) {
+    let Some((dir, ready, _)) = f.battle.my_gun(gun) else { return };
+    let heavy = gun < HEAVY;
+    let c = if heavy && ready < 1.0 || ready <= 0.0 { SOFT } else { AMBER };
+    if let Some(p) = at(f.camera.pos + dir * 3000.0) {
+        paint.circle_stroke(p, 7.0, Stroke::new(2.0, c));
+        if p.distance(sight) > 16.0 {
+            paint.line_segment([p + (sight - p).normalized() * 7.0, sight + (p - sight).normalized() * 6.0], Stroke::new(1.0, SOFT.gamma_multiply(0.4)));
+        }
+    }
+    gauge(paint, sight, ready, c);
+    if ready <= 0.0 && !heavy {
+        text(paint, sight + vec2(0.0, 44.0), Align2::CENTER_CENTER, 13.0, SOFT, "changement de chargeur");
+    }
+}
+
 /// Around the sight: an arc for each heavy turret. It fills up while the
 /// turret loads, and lights up when it points at the sight.
 fn turrets(paint: &Painter, f: &Flight, at: Pos2) {
@@ -418,7 +459,7 @@ fn turrets(paint: &Painter, f: &Flight, at: Pos2) {
         paint.add(egui::Shape::line(arc(loaded), Stroke::new(3.0, c)));
     }
     if turrets.iter().all(|t| !t.0) {
-        text(paint, at + vec2(0.0, 44.0), Align2::CENTER_CENTER, 13.0, SOFT, "les canons tournent ou n'ont pas l'angle");
+        text(paint, at + vec2(0.0, 44.0), Align2::CENTER_CENTER, 13.0, SOFT, "l'artillerie tourne ou n'a pas l'angle");
     }
 }
 
@@ -616,7 +657,10 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
     let area = paint.clip_rect();
     let c = side(me, t);
     let dist = (t.pos - me.pos).length();
-    let speed = if f.pilot.helm { SHELL_SPEED } else { SHOT_SPEED };
+    let small = f.gun.is_some_and(|g| g >= HEAVY);
+    let speed = if f.pilot.helm && !small { SHELL_SPEED } else { SHOT_SPEED };
+    // At the helm, the crew works out where to shoot.
+    let shoots = !f.pilot.helm || f.gun.is_some();
     let aimed = f.battle.aimed_part(t, f.pilot.sight(me.rot), speed);
     if let Some((i, place)) = aimed
         && let Some(p) = at(place).filter(|p| area.contains(*p))
@@ -639,10 +683,11 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
         let what = if shield > 0.0 { format!("{}   bouclier {:.0} %", metres(dist), shield * 100.0) } else { format!("{}   coque {:.0} %", metres(dist), t.state.hull as f32 / 0.15) };
         text(paint, p + vec2(0.0, half + 6.0), Align2::CENTER_TOP, 14.0, c, &what);
         // Aim here to hit a moving target.
-        let range = if f.pilot.helm { SHELL_RANGE } else { Class::Fighter.specs().range };
-        if dist < range {
-            let aim = lead(me.pos, aimed.map_or(t.pos, |a| a.1), t.vel, speed);
-            if let Some(a) = at(me.pos + aim * dist) {
+        let range = if small { FLAK_RANGE } else if f.pilot.helm { SHELL_RANGE } else { Class::Fighter.specs().range };
+        if dist < range && shoots {
+            let from = if f.gun.is_some() { f.camera.pos } else { me.pos };
+            let aim = lead(from, aimed.map_or(t.pos, |a| a.1), t.vel, speed);
+            if let Some(a) = at(from + aim * dist) {
                 paint.circle_stroke(a, 9.0, Stroke::new(2.0, AMBER));
                 paint.circle_filled(a, 2.0, AMBER);
             }

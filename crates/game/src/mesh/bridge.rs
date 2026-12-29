@@ -7,11 +7,9 @@ use super::*;
 
 /// The eyes of the admiral, seated on the dais at the head of the walkway.
 pub const EYE: Vec3 = vec3(0.0, DAIS + 1.32, -2.52);
-/// To the right and forwards: that seat, where one stands after getting up, and
-/// the door.
+/// To the right and forwards: that seat, and where one stands after getting up.
 pub const SEAT: [f32; 2] = [0.0, -2.7];
 pub const RISE: [f32; 2] = [0.0, -1.85];
-pub const DOOR: [f32; 2] = [0.0, -10.0];
 /// Top of the dais, and its steps from the top down: half their width, where
 /// they start and end, and their height.
 const DAIS: f32 = 0.9;
@@ -36,7 +34,7 @@ const OFFICER: [f32; 3] = [0.34, 0.36, 0.38];
 const BOOT: [f32; 3] = [0.03, 0.03, 0.035];
 const SKIN: [f32; 3] = [0.55, 0.38, 0.28];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pose {
     /// At a console, hands on the keys.
     Seated,
@@ -45,6 +43,7 @@ pub enum Pose {
     Walking(f32),
 }
 
+#[derive(Clone, Copy)]
 pub struct Sailor {
     pub at: Vec3,
     /// Which way they face: 0 to the bow, positive to the right.
@@ -79,7 +78,8 @@ pub fn seen_from(eye: Vec3, dir: Vec3) -> bool {
 /// Height of the floor there, None outside the room.
 pub fn floor_at(x: f32, z: f32) -> Option<f32> {
     let side = x.abs();
-    if side > 9.2 || !(-10.1..=10.2).contains(&z) {
+    // The lift is behind the back wall.
+    if side > 9.2 || !(-10.1..=10.2).contains(&z) && !(side <= 1.1 && (-10.41..-10.0).contains(&z)) {
         return None;
     }
     if let Some(t) = TIERS.iter().find(|t| side <= t.0 && (t.1..=t.2).contains(&z)) {
@@ -124,7 +124,7 @@ pub fn crew() -> Vec<Sailor> {
         for z in SIDE_DESKS {
             all.push(sailor(s * 8.55, 0.0, z, s * 1.57, Pose::Standing, false));
         }
-        // On guard at the door.
+        // On guard at the lift.
         all.push(sailor(s * 2.2, 0.0, -9.0, 0.0, Pose::Standing, false));
     }
     all.push(sailor(-3.9, 0.0, 8.3, 0.25, Pose::Standing, true));
@@ -139,7 +139,8 @@ pub fn crew() -> Vec<Sailor> {
 /// both arms held out to a console, one leg of a walker, and an officer standing
 /// with their hands behind their back. Bodies stand on the origin; the others
 /// turn around it.
-pub fn meshes() -> [Vec<Vertex>; 7] {
+pub const MESHES: usize = 7;
+pub fn meshes() -> [Vec<Vertex>; MESHES] {
     [room(), seated(), torso(CLOTH, true), head(), arms(), leg(), torso(OFFICER, false)]
 }
 
@@ -224,7 +225,7 @@ fn leg() -> Vec<Vertex> {
 }
 
 /// A desk with sloping screens, for someone who faces the bow.
-fn console(b: &mut Builder, x: f32, y: f32, z: f32, wide: f32, colors: [[f32; 3]; 3]) {
+pub(super) fn console(b: &mut Builder, x: f32, y: f32, z: f32, wide: f32, colors: [[f32; 3]; 3]) {
     let side = |d: f32| [(0.50, 0.0), (0.62, 0.62), (0.52, 0.74), (0.95, 0.98), (1.15, 0.98), (1.15, 0.0)].map(|(a, h)| vec3(x + d, y + h, z + a)).to_vec();
     b.loft(&[side(-wide), side(wide)], TRIM, Paint::Plain);
     // Screens on the slope, and keys below them.
@@ -284,11 +285,13 @@ fn room() -> Vec<Vertex> {
     for z in [-4.4, 0.2, 4.8] {
         slab(vec3(-10.3, 6.9, z - 0.09), vec3(10.3, 7.15, z + 0.09), WALL, Paint::Plain);
     }
-    // Back wall and its door.
-    slab(vec3(-10.4, 0.0, -10.8), vec3(10.4, 7.0, -10.4), WALL, Paint::Plain);
-    slab(vec3(-1.5, 0.0, -10.4), vec3(1.5, 3.1, -10.2), TRIM, Paint::Plain);
-    slab(vec3(-1.2, 0.0, -10.2), vec3(-0.03, 2.8, -10.12), WALL.map(|c| c * 1.3), Paint::Plain);
-    slab(vec3(0.03, 0.0, -10.2), vec3(1.2, 2.8, -10.12), WALL.map(|c| c * 1.3), Paint::Plain);
+    // Back wall and the door of the lift.
+    slab(vec3(-10.4, 0.0, -10.8), vec3(-1.12, 7.0, -10.4), WALL, Paint::Plain);
+    slab(vec3(1.12, 0.0, -10.8), vec3(10.4, 7.0, -10.4), WALL, Paint::Plain);
+    slab(vec3(-1.12, 2.6, -10.8), vec3(1.12, 7.0, -10.4), WALL, Paint::Plain);
+    slab(vec3(-1.5, 0.0, -10.4), vec3(-1.14, 3.1, -10.2), TRIM, Paint::Plain);
+    slab(vec3(1.14, 0.0, -10.4), vec3(1.5, 3.1, -10.2), TRIM, Paint::Plain);
+    slab(vec3(-1.14, 2.6, -10.4), vec3(1.14, 3.1, -10.2), TRIM, Paint::Plain);
     slab(vec3(-1.2, 2.88, -10.2), vec3(1.2, 2.98, -10.1), AMBER, Paint::Light);
     // Edge of the walkway, seen from the captain's place.
     for s in [-1.0f32, 1.0] {

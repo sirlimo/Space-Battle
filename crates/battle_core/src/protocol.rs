@@ -7,11 +7,11 @@ use crate::math::{Quat, Vec3, vec3};
 use crate::parts::Able;
 use crate::rules::Brief;
 use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
-use crate::state::{ID_BITS, read_dir, read_place, write_dir, write_place};
+use crate::state::{ID_BITS, read_hand, read_place, write_hand, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/17";
+pub const VERSION: &[u8] = b"space-battle/18";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -59,9 +59,11 @@ impl ClientPacket {
             }
             w.flag(i.warp);
             w.flag(i.helm);
+            w.flag(i.exit.is_some());
+            i.exit.into_iter().for_each(|right| w.flag(right));
             if i.helm {
                 w.flag(i.stand);
-                write_dir(&mut w, i.gun);
+                write_hand(&mut w, i.hand);
                 w.flag(i.fold.is_some());
                 i.fold.into_iter().for_each(|p| write_place(&mut w, p));
             }
@@ -95,9 +97,10 @@ impl ClientPacket {
             };
             input.warp = r.flag()?;
             input.helm = r.flag()?;
+            input.exit = if r.flag()? { Some(r.flag()?) } else { None };
             if input.helm {
                 input.stand = r.flag()?;
-                input.gun = read_dir(r)?;
+                input.hand = read_hand(r)?;
                 input.fold = if r.flag()? { Some(read_place(r)?) } else { None };
             }
             input.target = r.read(ID_BITS)? as u16;

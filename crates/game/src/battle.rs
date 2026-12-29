@@ -7,10 +7,10 @@ use battle_core::ai::lead;
 use battle_core::client::ClientView;
 use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure, focus};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
-use battle_core::parts::{Kind, Part, broken_guns, parts, strike};
+use battle_core::parts::{Kind, Part, broken_guns, mouth, parts, strike};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
 use battle_core::sim::{
-    AIM_CONE, AWAY_TICKS, BOARD_RANGE, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, respawn_ticks, segment_gap,
+    AIM_CONE, AWAY_TICKS, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, respawn_ticks, segment_gap,
 };
 use battle_core::state::{Fold, NetState, PART_LEVELS, Pilot, unpack_dir};
 use battle_core::parts::{HULL_LENGTH, SLICES, ZONES, stern};
@@ -20,6 +20,17 @@ use session::link::{GuestLink, Status};
 
 use crate::mesh::Shield;
 use crate::squad::{Enemy, Field, Leader};
+
+/// The way into a hangar.
+pub struct Hangar {
+    pub at: Vec3,
+    pub right: bool,
+    pub far: f32,
+    /// The player's fighter is about to go through it.
+    pub entering: bool,
+    /// Seen from outside, not through the ship.
+    open: bool,
+}
 
 pub struct Shown {
     pub pos: Vec3,
@@ -294,7 +305,6 @@ pub struct Battle {
     beyond: f32,
     back: f32,
     /// The crew flies the player's frigate.
-    standing: bool,
     pub since_i_hit: f32,
     /// The ship that the player hit last.
     last_hit: usize,
@@ -339,7 +349,6 @@ impl Battle {
             folding: 0.0,
             beyond: 0.0,
             back: NOT_YET,
-            standing: false,
             since_i_hit: NOT_YET,
             last_hit: usize::MAX,
             since_im_hit: NOT_YET,
@@ -503,7 +512,6 @@ impl Battle {
             let next = self.folding + dt;
             if (real - next).abs() > 0.5 { real } else { next + (real - next) * (3.0 * dt).min(1.0) }
         });
-        self.standing = input.stand;
         self.mouths.retain_mut(|m| {
             m.age += dt;
             m.age < m.life
@@ -555,18 +563,25 @@ impl Battle {
         let tick = self.ticks;
         for (id, pos, team) in frigates {
             let own = Some(id) == mine;
-            let Some(gun) = self.ships[id].as_ref().map(|s| if own && !input.stand { input.gun } else { s.state.gun }) else { continue };
+            let Some((gun, hand)) = self.ships[id].as_ref().map(|s| (s.state.gun, if own { input.hand } else { s.state.hand })) else { continue };
             let dir = unpack_dir(gun);
             let far = self.focus(team, pos, dir);
+            let hand_far = hand.map_or(far, |h| self.focus(team, pos, unpack_dir(h.dir)));
             let Some(s) = self.ships[id].as_mut() else { continue };
             let Some(mut guns) = s.guns.take() else { continue };
             let state = s.state;
             guns.broken = broken_guns(|p| state.parts[p] > 0);
             let body = Body { pos, vel: s.vel, rot: s.rot, ..Body::default() };
+            guns.hand = hand;
             guns.aim(&body, dir, far);
-            if own && input.fire {
-                let salvo = guns.shoot(tick);
-                self.show_salvo(&guns, salvo, &body, None, team, true);
+            let (salvo, round) = guns.work(&body, tick, hand_far);
+            self.show_salvo(&guns, salvo, &body, None, team, own);
+            if let Some(r) = round {
+                self.tracers.push(Tracer { pos: r.from, vel: r.dir * SHOT_SPEED, team, kind: Gun::Flak, mine: own, left: FLAK_RANGE / SHOT_SPEED, bursts: false });
+                if own || tick >= self.next_flak_noise {
+                    self.next_flak_noise = tick + 4;
+                    self.noises.push(Noise::Flak(r.from));
+                }
             }
             if self.ships[id].as_ref().is_some_and(|s| !s.away) {
                 let mut prey = std::mem::take(&mut self.prey);
@@ -578,7 +593,7 @@ impl Battle {
                 );
                 let mut rng = self.rng.clone();
                 let mut noise = None;
-                let wanted = if own && !input.stand { input.target } else { state.target };
+                let wanted = state.target;
                 guns.defend(&body, tick, wanted, &prey, &mut rng, |r| {
                     let bursts = self.rng.unit() < 0.4;
                     let reach = if bursts { (r.distance * self.rng.range(0.9, 1.15)).min(FLAK_RANGE) } else { FLAK_RANGE };
@@ -611,6 +626,17 @@ impl Battle {
     pub fn my_turrets(&self) -> Option<[(bool, f32); HEAVY]> {
         let guns = self.me()?.guns.as_ref()?;
         Some(std::array::from_fn(|i| (guns.heavy[i].aligned, guns.loaded(i, self.ticks))))
+    }
+    /// The gun that the player works: where its barrels point, how ready it is, and
+    /// whether it is destroyed.
+    pub fn my_gun(&self, gun: usize) -> Option<(Vec3, f32, bool)> {
+        let me = self.me()?;
+        let guns = me.guns.as_ref()?;
+        let body = Body { pos: me.pos, rot: me.rot, vel: me.vel, ..Body::default() };
+        Some((guns.points(gun, &body), guns.ready(gun, self.ticks), self.gun_lost(gun)))
+    }
+    pub fn gun_lost(&self, gun: usize) -> bool {
+        self.me().is_some_and(|m| m.state.parts[gun] == 0)
     }
     /// Counts the same ticks as `Guns`.
     pub fn ticks(&self) -> f32 {
@@ -768,11 +794,14 @@ impl Battle {
             }
             if state.class == Class::Frigate {
                 let guns = guns.get_or_insert_with(|| Box::new(Guns::new(state.team)));
-                if state.alive() && (id != mine || self.standing) && seen.is_some_and(|v| v != state.volleys) {
-                    guns.fired(state.salvo, self.ticks);
+                if state.alive() && seen.is_some_and(|v| v != state.volleys) {
+                    // The one worked by hand is shown in `work_guns`.
+                    let by_hand = state.hand.filter(|h| (h.gun as usize) < HEAVY).map_or(0, |h| 1 << h.gun);
+                    let salvo = state.salvo & !by_hand;
+                    guns.fired(salvo, self.ticks);
                     let dir = unpack_dir(state.gun);
                     let aim = dir.map(|d| (d, self.focus(state.team, pos, dir)));
-                    self.show_salvo(guns, state.salvo, &Body { pos, vel, rot, ..Body::default() }, aim, state.team, false);
+                    self.show_salvo(guns, salvo, &Body { pos, vel, rot, ..Body::default() }, aim, state.team, false);
                 }
             }
             let mut ship = Shown { pos, vel, rot, state, since_hit, trail, trail_in, guns, exposure, impacts, emerged, spin, rushing, away };
@@ -971,14 +1000,47 @@ impl Battle {
             .map_or(NO_TARGET, |(i, _)| i)
     }
 
-    /// How far the nearest frigate is that the player could take the helm of.
-    pub fn frigate_near(&self) -> Option<f32> {
-        let me = self.me()?;
+    /// The nearest hangar where the player's fighter could land: where its force
+    /// field is, whether it is on the right, how far it is, and whether the fighter
+    /// is about to go through it.
+    pub fn hangar_near(&self) -> Option<Hangar> {
+        let me = self.me().filter(|m| m.state.class == Class::Fighter && m.state.alive())?;
+        let ahead = me.rot.rotate(Vec3::FORWARD);
+        let free = self.living().filter(|(_, s)| s.state.class == Class::Frigate && s.state.team == me.state.team && s.state.pilot != Pilot::Human && !s.away);
+        free.flat_map(|(_, s)| [false, true].map(|right| (s, right)))
+            .map(|(s, right)| {
+                let m = mouth(s.state.team, right);
+                let (at, out) = (s.pos + s.rot.rotate(m.at), s.rot.rotate(m.out));
+                let far = (at - me.pos).length();
+                let closing = -(me.vel - s.vel).dot(out);
+                // Where the course of the fighter meets the field, in the ship's axes. The
+                // hangar catches whoever comes close enough.
+                let from = s.rot.conjugate().rotate(me.pos - s.pos);
+                let speed = s.rot.conjugate().rotate(me.vel - s.vel);
+                let gap = (from.x - m.at.x) * m.out.x;
+                let when = gap / closing.max(1.0);
+                let meets = from + speed * when;
+                let through = (m.z[0] - 10.0..m.z[1] + 10.0).contains(&meets.z) && (m.y[0] - 9.0..m.y[1] + 9.0).contains(&meets.y);
+                let entering = ahead.dot(out) < -0.2 && closing > 5.0 && (0.0..55.0f32.max(closing * 0.5)).contains(&gap) && through;
+                Hangar { at, right, far, entering, open: (me.pos - s.pos).dot(out) > 0.0 }
+            })
+            .filter(|h| h.far < 1500.0 && h.open)
+            .min_by(|a, b| a.far.total_cmp(&b.far))
+    }
+    /// The enemy that the captain of a frigate points at, frigates first.
+    pub fn designated(&self, sight: Vec3) -> u16 {
+        let Some(me) = self.me() else { return NO_TARGET };
         self.living()
-            .filter(|(_, s)| s.state.class == Class::Frigate && s.state.team == me.state.team && s.state.pilot != Pilot::Human)
-            .map(|(_, s)| (s.pos - me.pos).length())
-            .filter(|d| *d < BOARD_RANGE)
-            .min_by(f32::total_cmp)
+            .filter(|(_, s)| s.state.team != me.state.team)
+            .filter_map(|(i, s)| {
+                let to = s.pos - me.pos;
+                let angle = (to.dot(sight) / to.length().max(1.0)).clamp(-1.0, 1.0).acos();
+                let big = s.state.class == Class::Frigate;
+                let near = angle < if big { 0.12f32.max(110.0 / to.length().max(1.0)) } else { 0.05 };
+                near.then_some((i as u16, if big { angle - 0.08 } else { angle }))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(NO_TARGET, |t| t.0)
     }
     /// The far ship that the player seems to want to rush to: the closest to
     /// the sight, frigates first. Returns its number and distance.

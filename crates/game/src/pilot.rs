@@ -5,7 +5,6 @@
 
 use battle_core::math::{Quat, Vec3, vec3};
 use battle_core::sim::{AIM_CONE, Flight, Input, agile_turn};
-use battle_core::state::pack_dir;
 
 /// Keys held down, named after their place on a French keyboard.
 #[derive(Clone, Copy, Default)]
@@ -80,6 +79,18 @@ impl Pilot {
         self.started = false;
     }
 
+    /// Working a gun: turns to look that way.
+    pub fn look_at(&mut self, dir: Vec3) {
+        self.turn = [dir.x.atan2(dir.z), -dir.y.clamp(-0.98, 0.98).asin()];
+        self.look_around();
+        // The ship's own direction comes back when they sit down at the helm.
+        self.started = true;
+    }
+    pub fn look_around(&mut self) {
+        let axis = |v: Vec3, angle: f32| Quat::from_axis_angle(v, angle);
+        self.look = axis(vec3(0.0, 1.0, 0.0), self.turn[0]) * axis(vec3(1.0, 0.0, 0.0), self.turn[1]);
+    }
+
     /// In a new ship, look straight ahead again.
     pub fn restart(&mut self, helm: bool) {
         self.stick = [0.0; 2];
@@ -120,8 +131,7 @@ impl Pilot {
     /// steeply: the crew would not thank anyone for a loop.
     pub fn steer(&mut self, dt: f32, ship: Quat, keys: &Keys) -> Input {
         self.start(ship);
-        let axis = |v: Vec3, angle: f32| Quat::from_axis_angle(v, angle);
-        self.look = axis(vec3(0.0, 1.0, 0.0), self.turn[0]) * axis(vec3(1.0, 0.0, 0.0), self.turn[1]);
+        self.look_around();
         const STEEPEST: f32 = 0.6;
         let climb = ship.rotate(Vec3::FORWARD).y;
         let up = between(keys.nose_up, keys.nose_down);
@@ -134,9 +144,7 @@ impl Pilot {
             roll: whole(level * 3.0),
             throttle: self.accelerate(dt, keys),
             boost: keys.boost,
-            fire: keys.fire,
             helm: true,
-            gun: pack_dir(self.look.rotate(Vec3::FORWARD)),
             ..Input::default()
         }
     }
@@ -243,7 +251,6 @@ mod tests {
     use battle_core::ai::lead;
     use battle_core::math::Rng;
     use battle_core::sim::{Body, Class, DT, SHOT_SPEED};
-    use battle_core::state::unpack_dir;
     use std::collections::VecDeque;
 
     #[test]
@@ -260,17 +267,16 @@ mod tests {
             p.mouse(0.0, 0.0, &keys);
             (b, last)
         };
-        let (b, i) = sail(Keys { d: true, z: true, ..Keys::default() }, 6);
+        let (b, _) = sail(Keys { d: true, z: true, ..Keys::default() }, 6);
         assert!(b.forward().x > 0.5 && b.vel.length() > 40.0, "{:?}", b.forward());
-        assert!(unpack_dir(i.gun).unwrap().z > 0.99, "the guns stay where they point");
         // It climbs, but not for ever, and stays level.
         let (b, _) = sail(Keys { nose_up: true, d: true, ..Keys::default() }, 40);
         assert!(b.forward().y > 0.4 && b.forward().y < 0.75, "{:?}", b.forward());
         let (b, _) = sail(Keys::default(), 25);
         assert!(b.rot.rotate(vec3(1.0, 0.0, 0.0)).y.abs() < 0.05);
         p.mouse(500.0, 0.0, &Keys::default());
-        let i = p.steer(DT, b.rot, &Keys::default());
-        assert!(unpack_dir(i.gun).unwrap().x > 0.6);
+        p.steer(DT, b.rot, &Keys::default());
+        assert!(p.sight(b.rot).x > 0.6);
     }
 
     #[test]

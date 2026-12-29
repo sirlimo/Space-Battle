@@ -6,6 +6,7 @@
 
 use crate::ai::lead;
 use crate::math::{Quat, Rng, Vec3, vec3};
+use crate::state::unpack_dir;
 use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE, Team};
 
 pub const HEAVY: usize = 4;
@@ -223,6 +224,18 @@ pub struct Flak {
     pub fired_at: Option<u32>,
 }
 
+impl Flak {
+    /// One round less; after the last, so many seconds to reload.
+    fn spend(&mut self, tick: u32, reload: f32) {
+        self.rounds -= 1;
+        (self.ready_at, self.fired_at) = (tick + FLAK_TICKS, Some(tick));
+        if self.rounds == 0 {
+            self.rounds = MAGAZINE;
+            self.ready_at = tick + (reload * TICK_RATE as f32) as u32;
+        }
+    }
+}
+
 /// A fighter that anti-aircraft guns could shoot.
 #[derive(Clone, Copy)]
 pub struct Prey {
@@ -241,6 +254,16 @@ pub struct Round {
     pub distance: f32,
 }
 
+/// A gun that a player on board works by hand. The crew has the others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hand {
+    /// The heavy ones first.
+    pub gun: u8,
+    /// Where they aim, see `pack_dir`.
+    pub dir: [i16; 3],
+    pub fire: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Guns {
     team: Team,
@@ -248,6 +271,8 @@ pub struct Guns {
     pub flak: [Flak; FLAK],
     /// Those destroyed, one bit each: heavy, then anti-aircraft.
     pub broken: (u32, u32),
+    /// The one that a player works.
+    pub hand: Option<Hand>,
     salvo_at: u32,
 }
 
@@ -264,6 +289,7 @@ impl Guns {
             heavy: [Heavy { turret: Turret::default(), aligned: false, ready_at: 0, fired_at: None }; HEAVY],
             flak: [Flak { turret: Turret::default(), target: NO_TARGET, rounds: MAGAZINE, ready_at: 0, fired_at: None }; FLAK],
             broken: (0, 0),
+            hand: None,
             salvo_at: 0,
         }
     }
@@ -278,9 +304,64 @@ impl Guns {
     pub fn aim(&mut self, body: &Body, dir: Option<Vec3>, far: f32) {
         let local = dir.map(|d| body.rot.conjugate().rotate(d) * far);
         for (i, (g, m)) in self.heavy.iter_mut().zip(&mounts(self.team).heavy).enumerate() {
-            // A destroyed one stays as it was.
+            // A destroyed one stays as it was, and a player turns their own.
+            if self.hand.is_some_and(|h| h.gun as usize == i) {
+                g.aligned = false;
+                continue;
+            }
             g.aligned = self.broken.0 & 1 << i == 0 && g.turret.aim(m, &HEAVY_DRIVE, local.map(|at| from_mount(m, at)));
         }
+    }
+
+    /// One tick of the gun that a player works. `far` is how far they aim. Shoots
+    /// wherever it points: returns the salvo of a heavy one, and what leaves a
+    /// small one.
+    pub fn work(&mut self, body: &Body, tick: u32, far: f32) -> (u8, Option<Round>) {
+        let Some(hand) = self.hand else { return (0, None) };
+        let i = hand.gun as usize;
+        let dir = unpack_dir(hand.dir).map(|d| body.rot.conjugate().rotate(d));
+        if i < HEAVY {
+            if self.broken.0 & 1 << i != 0 {
+                return (0, None);
+            }
+            let m = &mounts(self.team).heavy[i];
+            let g = &mut self.heavy[i];
+            g.aligned = g.turret.aim(m, &HEAVY_DRIVE, dir.map(|d| from_mount(m, d * far)));
+            if !hand.fire || tick < g.ready_at {
+                return (0, None);
+            }
+            (g.ready_at, g.fired_at) = (tick + RELOAD_TICKS, Some(tick));
+            return (1 << i, None);
+        }
+        let i = i - HEAVY;
+        if i >= FLAK || self.broken.1 & 1 << i != 0 {
+            return (0, None);
+        }
+        let m = &mounts(self.team).flak[i];
+        let g = &mut self.flak[i];
+        g.target = NO_TARGET;
+        g.turret.aim(m, &FLAK_DRIVE, dir);
+        if !hand.fire || tick < g.ready_at {
+            return (0, None);
+        }
+        g.spend(tick, 2.0);
+        let (from, dir) = g.turret.muzzle(m, &FLAK_DRIVE, body);
+        (0, Some(Round { from, dir, distance: FLAK_RANGE }))
+    }
+
+    /// Where the barrels of a gun point, in world axes.
+    pub fn points(&self, gun: usize, body: &Body) -> Vec3 {
+        let m = mounts(self.team);
+        if gun < HEAVY { self.heavy_muzzle(gun, body).1 } else { self.flak[gun - HEAVY].turret.muzzle(&m.flak[gun - HEAVY], &FLAK_DRIVE, body).1 }
+    }
+
+    /// How ready a gun is, 0 to 1: with reloading, or how full its magazine is.
+    pub fn ready(&self, gun: usize, tick: u32) -> f32 {
+        if gun < HEAVY {
+            return self.loaded(gun, tick);
+        }
+        let g = &self.flak[gun - HEAVY];
+        if tick + FLAK_TICKS < g.ready_at { 0.0 } else { g.rounds as f32 / MAGAZINE as f32 }
     }
 
     /// Where a heavy turret points once it is turned that way, in world axes.
@@ -329,6 +410,9 @@ impl Guns {
                 self.flak[i].target = NO_TARGET;
                 continue;
             }
+            if self.hand.is_some_and(|h| h.gun as usize == HEAVY + i) {
+                continue;
+            }
             let mount = &mounts(self.team).flak[i];
             let foot = body.pos + body.rot.rotate(mount.pos);
             let aim_at = |p: &Prey| lead(foot, p.pos, p.vel, SHOT_SPEED);
@@ -362,13 +446,7 @@ impl Guns {
             let dir = target.map(|p| back.rotate(aim_at(p)));
             let aligned = g.turret.aim(mount, &FLAK_DRIVE, dir);
             let Some(p) = target.filter(|_| aligned && tick >= g.ready_at) else { continue };
-            g.rounds -= 1;
-            g.ready_at = tick + FLAK_TICKS;
-            if g.rounds == 0 {
-                g.rounds = MAGAZINE;
-                g.ready_at = tick + (rng.range(1.8, 3.2) * TICK_RATE as f32) as u32;
-            }
-            g.fired_at = Some(tick);
+            g.spend(tick, rng.range(1.8, 3.2));
             let (from, dir) = g.turret.muzzle(mount, &FLAK_DRIVE, body);
             let dir = (dir + rng.in_box(spread(p.exposure))).normalized_or(dir);
             fire(Round { from, dir, distance: (p.pos - from).length() });

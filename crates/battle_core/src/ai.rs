@@ -144,6 +144,10 @@ pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], grid: 
     for i in 0..ships.len() {
         let crew = ships[i].class == Class::Frigate && ships[i].input.stand;
         if ships[i].human && !crew || ships[i].hull <= 0.0 {
+            if ships[i].class == Class::Frigate && ships[i].hull > 0.0 {
+                // The captain only says what to shoot at.
+                gunnery(ships, i, tick);
+            }
             continue;
         }
         if ships[i].class == Class::Fighter {
@@ -253,20 +257,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         let rivals = ships.iter().enumerate().filter(|(_, s)| rival(s)).map(|(j, s)| (cost(j, s), j as u16));
         ships[i].input.target = rivals.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(NO_TARGET, |t| t.1);
     }
-    let prey = ships.get(ships[i].input.target as usize);
-    let rival = prey.map(|t| t.body);
-    let there = prey.is_some_and(Ship::solid);
-    // Gunners are only human: each salvo goes a little aside. They keep at the
-    // same part for a while, then choose another.
-    let salvo = (tick / RELOAD_TICKS) as u64;
-    let spread = match ships[i].terms.skill {
-        Skill::Rookie => 0.016,
-        Skill::Regular => 0.006,
-        Skill::Ace => 0.002,
-    };
-    let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(spread);
-    let mut taste = Rng::new(salvo / 5 * 1013 + i as u64 * 37);
-    let mark = prey.map(|t| weak_spot(t, |_| taste.unit()));
+    let rival = ships.get(ships[i].input.target as usize).map(|t| t.body);
     let clear = give_way(ships, i);
     let me = &mut ships[i];
     let (dir, throttle) = match rival {
@@ -302,6 +293,37 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
         (slope.abs() - 0.32).max(0.0).copysign(slope) * 6.0
     });
     me.input.slide = [0, quantize(steep + clear.y * 3.0), 0];
+    gunnery(ships, i, tick);
+}
+
+/// The crew turns the artillery to what the captain designated, or to the nearest
+/// enemy frigate, and shoots.
+fn gunnery(ships: &mut [Ship], i: usize, tick: u32) {
+    let (pos, team) = (ships[i].body.pos, ships[i].team);
+    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0 && !s.god;
+    let wanted = ships[i].input.target;
+    let chosen = ships.get(wanted as usize).filter(|s| rival(s)).map(|_| wanted as usize);
+    let far = |s: &Ship| (s.body.pos - pos).length();
+    let nearest = || ships.iter().enumerate().filter(|(_, s)| rival(s)).min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|r| r.0);
+    let target = chosen.or_else(nearest);
+    if wanted == NO_TARGET {
+        ships[i].input.target = target.map_or(NO_TARGET, |t| t as u16);
+    }
+    let prey = target.map(|t| &ships[t]);
+    let there = prey.is_some_and(Ship::solid);
+    // Gunners are only human: each salvo goes a little aside. They keep at the
+    // same part for a while, then choose another.
+    let salvo = (tick / RELOAD_TICKS) as u64;
+    let spread = match ships[i].terms.skill {
+        Skill::Rookie => 0.016,
+        Skill::Regular => 0.006,
+        Skill::Ace => 0.002,
+    };
+    let error = Rng::new(salvo * 1009 + i as u64 * 31).in_box(spread);
+    let mut taste = Rng::new(salvo / 5 * 1013 + i as u64 * 37);
+    let mark = prey.map(|t| weak_spot(t, |_| taste.unit()));
+    let rival = prey.map(|t| t.body);
+    let me = &mut ships[i];
     let gun = rival.filter(|t| there && (t.pos - pos).length() < SHELL_RANGE * 0.85).map(|t| lead(pos, mark.unwrap_or(t.pos), t.vel, SHELL_SPEED));
     me.input.fire = gun.is_some();
     me.input.gun = gun.map_or([0; 3], |dir| pack_dir(dir + error));

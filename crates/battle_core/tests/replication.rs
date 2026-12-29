@@ -1,3 +1,4 @@
+use battle_core::guns::Hand;
 use battle_core::bits::{BitReader, BitWriter};
 use battle_core::client::ClientView;
 use battle_core::math::{Quat, Rng, Vec3};
@@ -70,7 +71,7 @@ fn states_round_trip_against_any_base() {
     for i in 0..5000 {
         let base = random_state(&mut r).extrapolated(i % 100);
         let mut s = random_state(&mut r);
-        (s.class, s.volleys, s.salvo, s.gun, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.shield); // a ship never changes class
+        (s.class, s.volleys, s.salvo, s.gun, s.hand, s.shield) = (base.class, base.volleys, base.salvo, base.gun, base.hand, base.shield); // a ship never changes class
         s.parts = some_parts(&mut r, base.class);
         s.zones = if base.class == Class::Frigate { some_zones(&mut r) } else { base.zones };
         s.fold = (base.class == Class::Frigate && r.unit() < 0.5).then(|| Fold::new(r.in_box(15_000.0), r.next_u32()));
@@ -95,8 +96,8 @@ fn states_round_trip_against_any_base() {
 fn orders_reach_the_host() {
     let mut squad = Squad { armed: false, tasks: [Task::Attack(7), Task::Cover, Task::Engage, Task::Formation], ..Squad::default() };
     (squad.locks[0], squad.locks[2]) = (7, 1000);
-    let now = Input { squad, target: 9, helm: true, warp: true, fold: Some([-4095, 12, 4095]), gun: pack_dir(Vec3::FORWARD), flight: Flight::Agile, ..Input::default() };
-    let before = Input { squad: Squad::default(), helm: false, fold: None, gun: [0; 3], ..now };
+    let now = Input { squad, target: 9, helm: true, warp: true, fold: Some([-4095, 12, 4095]), stand: true, hand: Some(Hand { gun: 9, dir: pack_dir(Vec3::FORWARD), fire: true }), flight: Flight::Agile, ..Input::default() };
+    let before = Input { squad: Squad::default(), helm: false, stand: false, fold: None, hand: None, exit: Some(true), ..now };
     let p = ClientPacket { ack: 1, ack_bits: 1, newest_input: 4, inputs: [now, now, before, before] };
     assert_eq!(ClientPacket::decode(&p.encode()), Some(p));
 }

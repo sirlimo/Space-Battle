@@ -96,6 +96,9 @@ pub struct Glow {
     pub color: [f32; 4],
 }
 
+/// Meshes of the inside of a frigate.
+const INSIDE: usize = mesh::bridge::MESHES + mesh::rooms::MESHES;
+
 /// Things to draw together. Positions are relative to the camera.
 #[derive(Default)]
 pub struct Layer {
@@ -105,8 +108,8 @@ pub struct Layer {
     /// The player's fighter from inside, in the order of `mesh::cockpit::meshes`.
     pub cockpit: [Vec<ShipInstance>; 4],
     /// The bridge of a frigate around the camera and its crew, in the order of
-    /// `mesh::bridge::meshes`.
-    pub bridge: [Vec<ShipInstance>; 7],
+    /// `mesh::bridge::meshes`, then its rooms, in that of `mesh::rooms::meshes`.
+    pub bridge: [Vec<ShipInstance>; INSIDE],
     /// Parts of turrets, in the order of `mesh::turrets`.
     pub turrets: [Vec<ShipInstance>; 4],
     /// Around the black holes of frigates, see `mesh::core_ring`.
@@ -262,7 +265,7 @@ pub struct Renderer {
     /// Of each team, with their shields after them.
     frigates: [(Mesh, Instances); 2],
     shields: [(Mesh, Instances); 2],
-    bridge: [(Mesh, Instances); 7],
+    bridge: [(Mesh, Instances); INSIDE],
     turrets: [(Mesh, Instances); 4],
     rings: (Mesh, Instances),
     pieces: [(Mesh, Instances); PIECES],
@@ -562,7 +565,10 @@ impl Renderer {
             holo, systems, sheet,
             rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
             pieces: mesh::pieces::all().map(|m| (make_mesh(m), Instances::new(&device))),
-            bridge: mesh::bridge::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
+            bridge: {
+                let mut all = mesh::bridge::meshes().into_iter().chain(mesh::rooms::meshes());
+                std::array::from_fn(|_| (make_mesh(all.next().unwrap_or_default()), Instances::new(&device)))
+            },
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
             surface, device, queue, config, scenes, effect_buffer, holes_buffer, post_layout, sampler,

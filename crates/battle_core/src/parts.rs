@@ -121,7 +121,7 @@ fn slim() -> Plan {
     let blocks = vec![
         block((-142.0, -118.0), (-23.0, 23.0), (-13.0, 13.0)),
         block((-118.0, -34.0), (-27.0, 27.0), (-17.0, 17.0)),
-        block((-126.0, -40.0), (-36.0, 36.0), (-8.0, 7.0)),
+        block((-126.0, -108.0), (-36.0, 36.0), (-8.0, 7.0)),
         // Around the tunnel, which goes from side to side.
         block((-34.0, -18.0), (-22.0, 22.0), (-17.0, 17.0)),
         block((18.0, 34.0), (-22.0, 22.0), (-17.0, 17.0)),
@@ -172,6 +172,35 @@ fn fork() -> Plan {
     }
     Plan { parts, blocks }
 }
+
+/// The way into a hangar, through its force field: along the ship, then heights.
+pub struct Mouth {
+    pub z: [f32; 2],
+    pub y: [f32; 2],
+    /// In the middle of it, and the way out.
+    pub at: Vec3,
+    pub out: Vec3,
+}
+
+/// The hangar on the left or on the right of a frigate.
+pub fn mouth(team: Team, right: bool) -> Mouth {
+    let (z, x) = match team {
+        Team::Blue => ([-104.0, -70.0], 28.6),
+        Team::Red => ([-129.0, -94.0], 35.2),
+    };
+    let s = if right { 1.0 } else { -1.0 };
+    Mouth { z, y: [-5.6, 6.0], at: vec3(s * x, 0.2, (z[0] + z[1]) * 0.5), out: vec3(s, 0.0, 0.0) }
+}
+
+/// Is this place, in the ship's axes, in a hangar or just outside it?
+pub fn in_hangar(team: Team, at: Vec3) -> bool {
+    let m = mouth(team, at.x > 0.0);
+    let near = |v: f32, [low, high]: [f32; 2]| (low - 1.0..=high + 1.0).contains(&v);
+    near(at.z, m.z) && near(at.y, m.y) && (8.0..m.at.x.abs() + FIGHTER_REACH).contains(&at.x.abs())
+}
+
+/// The hull starts to be dangerous this close.
+const FIGHTER_REACH: f32 = 12.0;
 
 /// Where a segment enters a ball, from 0 to 1.
 fn enter_ball(from: Vec3, to: Vec3, centre: Vec3, radius: f32) -> Option<f32> {

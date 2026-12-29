@@ -189,6 +189,7 @@ fn screen(i: ShipOut, p: vec3f) -> vec3f {
 // Inside the bridge. `power` is -1, less when all goes wrong there.
 fn indoors(i: ShipOut) -> vec3f {
     let alarm = clamp(-i.power - 1.0, 0.0, 1.0);
+    if i.state.w > 0.5 { return aboard(i, alarm); }
     let p = i.local + i.state.xyz;
     let t = scene.lens.w;
     let flicker = 1.0 - 0.7 * alarm * step(0.6, hash(vec3f(floor(t * 9.0), 1.0, 2.0)).x);
@@ -441,7 +442,54 @@ fn livery(i: ShipOut) -> vec3f {
     return c * mix(0.75, 1.0, shade);
 }
 
+// A force field: thin lines of light, with waves that run over it.
+fn field(i: ShipOut) -> vec3f {
+    let q = vec2f(i.local.z + i.local.x * 0.6, i.local.y);
+    let far = length(i.at);
+    // Too thin to be drawn from afar.
+    if far > 420.0 { discard; }
+    let cells = honeycomb(q / 1.1);
+    let wave = pow(0.5 + 0.5 * sin(q.x * 0.35 + q.y * 0.6 - scene.lens.w * 1.3), 6.0);
+    if cells < 0.90 - 0.35 * clamp(far / 300.0, 0.0, 1.0) - wave * 0.10 { discard; }
+    return i.color * (0.10 + 0.75 * wave);
+}
+
+// The rooms of a frigate, apart from its bridge.
+fn aboard(i: ShipOut, alarm: f32) -> vec3f {
+    let p = i.local + i.state.xyz;
+    let t = scene.lens.w;
+    if i.kind == 5.0 { return screen(i, p) * 1.5; }
+    if i.kind == 3.0 { return i.color * 1.35 * (1.0 - 0.5 * alarm * step(0.6, hash(vec3f(floor(t * 9.0), 1.0, 2.0)).x)); }
+    // Walls are not seen from outside the room.
+    if dot(i.normal, i.at) > 0.0 && i.state.w < 1.5 { discard; }
+    let n = normalize(i.bare);
+    var light = vec3f(0.34, 0.37, 0.42) * (0.8 + 0.2 * n.y);
+    light += vec3f(0.80, 0.86, 0.95) * max(n.y, 0.0) * 0.55;
+    // Rows of lamps light the walls more or less.
+    light += vec3f(0.40, 0.42, 0.46) * (1.0 - abs(n.y)) * (0.75 + 0.25 * sin(p.z * 1.2566 + p.x * 0.6));
+    var c = i.color;
+    if abs(n.x) > 0.95 || abs(n.y) > 0.6 || abs(n.z) > 0.95 {
+        // Plates on the walls and floors.
+        let q = select(select(p.xz, p.zy, abs(n.x) > 0.95), p.xy, abs(n.z) > 0.95);
+        let size = select(vec2f(2.4, 1.2), vec2f(1.5, 1.5), abs(n.y) > 0.6);
+        let cell = q / size;
+        let edge = min(fract(cell), 1.0 - fract(cell)) * size;
+        let width = 0.014 + length(i.at) * 0.0011;
+        let seam = smoothstep(width, 0.0, min(edge.x, edge.y));
+        c *= (0.86 + 0.28 * hash(vec3f(floor(cell), 3.0)).x) * (1.0 - 0.6 * seam * clamp(6.0 / length(i.at), 0.0, 1.0));
+    }
+    light = mix(light, vec3f(1.0, 0.10, 0.05) * (0.35 + 0.35 * sin(t * 5.0)), alarm * 0.4);
+    // Polished: what grazes it shines a little.
+    let rim = pow(1.0 - abs(dot(normalize(i.normal), normalize(i.at))), 4.0);
+    return c * light * 1.5 + vec3f(0.12, 0.16, 0.22) * rim * 0.22;
+}
+
 fn painted(i: ShipOut) -> vec4f {
+    // The player's own hull, from its rooms: only what is seen from outside.
+    if abs(i.hull.z - 1.2) < 0.1 && (dot(i.normal, i.at) > 0.0 || i.kind == 7.0 || i.kind == 2.0) { discard; }
+    if i.kind == 7.0 {
+        return vec4f(field(i), nearness(i.at));
+    }
     if i.power < -3.5 {
         return vec4f(cabin(i), nearness(i.at));
     }
@@ -512,7 +560,11 @@ fn painted(i: ShipOut) -> vec4f {
 
 // For what is around the player: tells how much of a point it covers instead.
 @fragment
-fn near_fragment(i: ShipOut) -> @location(0) vec4f { return vec4f(painted(i).rgb, 1.0); }
+fn near_fragment(i: ShipOut) -> @location(0) vec4f {
+    let c = vec4f(painted(i).rgb, 1.0);
+    // See `veil`.
+    return select(c, vec4f(0.0), i.power < -0.5 && i.power > -3.5 && i.state.w > 1.5);
+}
 
 // How near a point is to the edge of a honeycomb cell, 0 to 1.
 fn honeycomb(p: vec2f) -> f32 {

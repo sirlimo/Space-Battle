@@ -2,7 +2,7 @@
 //! the wire, and its encoding as a difference from a state the client has.
 
 use crate::bits::{BitReader, BitWriter};
-use crate::guns::HEAVY;
+use crate::guns::{HEAVY, Hand};
 use crate::math::{Quat, Vec3, vec3};
 use crate::parts::{PARTS, ZONES, parts};
 use crate::sim::{Body, Class, TICK_RATE, Team};
@@ -102,6 +102,8 @@ pub struct NetState {
     /// 0 (down) to 15 (full).
     pub shield: u8,
     pub gun: [i16; 3],
+    /// The gun that a player on board works.
+    pub hand: Option<Hand>,
     /// Also while it is destroyed, to come back.
     pub fold: Option<Fold>,
 }
@@ -131,6 +133,22 @@ pub(crate) fn read_dir(r: &mut BitReader) -> Option<[i16; 3]> {
         *c = r.read(DIR_BITS)? as i16 - 512;
     }
     Some(d)
+}
+
+/// A gun worked by a player on board.
+pub(crate) fn write_hand(w: &mut BitWriter, h: Option<Hand>) {
+    w.flag(h.is_some());
+    if let Some(h) = h {
+        w.write(h.gun as u32, 4);
+        write_dir(w, h.dir);
+        w.flag(h.fire);
+    }
+}
+pub(crate) fn read_hand(r: &mut BitReader) -> Option<Option<Hand>> {
+    if !r.flag()? {
+        return Some(None);
+    }
+    Some(Some(Hand { gun: r.read(4)? as u8, dir: read_dir(r)?, fire: r.flag()? }))
 }
 
 fn quantize(v: Vec3, scale: f32, limit: i32) -> [i32; 3] {
@@ -197,6 +215,7 @@ impl NetState {
             salvo: 0,
             shield: 0,
             gun: [0; 3],
+            hand: None,
             fold: None,
         }
     }
@@ -243,6 +262,7 @@ impl NetState {
             if self.class == Class::Frigate {
                 self.write_salvo(w);
                 write_dir(w, self.gun);
+                write_hand(w, self.hand);
                 w.write(self.shield as u32, 4);
                 self.write_fold(w);
                 write_levels(w, &self.zones, &[PART_LEVELS; ZONES]);
@@ -285,6 +305,10 @@ impl NetState {
             if self.gun != b.gun {
                 write_dir(w, self.gun);
             }
+            w.flag(self.hand != b.hand);
+            if self.hand != b.hand {
+                write_hand(w, self.hand);
+            }
             w.flag(self.shield != b.shield);
             if self.shield != b.shield {
                 w.write(self.shield as u32, 4);
@@ -316,12 +340,12 @@ impl NetState {
             let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
             let team = if r.flag()? { Team::Red } else { Team::Blue };
             let parts = read_parts(r, class, team, None)?;
-            let ((volleys, salvo), gun, shield, fold, zones) = if class == Class::Frigate {
-                (read_salvo(r)?, read_dir(r)?, r.read(4)? as u8, read_fold(r)?, read_levels(r, &[PART_LEVELS; ZONES], ZONES)?)
+            let ((volleys, salvo), gun, hand, shield, fold, zones) = if class == Class::Frigate {
+                (read_salvo(r)?, read_dir(r)?, read_hand(r)?, r.read(4)? as u8, read_fold(r)?, read_levels(r, &[PART_LEVELS; ZONES], ZONES)?)
             } else {
-                ((0, 0), [0; 3], 0, None, [PART_LEVELS; ZONES])
+                ((0, 0), [0; 3], None, 0, None, [PART_LEVELS; ZONES])
             };
-            return Some(NetState { pos, vel, rot, hull, parts, zones, life, shots, target, pilot, class, team, volleys, salvo, gun, shield, fold });
+            return Some(NetState { pos, vel, rot, hull, parts, zones, life, shots, target, pilot, class, team, volleys, salvo, gun, hand, shield, fold });
         };
         let mut s = *b;
         s.pos = add(b.pos, read_triple(r, POS_WIDTHS)?, POS_LIMIT);
@@ -351,6 +375,9 @@ impl NetState {
             }
             if r.flag()? {
                 s.gun = read_dir(r)?;
+            }
+            if r.flag()? {
+                s.hand = read_hand(r)?;
             }
             if r.flag()? {
                 s.shield = r.read(4)? as u8;

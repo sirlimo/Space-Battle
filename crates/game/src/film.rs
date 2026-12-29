@@ -539,7 +539,8 @@ pub fn shoot(app: &mut App) {
         if view == View::Walk {
             let k = ease(set.t / 6.0);
             let place = vec3(1.1, bridge::EYE.y * 0.0 + 1.72, -0.9 + 5.2 * k);
-            scene.walk = Some(place);
+            let up = crate::mesh::frigates::floor(set.battle.me().map_or(Team::Blue, |m| m.state.team));
+            scene.walk = Some(crate::walk::Inside { eye: up + place, lift: up.y, still: true });
             let turn = Quat::from_axis_angle(UP, -0.62 + 0.55 * k) * Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), 0.20 - 0.16 * k);
             scene.look = (scene.look * turn).normalized();
         }
@@ -581,7 +582,7 @@ pub fn shoot(app: &mut App) {
                 reach: None,
                 rush: None,
                 walk: None,
-                leaving: None,
+                gun: None,
                 god: false,
                 camera_outside: false,
             };

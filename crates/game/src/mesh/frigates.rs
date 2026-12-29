@@ -105,6 +105,7 @@ fn fork() -> Frigate {
         }
     }
     b.out.iter_mut().for_each(|v| v.pos[2] -= AHEAD);
+    hangars(&mut b, Team::Red);
     tower(&mut b, Team::Red, 13.0);
     engines.iter_mut().for_each(|e| e.0.z -= AHEAD);
     Frigate { hull: b.out, core: 7.0, rings: [(24.0, Y, Y), (17.0, Y, X)], engines, bridge: eye(Team::Red) }

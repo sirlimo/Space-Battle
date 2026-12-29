@@ -2,7 +2,7 @@
 
 use crate::ai::{self, Brain};
 use crate::groups::Groups;
-use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED};
+use crate::guns::{self, FLAK_RANGE, FLAK_TICKS, Guns, HEAVY, Hand, Prey, SHELL_RANGE, SHELL_SPEED};
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::rules::{Brief, End, Outcome, PAUSE, Rules, Skill, worth};
 use crate::parts::{self, Able, Kind, PARTS, ZONES, parts, zone_at};
@@ -74,7 +74,7 @@ pub const RUSH_REST: f32 = 120.0;
 const RUSH_CARRY: f32 = 400.0;
 
 /// A player takes the helm of a friendly frigate this close to them.
-pub const BOARD_RANGE: f32 = 1500.0;
+pub const BOARD_RANGE: f32 = 450.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -212,6 +212,10 @@ pub struct Input {
     /// Where a frigate's heavy guns should point, see `pack_dir`. `fire` shoots
     /// those that do; the anti-aircraft guns shoot by themselves.
     pub gun: [i16; 3],
+    /// The gun that a player who does not steer works by hand.
+    pub hand: Option<Hand>,
+    /// The hangar they leave by, true for the one on the right.
+    pub exit: Option<bool>,
 }
 
 impl Default for Input {
@@ -234,6 +238,8 @@ impl Default for Input {
             warp: false,
             fold: None,
             gun: [0; 3],
+            hand: None,
+            exit: None,
         }
     }
 }
@@ -1141,7 +1147,7 @@ impl World {
     /// rest to the crew, see `ai::think`.
     pub fn order(&mut self, i: usize, input: Input) {
         let ship = &mut self.ships[i];
-        ship.input = if input.stand && ship.class == Class::Frigate { Input { squad: input.squad, helm: input.helm, stand: true, ..ship.input } } else { input };
+        ship.input = if input.stand && ship.class == Class::Frigate { Input { squad: input.squad, helm: input.helm, stand: true, hand: input.hand, exit: input.exit, ..ship.input } } else { input };
     }
 
     /// Puts a player where they ask to be, at the helm of a frigate or in a
@@ -1210,10 +1216,13 @@ impl World {
             self.draw(team, Class::Fighter);
         }
         let start = if alive {
+            // Out of one of its hangars.
+            let m = parts::mouth(team, self.ships[frigate].input.exit.unwrap_or(true));
+            let out = body.rot.rotate(m.out);
             Body {
-                pos: body.pos + body.rot.rotate(vec3(0.0, -FRIGATE.radius - 35.0, 40.0)),
-                vel: body.vel + body.forward() * 120.0,
-                rot: body.rot,
+                pos: body.pos + body.rot.rotate(m.at) + out * 26.0,
+                vel: body.vel + out * 130.0,
+                rot: body.rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), m.out.x * std::f32::consts::FRAC_PI_2),
                 ..Body::default()
             }
         } else {
@@ -1263,6 +1272,10 @@ impl World {
                 }
                 let local = |p: Vec3| f.body.rot.conjugate().rotate(p - f.body.pos);
                 let (from, to) = (local(pos - moved), local(pos));
+                // A player may fly into a hangar, see `change_ship`.
+                if me.human && !f.human && f.team == me.team && parts::in_hangar(f.team, to) {
+                    return None;
+                }
                 parts::touch(f.team, from, to, FIGHTER_SKIN).map(|t| (j, from + (to - from) * t))
             });
             if let Some((j, at)) = hit {
@@ -1384,11 +1397,16 @@ impl World {
         let (me, team) = (self.ships[i].body.pos, self.ships[i].team);
         let enemies = self.ships.iter().filter(|s| s.team != team && s.hull > 0.0);
         let far = guns::focus(unpack_dir(self.ships[i].input.gun), enemies.map(|s| (s.body.pos - me, s.class == Class::Frigate)));
+        let hand_far = self.ships[i].input.hand.map_or(0.0, |h| guns::focus(unpack_dir(h.dir), self.ships.iter().filter(|s| s.team != team && s.hull > 0.0).map(|s| (s.body.pos - me, s.class == Class::Frigate))));
         let ship = &mut self.ships[i];
         let (body, tick) = (ship.body, self.tick);
         guns.broken = parts::broken_guns(|p| ship.parts[p] > 0.0);
+        let there = ship.away.is_none();
+        guns.hand = ship.input.hand.filter(|_| ship.human && ship.input.stand).map(|h| Hand { fire: h.fire && there, ..h });
         guns.aim(&body, unpack_dir(ship.input.gun), far);
-        let salvo = if ship.input.fire && ship.away.is_none() { guns.shoot(tick) } else { 0 };
+        let mut salvo = if ship.input.fire && there { guns.shoot(tick) } else { 0 };
+        let (by_hand, round) = guns.work(&body, tick, hand_far);
+        salvo |= by_hand;
         if salvo != 0 {
             ship.volleys = (ship.volleys + 1) & 7;
             ship.salvo = salvo;
@@ -1396,6 +1414,10 @@ impl World {
         for gun in (0..HEAVY).filter(|g| salvo & 1 << g != 0) {
             let (from, dir) = guns.heavy_muzzle(gun, &body);
             self.add_shot(i, from, dir, SHELL_SPEED, SHELL_RANGE, SHELL_DAMAGE, true);
+        }
+
+        if let Some(r) = round {
+            self.add_shot(i, r.from, r.dir, SHOT_SPEED, FLAK_RANGE, FRIGATE.damage, true);
         }
 
         let (team, wanted) = (self.ships[i].team, self.ships[i].input.target);
@@ -1473,6 +1495,7 @@ fn net_state(s: &Ship) -> NetState {
         volleys: s.volleys,
         salvo: s.salvo,
         gun: s.input.gun,
+        hand: s.guns.hand,
         shield: level(s.shield, SHIELD, 15),
         fold: s.fold.map(|(to, at)| Fold::new(to, at)),
         zones: s.zones.map(|z| level(z, ZONE, PART_LEVELS)),
@@ -2039,7 +2062,7 @@ mod tests {
         w.ships[me].input.helm = true;
         w.ships[friendly].body.pos = w.ships[me].body.pos + vec3(0.0, 0.0, BOARD_RANGE + 500.0);
         assert_eq!(w.change_ship(me), me, "too far");
-        w.ships[friendly].body.pos = w.ships[me].body.pos + vec3(0.0, 0.0, 500.0);
+        w.ships[friendly].body.pos = w.ships[me].body.pos + vec3(0.0, 0.0, 300.0);
         let aboard = w.change_ship(me);
         assert!(aboard == friendly && w.ships[aboard].human && !w.ships[me].human);
         assert_eq!((w.squad(aboard), w.ships[aboard].kills), (squad, 5));
@@ -2062,6 +2085,62 @@ mod tests {
         assert_eq!(w.change_ship(out), out);
         w.tick += respawn_ticks(w.ships[out].class, 4);
         assert_eq!(w.change_ship(out), friendly);
+    }
+
+    #[test]
+    fn a_player_lands_in_a_hangar_and_takes_off_again() {
+        for (team, right) in [(Team::Blue, true), (Team::Blue, false), (Team::Red, true), (Team::Red, false)] {
+            let mut w = World::new(0, 2, 24, 3);
+            let me = w.take_ship(team).unwrap();
+            let home = (0..2).find(|&i| w.ships[i].team == team).unwrap();
+            let m = parts::mouth(team, right);
+            // Straight at the force field, and through it.
+            let frigate = w.ships[home].body;
+            let out = frigate.rot.rotate(m.out);
+            let rot = frigate.rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), -m.out.x * std::f32::consts::FRAC_PI_2);
+            let pos = frigate.pos + frigate.rot.rotate(m.at) + out * 40.0;
+            w.ships[me].body = Body { pos, rot, vel: frigate.vel - out * 90.0, ..Body::default() };
+            w.ships[me].input = Input { throttle: 128, ..Input::default() };
+            (0..TICK_RATE / 2).for_each(|_| w.step());
+            assert!(w.ships[me].hull > 0.0, "{team:?} {right}: crashed on the way in");
+            w.ships[me].input.helm = true;
+            let aboard = w.change_ship(me);
+            assert_eq!(aboard, home);
+            w.ships[aboard].input = Input { helm: false, exit: Some(right), ..Input::default() };
+            let new = w.change_ship(aboard);
+            let from = w.ships[aboard].body.rot.conjugate().rotate(w.ships[new].body.pos - w.ships[aboard].body.pos);
+            assert!(new != aboard && (from.x > 0.0) == right, "{from:?}");
+            w.ships[new].input = Input { throttle: 200, ..Input::default() };
+            (0..TICK_RATE * 2).for_each(|_| w.step());
+            assert!(w.ships[new].hull > 0.0, "{team:?} {right}: crashed on the way out");
+        }
+    }
+
+    #[test]
+    fn a_player_works_one_gun_and_the_crew_the_others() {
+        let mut w = World::new(0, 2, 0, 3);
+        w.ships[0].human = true;
+        w.ships[0].body = Body::default();
+        w.ships[1].body = Body { pos: vec3(300.0, 0.0, 3000.0), ..Body::default() };
+        for gun in [0u8, (HEAVY + 5) as u8] {
+            // Straight up, where the crew has nothing to shoot.
+            let up = crate::state::pack_dir(vec3(0.1, 1.0, 0.0));
+            let order = Input { helm: true, stand: true, hand: Some(Hand { gun, dir: up, fire: true }), ..Input::default() };
+            let mut mine = 0;
+            for _ in 0..TICK_RATE * 9 {
+                w.order(0, order);
+                let before = w.shots.len();
+                w.step();
+                mine += w.shots[before.min(w.shots.len())..].iter().filter(|s| s.vel.normalized_or(Vec3::FORWARD).y > 0.9).count();
+            }
+            println!("gun {gun}: {mine} shots, {} salvos", w.ships[0].volleys);
+            assert!(if gun == 0 { (1..=3).contains(&mine) } else { mine > 25 }, "{mine}");
+        }
+        assert!(w.ships[0].volleys > 0 && w.shots.iter().any(|s| s.vel.z > SHELL_SPEED * 0.8), "the crew stopped");
+        // At the helm, the captain says whom to shoot at, and the crew does it.
+        w.order(0, Input { helm: true, target: 1, ..Input::default() });
+        w.step();
+        assert!(w.ships[0].input.fire && w.ships[0].guns.hand.is_none() && w.ships[0].input.target == 1);
     }
 
     #[test]

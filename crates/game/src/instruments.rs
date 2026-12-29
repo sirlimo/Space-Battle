@@ -450,9 +450,9 @@ fn news(f: &Flight, me: &Shown) -> Option<Vec<(Color32, String)>> {
         out.push((c, if hunters.len() == 1 { "1 ennemi te vise".into() } else { format!("{} ennemis te visent", hunters.len()) }));
     }
     if !f.pilot.helm
-        && let Some(d) = f.battle.frigate_near()
+        && let Some(h) = f.battle.hangar_near()
     {
-        out.push((GREEN, format!("E : prendre la barre de la frégate ({})", metres(d))));
+        out.push((GREEN, format!("Hangar à {} : entre dedans", metres(h.far))));
     }
     (!out.is_empty()).then_some(out)
 }

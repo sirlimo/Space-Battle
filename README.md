@@ -47,14 +47,14 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
 
 ## Frégates
 
-**E** prend la barre d'une frégate alliée à moins de 1,5 km
-(`World::change_ship`), et **E maintenu** repart en chasseur. L'escouade suit et escorte la frégate.
+On monte à bord en volant dans un hangar d'une frégate alliée libre (`Battle::hangar_near`), et on repart en
+montant dans un chasseur du hangar (`World::change_ship`, `parts::mouth`). L'escouade suit et escorte la frégate.
 
 - **Q / D** virent, **R / Ctrl** montent et descendent, **Z / S** règlent les gaz
   (`Body::fly_frigate`).
 - La souris vise sans tourner le vaisseau ; **clic droit** zoome.
-- **Clic gauche** tire l'artillerie : quatre tourelles doubles, jusqu'à 5 km, 4 s de
-  rechargement. Elles tournent vers le viseur et chacune ne tire que si elle le peut :
+- **Clic gauche** désigne la cible principale. L'équipage tire l'artillerie (`ai::gunnery`) : quatre tourelles
+  doubles, jusqu'à 5 km, 4 s de rechargement. Elles tournent vers la cible et chacune ne tire que si elle le peut :
   elles sont toutes sur le dessus et ne voient pas sous la coque, celles d'un bord pas de l'autre
   côté, et aucune droit derrière. Autour du viseur, un arc par tourelle montre son état.
 - Douze canons antiaériens défendent la frégate seuls, par chargeurs entiers, jusqu'à
@@ -62,9 +62,22 @@ l'effet avec un joueur simulé ; ses réglages sont les constantes `BEND` et `FO
   portée d'une frégate ennemie (`guns::exposure`) ; il se fait oublier en s'éloignant. Ils se partagent les chasseurs
   proches : trois canons au plus sur le même, six sur la cible du capitaine.
 - **V** passe de la vue extérieure au pont de commandement, avec son équipage.
-- **E** se lève du siège d'amiral. On marche alors sur le pont (**Z Q S D**, **Maj** pour courir) et l'équipage
-  pilote et tire (`Input::stand`). **E** près du siège se rassoit, et près de la porte du fond repart en chasseur
-  (`walk.rs`).
+- **E** se lève du siège d'amiral, et l'équipage prend les commandes (`Input::stand`). On marche alors dans toute
+  la frégate (**Z Q S D**, **Maj** pour courir), et **E** utilise ce qui est à portée : siège, ascenseur, chasseur,
+  tourelle.
+
+### À bord
+
+`decks.rs` décrit le plan de chaque frégate : deux hangars, moteurs, trou noir, communications, radar, énergie,
+boucliers, gravité, atelier, munitions, couloirs et ascenseur, avec une échelle vers chaque canon. Il dit aussi où
+l'on peut marcher ; un test vérifie que tout se rejoint à pied. `mesh/rooms.rs` en tire les décors, `walk.rs` fait
+marcher le joueur et bouger l'ascenseur, `scene::add_rooms` anime portes, cabine et équipage. Les sept salles des
+systèmes sont encore des décors.
+
+Une tourelle tenue par un joueur (`guns::Hand`) tire là où pointent ses canons ; l'équipage garde les autres.
+
+Pour les tests : `--board` vole jusque dans un hangar, `AT=x,y,z` place alors le joueur ailleurs à bord, et
+`--model angle,hauteur,x,-9,équipe,z` montre une salle.
 
 **F9**, ou le menu Échap, active le mode dieu : invincible et ignoré par l'ordinateur (`Host::set_god`).
 Il est réservé à celui qui héberge ou joue seul.

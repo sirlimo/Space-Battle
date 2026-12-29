@@ -2,7 +2,7 @@
 
 use battle_core::math::{Rng, Vec3, vec3};
 use battle_core::guns::{FLAK_PIVOT, mounts};
-use battle_core::parts::Kind;
+use battle_core::parts::{Kind, mouth};
 use battle_core::sim::{Class, Team};
 use bytemuck::{Pod, Zeroable};
 
@@ -11,6 +11,7 @@ pub mod cockpit;
 pub mod displays;
 pub mod frigates;
 pub mod pieces;
+pub mod rooms;
 mod wreck;
 
 use wreck::{ALL, tag_of, wrecks};
@@ -38,6 +39,8 @@ enum Paint {
     Screen = 5,
     /// Shows a part of the sheet drawn by `instruments`: the colour says where.
     Display = 6,
+    /// A force field.
+    Field = 7,
 }
 
 /// The black hole that a fighter carries.
@@ -84,6 +87,91 @@ struct Builder {
     out: Vec<Vertex>,
     /// What is built next belongs to this part of the ship, see `wreck`.
     tag: u32,
+}
+
+/// Opens the hull in front of the hangars, and shows what is behind.
+fn hangars(b: &mut Builder, team: Team) {
+    for right in [false, true] {
+        let m = mouth(team, right);
+        let s = m.out.x;
+        let cut = |points: Vec<Vertex>, side: &dyn Fn(&Vertex) -> f32| -> (Vec<Vertex>, Vec<Vertex>) {
+            // What is on each side of a plane, the first where `side` is above 0.
+            let (mut over, mut under) = (Vec::new(), Vec::new());
+            for i in 0..points.len() {
+                let (a, c) = (points[i], points[(i + 1) % points.len()]);
+                let (da, dc) = (side(&a), side(&c));
+                if da >= 0.0 { over.push(a) } else { under.push(a) }
+                if (da >= 0.0) != (dc >= 0.0) {
+                    let t = da / (da - dc);
+                    let mut v = a;
+                    v.pos = std::array::from_fn(|k| a.pos[k] + (c.pos[k] - a.pos[k]) * t);
+                    over.push(v);
+                    under.push(v);
+                }
+            }
+            (over, under)
+        };
+        let mut out = Vec::with_capacity(b.out.len());
+        for t in b.out.chunks_exact(3) {
+            if t.iter().any(|v| v.pos[0] * s < 19.0) || t.iter().all(|v| v.pos[2] < m.z[0]) || t.iter().all(|v| v.pos[2] > m.z[1]) {
+                out.extend_from_slice(t);
+                continue;
+            }
+            let mut left = t.to_vec();
+            for plane in [
+                &(|v: &Vertex| m.z[0] - v.pos[2]) as &dyn Fn(&Vertex) -> f32,
+                &|v: &Vertex| v.pos[2] - m.z[1],
+                &|v: &Vertex| m.y[0] - v.pos[1],
+                &|v: &Vertex| v.pos[1] - m.y[1],
+            ] {
+                let (keep, rest) = cut(left, plane);
+                for i in 2..keep.len() {
+                    out.extend([keep[0], keep[i - 1], keep[i]]);
+                }
+                left = rest;
+                if left.len() < 3 {
+                    break;
+                }
+            }
+        }
+        b.out = out;
+        // The hull there may slant.
+        let wall = |z: f32| match team {
+            Team::Blue => frigate_size(z)[0],
+            Team::Red => m.at.x.abs() + (z - m.at.z) * 0.10,
+        };
+        let ([z0, z1], [y0, y1]) = (m.z, m.y);
+        let p = |deep: bool, y: f32, z: f32| vec3(s * if deep { 6.0 } else { wall(z) + 0.25 }, y, z);
+        let middle = vec3(s * 18.0, 0.0, (z0 + z1) * 0.5);
+        let mut face = |q: [Vec3; 4], color| {
+            // Seen from inside.
+            let c = (q[0] + q[2]) * 0.5;
+            b.quad(q, c + (c - middle), color, Paint::Plain);
+        };
+        const WALL: [f32; 3] = [0.42, 0.40, 0.36];
+        face([p(true, y0, z0), p(true, y0, z1), p(true, y1, z1), p(true, y1, z0)], WALL);
+        face([p(true, y0, z0), p(true, y0, z1), p(false, y0, z1), p(false, y0, z0)], DARK);
+        face([p(true, y1, z0), p(true, y1, z1), p(false, y1, z1), p(false, y1, z0)], WALL);
+        for z in [z0, z1] {
+            face([p(true, y0, z), p(true, y1, z), p(false, y1, z), p(false, y0, z)], WALL);
+        }
+        // Lamps along its ceiling and its back.
+        const WARM: [f32; 3] = [1.0, 0.86, 0.6];
+        for i in 0..4 {
+            let z = z0 + (z1 - z0) * (i as f32 + 0.5) / 4.0;
+            b.block(vec3(s * 16.0, y1 - 0.1, z), vec3(7.0, 0.1, 0.45), WARM, Paint::Light);
+            b.block(vec3(s * 6.2, 2.0, z), vec3(0.1, 0.35, 2.6), WARM, Paint::Light);
+        }
+        // The frame around the force field, and the field.
+        let q = [p(false, y0, z0), p(false, y0, z1), p(false, y1, z1), p(false, y1, z0)];
+        for i in 0..4 {
+            let (a, c) = (q[i], q[(i + 1) % 4]);
+            let (mid, half) = ((a + c) * 0.5, (c - a) * 0.5);
+            b.block(mid, vec3(0.5 + half.x.abs(), half.y.abs() + 0.45, half.z.abs() + 0.45), DARK, Paint::Plain);
+            b.block(mid + vec3(s * 0.55, 0.0, 0.0), vec3(0.12 + half.x.abs(), half.y.abs() + 0.12, half.z.abs() + 0.12), [0.3, 0.8, 1.0], Paint::Light);
+        }
+        b.quad(q, Vec3::ZERO, [0.25, 0.75, 1.0], Paint::Field);
+    }
 }
 
 impl Builder {
@@ -327,8 +415,9 @@ fn slim_hull() -> Vec<Vertex> {
     b.both_sides(|b, s| {
         // Flanks, with an engine at the back of each.
         let flank = |x: f32, w: f32, h: f32, z: f32| ring(s * x, -1.0, w, h, z, 8);
-        b.loft(&[flank(29.0, 5.0, 5.5, -128.0), flank(30.0, 7.0, 7.5, -108.0), flank(29.0, 6.0, 8.0, -66.0), flank(21.0, 3.0, 5.0, -34.0)], HULL, Paint::Plain);
-        b.block(vec3(s * 35.6, -1.0, -87.0), vec3(1.4, 1.8, 16.0), HULL, Paint::Team);
+        b.loft(&[flank(29.0, 5.0, 5.5, -128.0), flank(29.6, 6.2, 6.8, -116.0), flank(26.0, 3.6, 5.0, -106.5)], HULL, Paint::Plain);
+        // Over the way into the hangar.
+        b.block(vec3(s * 28.9, 8.6, -87.0), vec3(0.7, 0.9, 17.0), HULL, Paint::Team);
         // In the same order as the parts.
         let engine = |n: usize| tag_of(Class::Frigate, Team::Blue, Kind::Engine, if s > 0.0 { n } else { n + 1 });
         b.tag = engine(4);
@@ -377,6 +466,7 @@ fn slim_hull() -> Vec<Vertex> {
             b.block(at, half, HULL.map(|c| c * shade), Paint::Plain);
         }
     }
+    hangars(&mut b, Team::Blue);
     b.out
 }
 
@@ -525,7 +615,7 @@ mod tests {
             let tower = frigates::frigate(team).bridge.z;
             // Wide over the flanks, high over the tower, and thin under it.
             println!("side {:.0}, tower {:.0}, belly {:.0}", r(1.0, 0.0, -90.0), r(0.0, 1.0, tower), r(0.0, -1.0, tower));
-            assert!(r(1.0, 0.0, -90.0) > 36.0 && r(0.0, 1.0, tower) > 48.0 && r(0.0, -1.0, tower) < 28.0);
+            assert!(r(1.0, 0.0, -90.0) > 32.0 && r(0.0, 1.0, tower) > 48.0 && r(0.0, -1.0, tower) < 28.0);
             // Hardly any of the hull sticks out.
             let hull = &frigates::frigate(team).hull;
             let out = hull.iter().filter(|v| v.pos[1] < frigates::frigate(team).bridge.y + 5.0 && v.pos[0].hypot(v.pos[1]) > r(v.pos[0], v.pos[1], v.pos[2]) + 1.0).count();
