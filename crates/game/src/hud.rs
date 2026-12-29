@@ -491,61 +491,125 @@ fn grouped(ships: &[(u32, Team, Vec3)], from: Vec3, before: &HashMap<u32, u32>) 
     out
 }
 
-/// Who is around: a small frame on each ship nearby, and one on each group
-/// farther away.
+/// Frames only show this close to the sight, as a share of the screen's height.
+const FOCUS: f32 = 0.22;
+
+/// Where the player looks: at the sight, or straight ahead when they walk.
+fn focus(paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) -> Pos2 {
+    let area = paint.clip_rect();
+    let ahead = f.pilot.sight(me.rot) * if f.pilot.helm { SHELL_RANGE * 0.6 } else { 900.0 };
+    if f.walk.is_some() { area.center() } else { at(me.pos + ahead).unwrap_or(area.center()) }
+}
+
+/// The closest one, if any. The one shown so far stays unless another is clearly
+/// closer. Each is a number and a distance.
+fn closest(all: impl Iterator<Item = (u32, f32)>, current: Option<u32>) -> Option<u32> {
+    let cost = |(id, dist): (u32, f32)| if Some(id) == current { dist * 0.85 - 20.0 } else { dist };
+    all.min_by(|a, b| cost(*a).total_cmp(&cost(*b))).map(|a| a.0)
+}
+
+/// What is framed near the sight, so that the rest of the screen stays clear: the
+/// closest fighters, as a group from afar and one by one nearby, and apart from
+/// them the closest frigate. What is behind them has no frame.
 fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
     let area = paint.clip_rect();
     let scale = area.height() * 0.5 / (f.camera.fov * 0.5).tan();
+    let middle_of_view = focus(paint, f, me, at);
+    let memory = egui::Id::unique("groups");
+    let shown: [Option<u32>; 2] = ctx.data(|d| d.get_temp(memory.with("shown"))).unwrap_or_default();
+    // What is shown stays so a little farther from the sight.
+    let looked_at = |p: Vec3, half: f32, id: u32| {
+        let reach = FOCUS * area.height() * if shown.contains(&Some(id)) { 1.2 } else { 1.0 };
+        at(p).is_some_and(|p| area.contains(p) && p.distance(middle_of_view) - half < reach)
+    };
+    let half_of = |s: &Shown, dist: f32| {
+        let sp = s.state.class.specs();
+        ((sp.radius + sp.half_length) / dist.max(1.0) * scale).clamp(9.0, 200.0)
+    };
+    let fade = |id: u32, on: bool| ctx.animate_bool_with_time(memory.with((id, "on")), on, 0.15);
+
     let mut far = Vec::new();
+    let mut frigates = Vec::new();
     for (id, s) in f.battle.living() {
         if Some(id) == f.battle.my_id() || s.away {
             continue;
         }
         let dist = (s.pos - me.pos).length();
-        let big = s.state.class == Class::Frigate;
-        if !big && dist < MARKED * 1.2 {
+        if s.state.class == Class::Frigate {
+            frigates.push((id as u32, dist, s));
+        } else if dist < MARKED * 1.2 && !(dist < 150.0 && f.battle.squad().iter().flatten().any(|w| w.0 == id)) {
+            // Wingmen in formation need no frame.
             far.push((id as u32, s.state.team, s.pos));
         }
-        let light = near(dist, if big { MARKED_FRIGATE } else { ALONE });
-        // The target has its own, larger frame, and wingmen in formation need none.
-        let beside = dist < 150.0 && f.battle.squad().iter().flatten().any(|w| w.0 == id);
+    }
+
+    let seen = frigates.iter().filter(|(id, dist, s)| near(*dist, MARKED_FRIGATE) > 0.0 && looked_at(s.pos, half_of(s, *dist), *id));
+    let frigate = closest(seen.map(|(id, dist, _)| (*id, *dist)), shown[1]);
+    for (id, dist, s) in &frigates {
+        let light = near(*dist, MARKED_FRIGATE) * fade(*id, frigate == Some(*id));
+        // The target has its own, larger frame.
         if light > 0.0
-            && !beside
-            && id as u16 != f.target
+            && *id as u16 != f.target
             && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
         {
-            let sp = s.state.class.specs();
-            let half = ((sp.radius + sp.half_length) / dist.max(1.0) * scale).clamp(9.0, 200.0);
-            corners(paint, p, half, if big { 9.0 } else { 5.0 }, Stroke::new(1.5, side(me, s).gamma_multiply(light * 0.85)));
+            corners(paint, p, half_of(s, *dist), 9.0, Stroke::new(1.5, side(me, s).gamma_multiply(light * 0.9)));
         }
     }
-    let memory = egui::Id::unique("groups");
+
     let before: HashMap<u32, u32> = ctx.data(|d| d.get_temp(memory)).unwrap_or_default();
     let groups = grouped(&far, me.pos, &before);
-    for g in &groups {
-        let (first, team, lead) = far[g[0]];
-        let middle = g.iter().fold(Vec3::ZERO, |sum, &i| sum + (far[i].2 - lead)) * (1.0 / g.len() as f32);
-        let wide = g.iter().map(|&i| (far[i].2 - lead - middle).length()).fold(0.0, f32::max);
-        // Glides when someone joins or leaves.
-        let id = memory.with(first);
-        let glide = |k: u8, v: f32| ctx.animate_value_with_time(id.with(k), v, 0.35);
-        let middle = lead + vec3(glide(0, middle.x), glide(1, middle.y), glide(2, middle.z));
-        let wide = glide(3, wide) + 8.0;
-        let dist = (middle - me.pos).length();
-        let light = near(dist, MARKED) * (1.0 - near(dist, ALONE));
-        if light <= 0.0 || g.len() == 1 && first as u16 == f.target {
+    // Where each group is, and how large.
+    let spans: Vec<(Vec3, f32, f32)> = groups
+        .iter()
+        .map(|g| {
+            let (first, _, lead) = far[g[0]];
+            let middle = g.iter().fold(Vec3::ZERO, |sum, &i| sum + (far[i].2 - lead)) * (1.0 / g.len() as f32);
+            let wide = g.iter().map(|&i| (far[i].2 - lead - middle).length()).fold(0.0, f32::max);
+            // Glides when someone joins or leaves.
+            let glide = |k: u8, v: f32| ctx.animate_value_with_time(memory.with((first, k)), v, 0.35);
+            let middle = lead + vec3(glide(0, middle.x), glide(1, middle.y), glide(2, middle.z));
+            (middle, glide(3, wide) + 8.0, (middle - me.pos).length())
+        })
+        .collect();
+    let half = |wide: f32, dist: f32| (wide / dist.max(1.0) * scale).clamp(9.0, 90.0);
+    let seen = groups.iter().zip(&spans).filter(|(g, (middle, wide, dist))| {
+        let first = far[g[0]].0;
+        let one = |&i: &usize| looked_at(far[i].2, 9.0, first);
+        near(*dist, MARKED) > 0.0 && if *dist < ALONE { g.iter().any(one) } else { looked_at(*middle, half(*wide, *dist), first) }
+    });
+    let group = closest(seen.map(|(g, span)| (far[g[0]].0, span.2)), shown[0]);
+    for (g, &(middle, wide, dist)) in groups.iter().zip(&spans) {
+        let (first, team, _) = far[g[0]];
+        let light = near(dist, MARKED) * fade(first, group == Some(first)) * 0.9;
+        if light <= 0.0 {
             continue;
         }
-        let Some(p) = at(middle).filter(|p| area.contains(*p)) else { continue };
-        let c = if team == me.state.team { BLUE } else { RED }.gamma_multiply(light * 0.9);
-        let half = (wide / dist * scale).clamp(9.0, 90.0);
-        corners(paint, p, half, if g.len() > 1 { 8.0 } else { 5.0 }, Stroke::new(1.5, c));
-        if g.len() > 1 {
-            text(paint, p + vec2(half + 5.0, -half), Align2::LEFT_CENTER, 13.0, c, &format!("×{}", g.len()));
+        let c = if team == me.state.team { BLUE } else { RED };
+        let together = light * (1.0 - near(dist, ALONE));
+        if together > 0.0
+            && (g.len() > 1 || first as u16 != f.target)
+            && let Some(p) = at(middle).filter(|p| area.contains(*p))
+        {
+            let half = half(wide, dist);
+            let c = c.gamma_multiply(together);
+            corners(paint, p, half, if g.len() > 1 { 8.0 } else { 5.0 }, Stroke::new(1.5, c));
+            if g.len() > 1 {
+                text(paint, p + vec2(half + 5.0, -half), Align2::LEFT_CENTER, 13.0, c, &format!("×{}", g.len()));
+            }
+        }
+        let apart = light * near(dist, ALONE);
+        for &i in g.iter().filter(|&&i| apart > 0.0 && far[i].0 as u16 != f.target) {
+            if let Some(p) = at(far[i].2).filter(|p| area.contains(*p)) {
+                let half = (Class::Fighter.specs().radius / (far[i].2 - me.pos).length().max(1.0) * scale).clamp(9.0, 60.0);
+                corners(paint, p, half, 5.0, Stroke::new(1.5, c.gamma_multiply(apart)));
+            }
         }
     }
     let now: HashMap<u32, u32> = groups.iter().flat_map(|g| g.iter().map(|&i| (far[i].0, far[g[0]].0))).collect();
-    ctx.data_mut(|d| d.insert_temp(memory, now));
+    ctx.data_mut(|d| {
+        d.insert_temp(memory, now);
+        d.insert_temp(memory.with("shown"), [group, frigate]);
+    });
 }
 
 fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
@@ -565,6 +629,11 @@ fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3)
     if let Some(p) = at(t.pos).filter(|p| area.contains(*p)) {
         let sp = t.state.class.specs();
         let half = ((sp.radius + sp.half_length) / dist.max(1.0) * area.height()).clamp(14.0, 260.0);
+        // Away from the sight, only what the player locked keeps its frame.
+        let away = p.distance(focus(paint, f, me, at)) - half > FOCUS * 1.2 * area.height();
+        if away && !f.leader.locked(f.target) {
+            return;
+        }
         corners(paint, p, half, (half * 0.4).clamp(9.0, 22.0), Stroke::new(2.5, c));
         let shield = t.state.shield as f32 / 15.0;
         let what = if shield > 0.0 { format!("{}   bouclier {:.0} %", metres(dist), shield * 100.0) } else { format!("{}   coque {:.0} %", metres(dist), t.state.hull as f32 / 0.15) };
@@ -649,6 +718,16 @@ pub fn loss(kind: Kind, helm: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_closest_one_is_framed() {
+        let all = [(5, 900.0), (2, 400.0), (8, 380.0)];
+        assert_eq!(closest(all.into_iter(), None), Some(8));
+        // It does not go back and forth between two at the same distance.
+        assert_eq!(closest(all.into_iter(), Some(2)), Some(2));
+        assert_eq!(closest(all.into_iter(), Some(5)), Some(8));
+        assert_eq!(closest([].into_iter(), Some(5)), None);
+    }
 
     #[test]
     fn far_fighters_are_marked_by_groups() {

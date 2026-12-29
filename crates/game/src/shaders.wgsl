@@ -157,14 +157,8 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
     o.to_core = turn(s.rot, -pos);
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
-    o.color = select(color, s.tint.rgb, kind == 1.0 || kind == 2.0);
-    if s.tint.a > -0.5 && kind < 1.5 {
-        // Ships are painted in their team's colour: deep on its bands, lighter on
-        // the bare plates. What is dark stays dark.
-        let livery = s.tint.rgb * s.tint.rgb * 1.25 + 0.015;
-        let bright = max(color.r, max(color.g, color.b));
-        o.color = select(color * mix(0.06, 0.16, step(0.5, s.hull.z)) + livery * bright * 1.75, livery, kind == 1.0);
-    }
+    // Ships are painted later, see `livery`; people on board wear their team's colour.
+    o.color = select(color, s.tint.rgb, kind == 2.0 || (kind == 1.0 && s.tint.a < -0.5));
     o.local = pos;
     o.kind = kind;
     o.power = s.tint.a;
@@ -321,6 +315,132 @@ fn insides(i: ShipOut, heat: f32) -> vec3f {
     return c;
 }
 
+// Covers from 0 to 1 as `d` goes above 0, over the width of a pixel.
+fn cover(d: f32, pixel: f32) -> f32 { return clamp(d / pixel + 0.5, 0.0, 1.0); }
+
+// A stripe of this half width around d = 0.
+fn stripe(d: f32, half: f32, pixel: f32) -> f32 { return cover(half - abs(d), pixel); }
+
+// A saw blade between -1 and 1, for jagged edges.
+fn jag(x: f32) -> f32 { return abs(fract(x) - 0.5) * 4.0 - 1.0; }
+
+// Plates of the hull: how light this one is, its luck, and the gaps between them.
+fn plates(p: vec3f, n: vec3f, size: vec2f, pixel: f32) -> vec3f {
+    let a = abs(n);
+    var q = select(p.zy, p.zx, a.y > max(a.x, a.z));
+    q = select(q, p.xy, a.z > max(a.x, a.y));
+    q /= size;
+    q.x += 0.5 * f32(i32(floor(q.y)) & 1);
+    let luck = hash(vec3f(floor(q), floor(dot(a, vec3f(1.0, 2.0, 3.0)) + 0.5))).xy;
+    let e = min(fract(q), 1.0 - fract(q)) * size;
+    let gap = cover(size.y * 0.018 - min(e.x, e.y), pixel) * smoothstep(0.25, 0.08, pixel / size.y);
+    return vec3f(luck, gap);
+}
+
+// The colours of a ship. Both sides have several, but not in the same way: blue
+// on light plates with cyan lines, red on dark ones with amber lines.
+fn livery(i: ShipOut) -> vec3f {
+    let tint = clamp((i.lit - 0.25) / 0.75, vec3f(0.0), vec3f(1.0));
+    let blue = tint.b > tint.r;
+    let main = tint * tint * 1.25 + 0.012;
+    let deep = main * 0.30;
+    let plain = select(vec3f(0.060, 0.052, 0.056), vec3f(0.58, 0.66, 0.78), blue);
+    let dark = select(vec3f(0.018, 0.015, 0.017), vec3f(0.022, 0.032, 0.060), blue);
+    let accent = select(vec3f(1.0, 0.42, 0.04), vec3f(0.10, 0.80, 0.95), blue);
+    let bright = max(i.color.r, max(i.color.g, i.color.b));
+    let shade = clamp(bright / 0.5, 0.0, 1.25);
+    let p = i.local;
+    let n = normalize(i.bare);
+    let pixel = length(i.at) * 0.0011;
+    let ax = abs(p.x);
+    // Machinery, barrels and glass stay as they are.
+    let bare = bright < 0.2;
+    let frigate = i.hull.z > 0.5 && i.hull.z < 2.5;
+    let fighter = i.hull.z > 2.5 || (i.hull.z < 0.5 && i.hull.x > 0.5);
+    if bare { return i.color * mix(vec3f(1.0), main * 2.0, 0.35); }
+    if !frigate && !fighter { return mix(plain, main, 0.55) * shade; }
+
+    var c = plain;
+    if fighter {
+        let kind = u32(i.hull.x + 0.5) % 3u;
+        // Parallel to the front edge of the wings.
+        let sweep = p.z + ax * 0.72;
+        let wing = cover(ax - 1.35, pixel);
+        if kind == 1u {
+            // Broad bands across the wings, and a coloured nose and spine.
+            var body = max(cover(p.z - 4.1 + ax * 1.6, pixel), cover(0.42 - ax, pixel) * cover(p.y, pixel));
+            c = mix(c, main, body * (1.0 - wing));
+            c = mix(c, main, wing * max(cover(sweep + 0.4, pixel), stripe(sweep + 3.0, 0.75, pixel)));
+            c = mix(c, accent, wing * stripe(sweep + 1.35, 0.13, pixel));
+            c = mix(c, dark, cover(ax - 5.9, pixel));
+        } else if kind == 2u {
+            // Splinters.
+            let edge = p.z * 0.42 + jag(ax * 0.31 + p.z * 0.045) * 0.95;
+            c = mix(main, plain, stripe(edge + 0.75, 0.62, pixel));
+            c = mix(c, deep, cover(-(edge + 1.85), pixel));
+            c = mix(c, accent, stripe(edge - 0.02, 0.055, pixel));
+            c = mix(c, plain, cover(p.z - 6.3, pixel));
+        } else {
+            // Two long stripes, and wings split along their length.
+            c = main;
+            c = mix(c, plain, (1.0 - wing) * stripe(ax - 0.62, 0.22, pixel));
+            c = mix(c, plain, wing * cover(ax - 3.1 - (p.z + 4.8) * 0.16, pixel));
+            c = mix(c, deep, wing * cover(ax - 4.9 - (p.z + 4.8) * 0.16, pixel));
+            c = mix(c, accent, wing * stripe(ax - 3.1 - (p.z + 4.8) * 0.16, 0.09, pixel));
+            c = mix(c, accent, (1.0 - wing) * stripe(p.z - 5.2, 0.12, pixel));
+        }
+        // The fins carry the colour whatever the pattern.
+        let fin = cover(p.y - 1.0, pixel) * cover(ax - 1.25, pixel) * cover(-2.0 - p.z, pixel);
+        c = mix(c, mix(main, accent, stripe(p.y - 2.2, 0.14, pixel)), fin);
+        let q = plates(p, n, vec2f(1.7, 0.95), pixel);
+        c *= 0.86 + 0.22 * q.x;
+        return mix(c, dark, q.z * 0.55) * shade;
+    }
+
+    let q = plates(p, n, vec2f(13.0, 6.2), pixel);
+    let fine = plates(p + 3.0, n, vec2f(3.6, 1.9), pixel);
+    var lines = 0.0;
+    if i.hull.w > -165.0 {
+        // The slender one: a coloured bow cut in a chevron, bands around the arch
+        // and the engines, a dark keel.
+        let point = p.z - 62.0 - (13.0 - ax) * 1.5 + abs(p.y) * 0.8;
+        c = mix(c, main, cover(point, pixel));
+        lines = max(lines, stripe(point + 4.0, 0.9, pixel));
+        c = mix(c, main, stripe(point + 11.0, 3.2, pixel));
+        let arch = abs(p.z);
+        c = mix(c, main, cover(25.0 - arch, pixel) * cover(arch - 9.0, pixel));
+        lines = max(lines, stripe(arch - 26.2, 0.7, pixel));
+        let aft = -p.z - 66.0 + abs(p.y) * 1.1;
+        c = mix(c, main, cover(aft, pixel));
+        c = mix(c, plain, stripe(aft - 17.0, 3.0, pixel));
+        c = mix(c, deep, stripe(aft - 26.0, 4.0, pixel));
+        lines = max(lines, stripe(aft + 2.4, 0.7, pixel));
+        c = mix(c, dark * 2.0, cover(-p.y - 9.5, pixel));
+    } else {
+        // The fork: its prongs dipped in colour with jagged edges, slanted claw
+        // marks over the body, and a coloured tower.
+        let dip = p.z - 28.0 + jag(p.y * 0.085 + ax * 0.03) * 11.0;
+        c = mix(c, main, cover(dip, pixel));
+        lines = max(lines, stripe(dip + 3.2, 0.9, pixel));
+        c = mix(c, deep, cover(p.z - 104.0 + abs(p.y) * 1.5, pixel));
+        let claw = p.z + 74.0 + ax * 0.9 - p.y * 0.4;
+        for (var k = 0; k < 3; k++) {
+            c = mix(c, main, stripe(claw - f32(k) * 21.0 + 21.0, 6.8 - f32(k) * 1.4, pixel));
+        }
+        lines = max(lines, stripe(claw + 30.5, 0.8, pixel));
+        c = mix(c, main, cover(-128.0 - p.z + abs(p.y) * 0.5, pixel));
+    }
+    // The tower: a coloured collar.
+    if p.y > 29.0 { c = mix(plain, main, cover(p.y - 34.0, pixel) * cover(43.0 - p.y, pixel)); }
+    // Some plates were replaced, or belong to something else.
+    c = mix(c, plain * 0.72, step(0.93, q.y));
+    c = mix(c, deep, step(q.y, 0.05));
+    c *= 0.80 + 0.26 * q.x + 0.10 * (fine.x - 0.5);
+    c = mix(c, dark, max(q.z * 0.8, fine.z * 0.35));
+    c = mix(c, accent, lines);
+    return c * mix(0.75, 1.0, shade);
+}
+
 fn painted(i: ShipOut) -> vec4f {
     if i.power < -3.5 {
         return vec4f(cabin(i), nearness(i.at));
@@ -359,6 +479,7 @@ fn painted(i: ShipOut) -> vec4f {
     if i.kind == 3.0 && i.wrecked == 0.0 && hash(floor(i.local * 0.4)).x > worn * 1.3 * f32(i.hull.z > 0.5) {
         return vec4f(i.color * 2.2, nearness(i.at));
     }
+    let hue = livery(i);
     let n = normalize(i.normal);
     let eye = normalize(-i.at);
     let sun = max(dot(n, scene.sun.xyz), 0.0);
@@ -369,9 +490,9 @@ fn painted(i: ShipOut) -> vec4f {
     // Soot around the holes.
     let soot = smoothstep(-0.085, -0.003, hole) * 0.92;
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
-    let base = mix(mix(i.color, vec3f(0.02), max(burnt * 0.85, soot)), vec3f(0.06) * ash, i.wrecked * 0.45);
+    let base = mix(mix(hue, vec3f(0.02), max(burnt * 0.85, soot)), vec3f(0.06) * ash, i.wrecked * 0.45);
     var c = base * (vec3f(1.0, 0.94, 0.84) * sun * 2.4 + vec3f(0.10, 0.14, 0.24));
-    c += (vec3f(0.16, 0.15, 0.13) + i.color * 0.8) * gleam * (1.0 - max(burnt, i.wrecked));
+    c += (vec3f(0.16, 0.15, 0.13) + hue * 0.8) * gleam * (1.0 - max(burnt, i.wrecked));
     if i.wrecked > 0.0 {
         // Embers.
         let glow = smoothstep(0.66, 0.76, clouds(i.local * 0.9 + 7.0, 3));
@@ -379,8 +500,8 @@ fn painted(i: ShipOut) -> vec4f {
     }
     // Fighters are small and often in the shade: their colour still has to show.
     if i.hull.z < 0.5 || i.hull.z > 2.5 { c += base * base * 0.9 + base * 0.22; }
-    c += (vec3f(0.10, 0.15, 0.25) + i.color * 0.6) * rim * 0.25;
-    c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.8;
+    c += (vec3f(0.10, 0.15, 0.25) + hue * 0.6) * rim * 0.25;
+    c += vec3f(1.0, 0.6, 0.3) * i.state.y * 0.22;
     if i.state.z > 0.0 {
         // Lit by the matter around the hole.
         let d = length(i.to_core);

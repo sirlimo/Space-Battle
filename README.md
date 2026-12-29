@@ -240,10 +240,13 @@ sur le PC de l'hôte et les personnages à bord des vaisseaux.
 
 ## Repères, couleurs et collisions
 
-- Chacun voit son camp en bleu et l'autre en rouge, quelle que soit son équipe (`see_as` dans `scene.rs`). La
-  coque entière est teintée dans `ship_vertex` (`shaders.wgsl`).
-- Des cadres marquent les vaisseaux (`markers` dans `hud.rs`) : un par chasseur jusqu'à 900 m, un par groupe avec
-  son nombre jusqu'à 3,2 km, un par frégate jusqu'à 6,5 km. Depuis le pont, seulement à travers les vitres.
+- Chacun voit son camp en bleu et l'autre en rouge, quelle que soit son équipe (`see_as` dans `scene.rs`).
+- Les coques ont une livrée à plusieurs teintes, calculée par `livery` dans `shaders.wgsl` : bleu, plaques claires et
+  lignes cyan d'un côté ; rouge, plaques sombres et lignes ambre de l'autre. Les chasseurs ont trois motifs
+  (`pattern` dans `scene.rs`). `--model angle,hauteur,distance,0,2` à `7` les montre.
+- Des cadres marquent les vaisseaux, seulement près du viseur (`markers` et `FOCUS` dans `hud.rs`) : le groupe de
+  chasseurs le plus proche et, à part, la frégate la plus proche. Un cadre par chasseur jusqu'à 900 m, un par groupe
+  avec son nombre jusqu'à 3,2 km, frégates jusqu'à 6,5 km. Depuis le pont, seulement à travers les vitres.
 - Deux vaisseaux de même taille qui se touchent explosent (`collide` dans `sim.rs`). Un chasseur explose sur une
   frégate et l'abîme à peine. Les ailiers d'un joueur ne peuvent pas entrer en collision avec lui. Les pilotes de
   l'ordinateur s'évitent (`near_misses`, `elbow_room`, `give_way` dans `ai.rs`).

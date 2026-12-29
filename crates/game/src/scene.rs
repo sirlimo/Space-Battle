@@ -77,14 +77,20 @@ fn arr(v: Vec3, w: f32) -> [f32; 4] {
 /// A hull without a scratch.
 const WHOLE: [u8; ZONES] = [PART_LEVELS; ZONES];
 
-/// See `Ship::hull` in the shaders.
+/// See `Ship::hull` in the shaders. Fighters have one of three patterns of
+/// colours there, see `livery`.
 fn hull_state(class: Class, team: Team, zones: &[u8; ZONES], kind: f32) -> [f32; 4] {
     if class == Class::Fighter {
-        return [0.0, 0.0, if kind > 1.0 { 3.0 } else { 0.0 }, 0.0];
+        return [1.0, 0.0, if kind > 1.0 { 3.0 } else { 0.0 }, 0.0];
     }
     let pack = |side: &[u8]| side.iter().enumerate().fold(0, |all, (i, z)| all | (*z as u32) << (3 * i)) as f32;
     let (port, starboard) = zones.split_at(ZONES / 2);
     [pack(port), pack(starboard), kind, stern(team)]
+}
+
+/// The pattern of a fighter: those who fly together mostly have the same.
+fn pattern(id: usize) -> f32 {
+    1.0 + (id / 10 % 3) as f32
 }
 
 /// What the pilot does.
@@ -186,7 +192,12 @@ impl Scene {
         let zones = if stage >= 5.0 { std::array::from_fn(|i| ((i % SLICES) as f32 - (stage - 5.0) * 8.0).clamp(0.0, 7.0) as u8) } else { WHOLE };
         let stage = if stage >= 5.0 { 0.0 } else { stage };
         if team > 1.5 {
-            add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, 0.8, [0.0; 2], broken, &WHOLE);
+            // 2 to 4 for the patterns in blue, 5 to 7 in red.
+            let own = if team > 4.5 { Team::Red } else { Team::Blue };
+            add_ship(&mut frame, at, Quat::IDENTITY, Class::Fighter, own, 0.8, [0.0; 2], broken, &WHOLE);
+            if let Some(ship) = frame.world.fighters.last_mut() {
+                ship.hull[0] = 1.0 + (team - 2.0) % 3.0;
+            }
             add_damage(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, broken, Vec3::FORWARD * 100.0);
             add_core(&mut frame, at, Quat::IDENTITY, Class::Fighter, Team::Blue, self.seconds, stage, [0.0; 2], broken);
             return frame;
@@ -287,6 +298,9 @@ impl Scene {
             let hit = (1.0 - s.since_hit * 6.0).max(0.0);
             let at = s.pos - eye;
             add_ship(&mut frame, at, s.rot, s.state.class, s.state.team, power, [damage, hit], broken, &s.state.zones);
+            if let (Class::Fighter, Some(ship)) = (s.state.class, frame.world.fighters.last_mut()) {
+                ship.hull[0] = pattern(id);
+            }
             let aboard = own && self.helm && self.cockpit;
             if aboard {
                 let lost = parts(s.state.class, s.state.team).iter().enumerate().any(|(i, p)| p.kind == Kind::Bridge && broken & 1 << i != 0);
