@@ -6,12 +6,12 @@ use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Vec3, vec3};
 use crate::parts::Able;
 use crate::rules::Brief;
-use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, World};
+use crate::sim::{Body, Flight, Input, NO_TARGET, SQUAD, Squad, TICK_RATE, Task, Team, World};
 use crate::state::{ID_BITS, read_hand, read_place, write_hand, write_place};
 
 /// Two games can only play together if this is the same. Change it whenever
 /// packets change.
-pub const VERSION: &[u8] = b"space-battle/18";
+pub const VERSION: &[u8] = b"space-battle/19";
 
 /// States sent more than this many packets ago can no longer be a reference.
 pub const HISTORY: u32 = 128;
@@ -58,6 +58,8 @@ impl ClientPacket {
                 w.write(v as u8 as u32, 8);
             }
             w.flag(i.warp);
+            w.flag(i.side.is_some());
+            i.side.into_iter().for_each(|t| w.flag(t == Team::Red));
             w.flag(i.helm);
             w.flag(i.exit.is_some());
             i.exit.into_iter().for_each(|right| w.flag(right));
@@ -96,6 +98,7 @@ impl ClientPacket {
                 ..Input::default()
             };
             input.warp = r.flag()?;
+            input.side = if r.flag()? { Some(if r.flag()? { Team::Red } else { Team::Blue }) } else { None };
             input.helm = r.flag()?;
             input.exit = if r.flag()? { Some(r.flag()?) } else { None };
             if input.helm {

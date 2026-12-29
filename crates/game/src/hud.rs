@@ -24,6 +24,8 @@ use crate::walk::{Near, STOPS, Walker};
 #[derive(Default)]
 pub struct Menu {
     pub code: String,
+    /// The team to join a friend's battle in; the host's computer balances them if None.
+    side: Option<Team>,
     pub message: Option<String>,
     show_options: bool,
     /// The battle being created.
@@ -46,7 +48,8 @@ enum New {
 pub enum Choice {
     Alone,
     Host,
-    Join(String),
+    /// With a code, in this team unless the host decides.
+    Join(String, Option<Team>),
     Quit,
 }
 
@@ -100,6 +103,8 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
     panel(ctx, "menu", 460.0, |ui| {
         if menu.show_options {
             ui.scope(|ui| options(ui, settings));
+            ui.add_space(4.0);
+            ui.scope(commands);
             if ui.button("Retour").clicked() {
                 menu.show_options = false;
             }
@@ -119,8 +124,14 @@ pub fn menu(ctx: &egui::Context, menu: &mut Menu, settings: &mut Settings) -> Op
         ui.separator();
         ui.label("Rejoindre un ami : colle ici le code qu'il t'a envoyé (Ctrl+V)");
         ui.text_edit_singleline(&mut menu.code);
+        ui.horizontal(|ui| {
+            ui.label("Ton camp :");
+            for (side, name) in [(None, "Équilibré"), (Some(Team::Blue), "Bleus"), (Some(Team::Red), "Rouges")] {
+                ui.selectable_value(&mut menu.side, side, name);
+            }
+        });
         if ui.add_enabled(!menu.code.trim().is_empty(), egui::Button::new("Rejoindre")).clicked() {
-            choice = Some(Choice::Join(menu.code.clone()));
+            choice = Some(Choice::Join(menu.code.clone(), menu.side));
         }
         ui.separator();
         if ui.button("Options et commandes").clicked() {
@@ -138,7 +149,9 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
     ui.checkbox(&mut s.help, "Aide à la visée : les tirs vont vers la cible proche du viseur");
     ui.checkbox(&mut s.invert, "Inverser haut et bas");
-    ui.add_space(4.0);
+}
+
+fn commands(ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing.y = 0.0;
     for (key, what) in [
         ("Clic gauche", "tirer ; sur la passerelle : désigner la cible"),
@@ -181,35 +194,47 @@ pub enum Pause {
     Resume,
     /// Another battle with the same rules.
     Again,
+    /// To the other team.
+    Switch,
     Leave,
 }
 
-pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>, god: &mut bool) -> Option<Pause> {
+pub fn pause(ctx: &egui::Context, settings: &mut Settings, code: Option<&str>, players: Option<u32>, team: Team, god: &mut bool) -> Option<Pause> {
     let mut out = None;
-    panel(ctx, "pause", 460.0, |ui| {
+    panel(ctx, "pause", 960.0, |ui| {
         ui.label(RichText::new("PAUSE").size(28.0).strong());
         ui.label(RichText::new("La bataille continue pendant ce temps.").color(SOFT));
-        if let Some(code) = code {
-            ui.label("Code à envoyer à tes amis :");
-            ui.label(RichText::new(code).monospace().size(11.0).color(BLUE));
-            if ui.button("Copier le code").clicked() {
-                ctx.copy_text(code.to_owned());
-            }
-            ui.label(format!("Joueurs dans la partie : {}", players.unwrap_or(1)));
-        }
-        if ui.button("Reprendre").clicked() {
-            out = Some(Pause::Resume);
-        }
-        if players.is_some() {
-            ui.checkbox(god, "Mode dieu : invincible, et l'ordinateur t'ignore (F9)");
-        }
-        if players.is_some() && ui.button("Recommencer la bataille").clicked() {
-            out = Some(Pause::Again);
-        }
-        ui.scope(|ui| options(ui, settings));
-        if ui.button("Quitter la partie").clicked() {
-            out = Some(Pause::Leave);
-        }
+        // Side by side, for small screens.
+        ui.columns(2, |c| {
+            c[0].vertical_centered_justified(|ui| {
+                if let Some(code) = code {
+                    ui.label("Code à envoyer à tes amis :");
+                    ui.label(RichText::new(code).monospace().size(11.0).color(BLUE));
+                    if ui.button("Copier le code").clicked() {
+                        ctx.copy_text(code.to_owned());
+                    }
+                    ui.label(format!("Joueurs dans la partie : {}", players.unwrap_or(1)));
+                }
+                if ui.button("Reprendre").clicked() {
+                    out = Some(Pause::Resume);
+                }
+                if ui.button(if team == Team::Blue { "Passer chez les rouges" } else { "Passer chez les bleus" }).clicked() {
+                    out = Some(Pause::Switch);
+                }
+                if players.is_some() {
+                    ui.checkbox(god, "Mode dieu : invincible, et l'ordinateur t'ignore (F9)");
+                }
+                if players.is_some() && ui.button("Recommencer la bataille").clicked() {
+                    out = Some(Pause::Again);
+                }
+                if ui.button("Quitter la partie").clicked() {
+                    out = Some(Pause::Leave);
+                }
+            });
+            options(&mut c[1], settings);
+            c[1].add_space(4.0);
+            commands(&mut c[1]);
+        });
     });
     out
 }
@@ -503,9 +528,9 @@ fn corners(paint: &Painter, p: Pos2, half: f32, long: f32, stroke: Stroke) {
     }
 }
 
-/// Red on enemies, blue on friends.
-fn side(me: &Shown, s: &Shown) -> Color32 {
-    if s.state.team == me.state.team { BLUE } else { RED }
+/// The markers of a team have its colour, like its ships.
+fn side(team: Team) -> Color32 {
+    if team == Team::Blue { BLUE } else { RED }
 }
 
 /// Sorts fighters into groups. `ships` are their number, team and place, and
@@ -593,7 +618,7 @@ fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &im
             && *id as u16 != f.target
             && let Some(p) = at(s.pos).filter(|p| area.contains(*p))
         {
-            corners(paint, p, half_of(s, *dist), 9.0, Stroke::new(1.5, side(me, s).gamma_multiply(light * 0.9)));
+            corners(paint, p, half_of(s, *dist), 9.0, Stroke::new(1.5, side(s.state.team).gamma_multiply(light * 0.9)));
         }
     }
 
@@ -625,7 +650,7 @@ fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &im
         if light <= 0.0 {
             continue;
         }
-        let c = if team == me.state.team { BLUE } else { RED };
+        let c = side(team);
         let together = light * (1.0 - near(dist, ALONE));
         if together > 0.0
             && (g.len() > 1 || first as u16 != f.target)
@@ -655,7 +680,7 @@ fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &im
 
 fn target(paint: &Painter, f: &Flight, me: &Shown, t: &Shown, at: &impl Fn(Vec3) -> Option<Pos2>) {
     let area = paint.clip_rect();
-    let c = side(me, t);
+    let c = side(t.state.team);
     let dist = (t.pos - me.pos).length();
     let small = f.gun.is_some_and(|g| g >= HEAVY);
     let speed = if f.pilot.helm && !small { SHELL_SPEED } else { SHOT_SPEED };

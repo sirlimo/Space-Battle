@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use battle_core::ai::{Brain, lead};
 use battle_core::math::Vec3;
 use battle_core::parts::Kind;
-use battle_core::sim::{Body, Class, FOLD_REACH, Input, NO_TARGET, SHOT_SPEED, TICK_RATE};
+use battle_core::sim::{Body, Class, FOLD_REACH, Input, NO_TARGET, SHOT_SPEED, TICK_RATE, Team};
 use battle_core::guns::Hand;
 use battle_core::state::{pack_dir, pack_place};
 use session::host::{self, Host};
@@ -63,7 +63,8 @@ struct Arguments {
 enum Start {
     Alone,
     Host,
-    Join(String),
+    /// With a code, in this team unless the host decides.
+    Join(String, Option<Team>),
 }
 
 fn arguments() -> Arguments {
@@ -73,7 +74,7 @@ fn arguments() -> Arguments {
         match a.as_str() {
             "--solo" => out.start = Some(Start::Alone),
             "--host" => out.start = Some(Start::Host),
-            "--join" => out.start = args.next().map(Start::Join),
+            "--join" => out.start = args.next().map(|code| Start::Join(code, None)),
             "--model" => {
                 let list = args.next().unwrap_or_default();
                 let mut numbers = list.split(',').filter_map(|n| n.parse().ok());
@@ -105,6 +106,11 @@ struct Controls {
     /// in a fighter instead.
     helm: bool,
     waited: f32,
+    /// The team they ask for, and for how long they have been in the other.
+    side: Option<Team>,
+    astray: f32,
+    /// The team they are in.
+    team: Option<Team>,
     pilot: Pilot,
     /// The ship flown, and which of its lives.
     ship: Option<(usize, u8)>,
@@ -151,6 +157,9 @@ impl Controls {
             target: NO_TARGET,
             helm: false,
             waited: 0.0,
+            side: None,
+            astray: 0.0,
+            team: None,
             pilot: Pilot::new(),
             ship: None,
             leader: Leader::new(),
@@ -210,9 +219,10 @@ fn main() {
 impl App {
     fn start(&mut self, start: Start) {
         self.menu.message = None;
+        let side = if let Start::Join(_, side) = &start { *side } else { None };
         match self.open(start) {
             Ok(game) => {
-                self.controls = Controls::new();
+                self.controls = Controls { side, ..Controls::new() };
                 self.scene = Scene::new();
                 self.game = Some(game);
             }
@@ -224,7 +234,7 @@ impl App {
         let game = |link: Box<dyn GuestLink>, host, code| Game { battle: Battle::new(link), host, code, paused: false, age: 0.0, god: false };
         let (mut links, mut code): (Vec<Box<dyn HostLink>>, _) = (Vec::new(), None);
         match start {
-            Start::Join(text) => {
+            Start::Join(text, _) => {
                 let code = Code::parse(&text).ok_or("Ce code n'est pas valable. Copie-le en entier.")?;
                 return Ok(game(Box::new(InternetGuest::join(code)?), None, None));
             }
@@ -244,6 +254,7 @@ impl App {
             rules: self.settings.rules.sound(),
             max_players: self.settings.players as usize,
             cooperative: self.settings.cooperative,
+            side: self.settings.side,
             seed: std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs()),
         };
         Ok(game(Box::new(own), Some(Host::start(battle, links)), code))
@@ -290,6 +301,20 @@ impl App {
                 c.leader.say("Bienvenue à bord");
             }
         }
+        if c.team != Some(me.state.team) {
+            // They start in a fighter there.
+            if c.team.replace(me.state.team).is_some() {
+                c.helm = false;
+                c.leader.release_all();
+                c.leader.say(if me.state.team == Team::Blue { "Tu combats avec les bleus" } else { "Tu combats avec les rouges" });
+            }
+        }
+        c.astray = if me.state.alive() && c.side.is_some_and(|s| s != me.state.team) { c.astray + dt } else { 0.0 };
+        if c.astray > 3.0 {
+            c.side = None;
+            c.leader.say("L'hôte a réuni tous les joueurs dans son camp");
+        }
+        let side = c.side;
         if aboard && !me.state.alive() && c.waited == 0.0 {
             // Once destroyed, they start again in a fighter unless they ask.
             (c.helm, c.waited) = (false, 1.0);
@@ -354,12 +379,12 @@ impl App {
         let (warp, fold) = (c.rush.is_some(), c.fold.map(|f| f.0));
         if self.arguments.autopilot {
             let flown = autopilot(&game.battle, c, (game.age * TICK_RATE as f32) as u32);
-            return Input { squad, helm: c.helm, warp, fold, ..flown };
+            return Input { squad, side, helm: c.helm, warp, fold, ..flown };
         }
         if c.walk.is_some() {
             let fire = c.keys.fire && !game.paused;
             let hand = c.gun.map(|gun| Hand { gun: gun as u8, dir: pack_dir(c.pilot.look.rotate(Vec3::FORWARD)), fire });
-            return Input { target, squad, helm: c.helm, stand: true, hand, exit: c.exit, ..Input::default() };
+            return Input { target, squad, side, helm: c.helm, stand: true, hand, exit: c.exit, ..Input::default() };
         }
         let near = game.battle.alive_target(target).filter(|t| {
             self.settings.help && (t.pos - me.pos).length() < me.state.class.specs().range
@@ -375,7 +400,7 @@ impl App {
         let keys = if game.paused { Keys::default() } else { c.keys };
         let keys = if self.arguments.board && !aboard && c.exit.is_none() { to_a_hangar(&game.battle, c) } else { keys };
         let flown = if aboard { c.pilot.steer(dt, me.rot, &keys) } else { c.pilot.fly(dt, me.rot, &keys, lead) };
-        Input { target, squad, helm: c.helm, warp, fold, ..flown }
+        Input { target, squad, side, helm: c.helm, warp, fold, ..flown }
     }
 
     fn mouse(&mut self, dx: f32, dy: f32) {
@@ -647,7 +672,7 @@ impl App {
 
         let Some(screen) = &mut self.screen else { return };
         let raw = screen.input.take_egui_input(&screen.window);
-        let (mut choice, mut leave, mut resume) = (None, false, false);
+        let (mut choice, mut leave, mut resume, mut switch) = (None, false, false, false);
         let mut sheet = Vec::new();
         let (menu, settings, controls, scene) = (&mut self.menu, &mut self.settings, &self.controls, &self.scene);
         let game = &mut self.game;
@@ -658,9 +683,6 @@ impl App {
                 None => choice = hud::menu(ctx, menu, settings),
                 Some(g) if g.battle.me().is_none() => leave = hud::waiting(ctx),
                 Some(g) => {
-                    if let Some(me) = g.battle.me() {
-                        scene::see_as(me.state.team);
-                    }
                     let flight = Flight {
                         battle: &g.battle,
                         camera: &scene.camera,
@@ -679,7 +701,7 @@ impl App {
                     hud::flight(ctx, &flight);
                     sheet = instruments::draw(ctx, &flight);
                     if g.paused {
-                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), &mut g.god) {
+                        match hud::pause(ctx, settings, g.code.as_deref(), g.host.as_ref().map(Host::players), controls.team.unwrap_or(Team::Blue), &mut g.god) {
                             Some(Pause::Resume) => resume = true,
                             Some(Pause::Again) => {
                                 if let Some(h) = &g.host {
@@ -687,6 +709,7 @@ impl App {
                                 }
                                 resume = true;
                             }
+                            Some(Pause::Switch) => (switch, resume) = (true, true),
                             Some(Pause::Leave) => leave = true,
                             None => {}
                         }
@@ -706,6 +729,10 @@ impl App {
         if leave {
             self.game = None;
         }
+        if switch {
+            let c = &mut self.controls;
+            c.side = c.team.map(|t| if t == Team::Blue { Team::Red } else { Team::Blue });
+        }
         if resume && let Some(g) = &mut self.game {
             g.paused = false;
         }
@@ -718,7 +745,7 @@ impl App {
                     g.paused = true;
                 }
             }
-            Some(Choice::Join(code)) => self.start(Start::Join(code)),
+            Some(Choice::Join(code, side)) => self.start(Start::Join(code, side)),
             Some(Choice::Quit) => event_loop.exit(),
             None => {}
         }

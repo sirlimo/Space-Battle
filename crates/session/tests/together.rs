@@ -10,7 +10,7 @@ use session::link::{GuestLink, Status, memory};
 
 fn small() -> Settings {
     let fleet = Fleet { fighters: 20, frigates: 1, skill: Skill::Regular };
-    Settings { rules: Rules { fleets: [fleet; 2], ..Rules::default() }, max_players: 2, cooperative: true, seed: 1 }
+    Settings { rules: Rules { fleets: [fleet; 2], ..Rules::default() }, max_players: 2, cooperative: true, side: Team::Blue, seed: 1 }
 }
 
 /// Flies straight at full speed until the time is up or the link is lost.
@@ -101,4 +101,37 @@ fn bad_codes_are_refused() {
     for text in ["", "hello", "@127.0.0.1:1", "abcd@nowhere"] {
         assert!(Code::parse(text).is_none(), "{text}");
     }
+}
+
+/// The team of each player after the host's asks for one, then the friend.
+fn sides(settings: Settings, asked: [Option<Team>; 2]) -> [Team; 2] {
+    let ((a, mut own), (b, mut friend)) = (memory(), memory());
+    let _host = Host::start(settings, vec![Box::new(a), Box::new(b)]);
+    let mut views = [ClientView::default(), ClientView::default()];
+    for _ in 0..90 {
+        for (view, (link, side)) in views.iter_mut().zip([(&mut own as &mut dyn GuestLink, asked[0]), (&mut friend, asked[1])]) {
+            link.poll().iter().for_each(|p| view.receive(p).expect("readable packet"));
+            view.input(Input { throttle: 255, side, ..Input::default() });
+            link.send(view.build());
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    views.map(|v| {
+        let (_, s) = v.known(v.own().unwrap().ship as usize).unwrap();
+        assert!(s.pilot == Pilot::Human);
+        s.team
+    })
+}
+
+#[test]
+fn players_choose_their_side() {
+    use Team::{Blue, Red};
+    let red = Settings { side: Red, ..small() };
+    assert_eq!(sides(red, [None, None]), [Red, Red]);
+    // Together, the friend follows the host.
+    assert_eq!(sides(red, [Some(Blue), Some(Red)]), [Blue, Blue]);
+    let apart = Settings { cooperative: false, ..red };
+    assert_eq!(sides(apart, [None, None]), [Red, Blue]);
+    assert_eq!(sides(apart, [None, Some(Red)]), [Red, Red]);
+    assert_eq!(sides(apart, [Some(Blue), Some(Red)]), [Blue, Red]);
 }

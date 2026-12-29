@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use battle_core::rules::{Rules, Skill};
+use battle_core::sim::Team;
 
 #[derive(Clone, PartialEq)]
 pub struct Settings {
@@ -15,12 +16,14 @@ pub struct Settings {
     /// Of the last battle created.
     pub rules: Rules,
     pub cooperative: bool,
+    /// Where the player starts.
+    pub side: Team,
     pub players: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { volume: 0.6, sensitivity: 1.0, invert: false, help: true, cockpit: false, rules: Rules::battle(), cooperative: true, players: 40 }
+        Settings { volume: 0.6, sensitivity: 1.0, invert: false, help: true, cockpit: false, rules: Rules::battle(), cooperative: true, side: Team::Blue, players: 40 }
     }
 }
 
@@ -46,6 +49,7 @@ impl Settings {
                 ("cockpit", Some(n)) => s.cockpit = n != 0.0,
                 ("players", Some(n)) => s.players = n.clamp(2.0, 40.0) as u32,
                 ("cooperative", Some(n)) => s.cooperative = n != 0.0,
+                ("red_side", Some(n)) => s.side = if n != 0.0 { Team::Red } else { Team::Blue },
                 (name, Some(n)) => set_rule(&mut s.rules, name, n),
                 _ => {}
             }
@@ -62,6 +66,7 @@ impl Settings {
             ("help", self.help as u8 as f32),
             ("cockpit", self.cockpit as u8 as f32),
             ("cooperative", self.cooperative as u8 as f32),
+            ("red_side", (self.side == Team::Red) as u8 as f32),
             ("players", self.players as f32),
         ];
         own.into_iter().chain(rules_by_name(&self.rules)).map(|(name, n)| format!("{name}={n}\n")).collect()
@@ -138,7 +143,7 @@ mod tests {
     fn settings_survive_a_round_trip_and_nonsense() {
         let mut rules = Rules { squad: 2, minutes: 45, waves: 2, delay: 9, friendly_fire: true, damage: 1.5, shield: 0.0, hull: 0.7, jumps: false, ..Rules::total_war() };
         rules.fleets[1] = battle_core::rules::Fleet { fighters: 33, frigates: 0, skill: Skill::Ace };
-        let s = Settings { volume: 0.25, sensitivity: 1.5, invert: true, help: false, cockpit: true, rules, cooperative: false, players: 12 };
+        let s = Settings { volume: 0.25, sensitivity: 1.5, invert: true, help: false, cockpit: true, rules, cooperative: false, side: Team::Red, players: 12 };
         assert!(Settings::parse(&s.text()) == s);
         let odd = Settings::parse("volume=NaN\nred_fighters=-4\nblue_fighters=9999\n???\nsensitivity=99");
         assert!(odd.volume == 0.6 && odd.rules.fleets.map(|f| f.fighters) == [350, 0] && odd.sensitivity == 3.0);

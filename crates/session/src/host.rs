@@ -20,6 +20,8 @@ pub struct Settings {
     pub max_players: usize,
     /// Everyone on the same side, against the computer.
     pub cooperative: bool,
+    /// Where the host's own player starts.
+    pub side: Team,
     pub seed: u64,
 }
 
@@ -28,6 +30,8 @@ struct Player {
     replicator: Replicator,
     inputs: InputQueue,
     ticks_per_send: u32,
+    /// They have just changed sides, and may still ask for the frigate they had.
+    moved: bool,
 }
 
 /// Dropping it ends the battle for everyone.
@@ -93,7 +97,7 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
                 match event {
                     HostEvent::Joined(peer) => {
                         let ship = (players.len() < settings.max_players)
-                            .then(|| world.take_ship(team_for_newcomer(&world, settings.cooperative)))
+                            .then(|| world.take_ship(team_for_newcomer(&world, &settings, host_team(&world, &players))))
                             .flatten();
                         let Some(ship) = ship else {
                             link.refuse(peer);
@@ -105,6 +109,7 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
                             replicator: Replicator::new(pace.max_bytes, pace.ticks_per_send),
                             inputs: InputQueue::default(),
                             ticks_per_send: pace.ticks_per_send,
+                            moved: false,
                         });
                     }
                     HostEvent::Packet(peer, bytes) => {
@@ -135,9 +140,19 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
         }
 
         world.ships.iter_mut().for_each(|s| s.god = false);
+        let leader = host_team(&world, &players);
         for ((link, _), p) in &mut players {
-            let input = p.inputs.take();
+            let mut input = p.inputs.take();
+            p.moved &= input.helm;
+            input.helm &= !p.moved;
+            // Together, the others follow the host.
+            let side = if settings.cooperative && *link != 0 { leader } else { input.side };
             world.order(p.ship, input);
+            if let Some(team) = side {
+                let old = p.ship;
+                p.ship = world.change_side(old, team);
+                p.moved |= p.ship != old;
+            }
             p.ship = world.change_ship(p.ship);
             // The first link is the host's own.
             world.ships[p.ship].god = *link == 0 && god.load(Ordering::Relaxed);
@@ -153,7 +168,18 @@ fn run(settings: Settings, mut links: Vec<Box<dyn HostLink>>, stop: &AtomicBool,
     }
 }
 
-fn team_for_newcomer(world: &World, cooperative: bool) -> Team {
+/// The team of the host's own player, on the first link.
+fn host_team(world: &World, players: &HashMap<(usize, PeerId), Player>) -> Option<Team> {
+    players.iter().find(|((link, _), _)| *link == 0).map(|(_, p)| world.ships[p.ship].team)
+}
+
+/// The others can ask for the other team later, see `Input::side`.
+fn team_for_newcomer(world: &World, settings: &Settings, host: Option<Team>) -> Team {
     let humans = |team| world.ships.iter().filter(|s| s.human && s.team == team).count();
-    if cooperative || humans(Team::Blue) <= humans(Team::Red) { Team::Blue } else { Team::Red }
+    match host {
+        None => settings.side,
+        Some(team) if settings.cooperative => team,
+        _ if humans(Team::Blue) <= humans(Team::Red) => Team::Blue,
+        _ => Team::Red,
+    }
 }

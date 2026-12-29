@@ -1,7 +1,7 @@
 //! The screen where a new battle is created.
 
 use battle_core::rules::{ENDLESS, MOST_FIGHTERS, MOST_FRIGATES, Rules, Skill};
-use battle_core::sim::SQUAD;
+use battle_core::sim::{SQUAD, Team};
 use egui::{Color32, RichText, Slider, Ui, vec2};
 
 use crate::settings::Settings;
@@ -51,10 +51,22 @@ pub fn draw(ui: &mut Ui, s: &mut Settings, host: bool) -> Option<Done> {
     ui.label(RichText::new(chosen.map_or("Tes propres réglages. Ils seront gardés pour la prochaine fois.", |i| presets()[i].1)).color(SOFT));
     ui.separator();
 
-    let r = &mut s.rules;
+    ui.allocate_ui_with_layout(vec2(600.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_height(32.0);
+        ui.label(RichText::new("Ton camp").size(18.0).strong().color(TITLE));
+        ui.add_space(12.0);
+        for (team, name, color) in [(Team::Blue, "Bleus", TITLE), (Team::Red, "Rouges", FOE)] {
+            let text = RichText::new(name).size(18.0).strong();
+            let text = if s.side == team { text.color(Color32::WHITE) } else { text.color(color) };
+            if ui.add_sized([130.0, 32.0], egui::Button::selectable(s.side == team, text)).clicked() {
+                s.side = team;
+            }
+        }
+    });
+    let (r, side) = (&mut s.rules, s.side);
     ui.columns(2, |c| {
         c.iter_mut().for_each(compact);
-        fleets(&mut c[0], r);
+        fleets(&mut c[0], r, side);
         field(&mut c[0], r);
         ending(&mut c[1], r);
         fight(&mut c[1], r);
@@ -64,7 +76,7 @@ pub fn draw(ui: &mut Ui, s: &mut Settings, host: bool) -> Option<Done> {
         ui.columns(2, |c| {
             c.iter_mut().for_each(compact);
             line(&mut c[0], "Joueurs au maximum", |ui| ui.add(Slider::new(&mut s.players, 2..=40)));
-            c[1].checkbox(&mut s.cooperative, "Tous les joueurs dans la même équipe");
+            c[1].checkbox(&mut s.cooperative, "Tous les joueurs dans ton camp");
         });
     }
     let total: u32 = s.rules.fleets.iter().map(|f| f.fighters + f.frigates).sum();
@@ -123,12 +135,12 @@ fn pick<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, wide: f32, al
     });
 }
 
-fn fleets(ui: &mut Ui, r: &mut Rules) {
+fn fleets(ui: &mut Ui, r: &mut Rules, side: Team) {
     title(ui, "Flottes");
     egui::Grid::new("fleets").num_columns(3).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         ui.label("");
-        ui.label(RichText::new("Bleus (toi)").color(TITLE));
-        ui.label(RichText::new("Rouges").color(FOE));
+        ui.label(RichText::new(if side == Team::Blue { "Bleus (toi)" } else { "Bleus" }).color(TITLE));
+        ui.label(RichText::new(if side == Team::Red { "Rouges (toi)" } else { "Rouges" }).color(FOE));
         ui.end_row();
         ui.spacing_mut().slider_width = 92.0;
         ui.label("Chasseurs");

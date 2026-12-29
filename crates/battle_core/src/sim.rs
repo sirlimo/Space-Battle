@@ -200,6 +200,8 @@ pub struct Input {
     pub slide: [i8; 3],
     pub target: u16,
     pub squad: Squad,
+    /// The team that the player wants to be in, see `World::change_side`.
+    pub side: Option<Team>,
     /// The player wants to be at the helm of a frigate rather than in a
     /// fighter, see `World::change_ship`.
     pub helm: bool,
@@ -233,6 +235,7 @@ impl Default for Input {
             slide: [0; 3],
             target: NO_TARGET,
             squad: Squad::default(),
+            side: None,
             helm: false,
             stand: false,
             warp: false,
@@ -1148,6 +1151,18 @@ impl World {
     pub fn order(&mut self, i: usize, input: Input) {
         let ship = &mut self.ships[i];
         ship.input = if input.stand && ship.class == Class::Frigate { Input { squad: input.squad, helm: input.helm, stand: true, hand: input.hand, exit: input.exit, ..ship.input } } else { input };
+    }
+
+    /// Puts a player, once alive, in a new fighter of this team. Returns the ship
+    /// they now fly. The computer takes the old one back.
+    pub fn change_side(&mut self, i: usize, team: Team) -> usize {
+        if self.ships[i].team == team || self.ships[i].hull <= 0.0 {
+            return i;
+        }
+        let Some(new) = self.take_ship(team) else { return i };
+        self.ships[new].kills = std::mem::take(&mut self.ships[i].kills);
+        self.release_ship(i);
+        new
     }
 
     /// Puts a player where they ask to be, at the helm of a frigate or in a
@@ -2577,5 +2592,23 @@ mod tests {
             println!("{n}: lost {lost:?}, of which in collisions {crashed:?}");
             assert!(crashed[0] * 6 < lost[0], "{crashed:?} of {lost:?}");
         }
+    }
+
+    #[test]
+    fn a_player_changes_sides_and_leaves_their_ship_to_the_computer() {
+        let mut w = World::with_rules(Rules::battle(), 4);
+        let mut me = w.take_ship(Team::Blue).unwrap();
+        w.ships[me].kills = 3;
+        let count = w.ships.len();
+        for team in [Team::Red, Team::Blue, Team::Red] {
+            let old = me;
+            me = w.change_side(old, team);
+            assert!(me != old && !w.ships[old].human && w.squad(old) == [NO_TARGET; SQUAD]);
+            assert!(w.ships[me].human && w.ships[me].team == team && w.ships[me].kills == 3 && w.ships[me].hull > 0.0);
+            assert_eq!(w.change_side(me, team), me);
+            (0..60).for_each(|_| w.step());
+            assert!(w.squad(me).iter().all(|&i| i != NO_TARGET && w.ships[i as usize].team == team));
+        }
+        assert_eq!(w.ships.len(), count);
     }
 }

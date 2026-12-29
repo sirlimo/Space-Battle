@@ -253,7 +253,9 @@ sur le PC de l'hôte et les personnages à bord des vaisseaux.
 
 ## Repères, couleurs et collisions
 
-- Chacun voit son camp en bleu et l'autre en rouge, quelle que soit son équipe (`see_as` dans `scene.rs`).
+- Chaque équipe garde sa couleur pour tout le monde, coques, tirs et cadres (`team_light` dans `scene.rs`).
+- On choisit son camp en créant ou en rejoignant une partie, et on en change dans le menu Échap (`Input::side`,
+  `World::change_side`). Si l'hôte réunit tous les joueurs, ils suivent son camp.
 - Les coques ont une livrée à plusieurs teintes, calculée par `livery` dans `shaders.wgsl` : bleu, plaques claires et
   lignes cyan d'un côté ; rouge, plaques sombres et lignes ambre de l'autre. Les chasseurs ont trois motifs
   (`pattern` dans `scene.rs`). `--model angle,hauteur,distance,0,2` à `7` les montre.

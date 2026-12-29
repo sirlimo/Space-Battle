@@ -15,6 +15,8 @@ use crate::hud::{Flight, loss, destroyed, metres};
 use crate::mesh::displays::Display;
 
 const ICE: Color32 = Color32::from_rgb(130, 225, 255);
+/// Of each team, blue then red.
+const SIDES: [Color32; 2] = [ICE, RED];
 const DIM: Color32 = Color32::from_rgb(92, 165, 196);
 const FAINT: Color32 = Color32::from_rgb(20, 52, 70);
 const GREEN: Color32 = Color32::from_rgb(120, 240, 170);
@@ -209,8 +211,7 @@ fn radar(p: &mut Page, f: &Flight, me: &Shown) {
             continue;
         }
         let (x, y, high) = place(s.pos);
-        let own = s.state.team == me.state.team;
-        let c = if squad.contains(&Some(id)) { GREEN } else if own { ICE } else { RED };
+        let c = if squad.contains(&Some(id)) { GREEN } else { SIDES[s.state.team as usize] };
         if s.state.class == Class::Frigate {
             // A stem tells how far above or below it is.
             p.line(&[(x, y), (x, y - high)], 2.0, c.gamma_multiply(0.6));
@@ -234,8 +235,8 @@ fn radar(p: &mut Page, f: &Flight, me: &Shown) {
     let score = f.battle.score();
     let ours = me.state.team as usize;
     let brief = f.battle.brief();
-    p.left(22.0, 32.0, 30.0, ICE, format!("Nous {}", score[ours]));
-    p.right(490.0, 32.0, 30.0, AMBER, format!("Eux {}", score[1 - ours]));
+    p.left(22.0, 32.0, 30.0, SIDES[ours], format!("Nous {}", score[ours]));
+    p.right(490.0, 32.0, 30.0, SIDES[1 - ours], format!("Eux {}", score[1 - ours]));
     if let Some(left) = f.battle.seconds_left().filter(|_| brief.outcome.is_none()) {
         p.middle(256.0, 32.0, 30.0, if left < 60 { AMBER } else { ICE }, clock(left));
     }
