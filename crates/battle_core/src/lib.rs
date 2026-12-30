@@ -7,8 +7,13 @@
 pub mod ai;
 pub mod bits;
 pub mod client;
+pub mod groups;
+pub mod guns;
 pub mod math;
+pub mod parts;
 pub mod protocol;
+pub mod rules;
 pub mod server;
 pub mod sim;
 pub mod state;
+pub mod wrecks;
