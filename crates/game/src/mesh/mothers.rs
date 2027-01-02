@@ -72,7 +72,7 @@ fn pane(b: &mut Builder, at: Vec3, out: Vec3, along: Vec3, wide: f32, high: f32,
 
 /// Rows of windows on a wall that goes from one point to another, `high` metres up.
 /// Some are dark, and some parts of the ship sleep.
-fn storeys(b: &mut Builder, rng: &mut Rng, from: Vec3, to: Vec3, out: Vec3, high: f32) {
+pub(super) fn storeys(b: &mut Builder, rng: &mut Rng, from: Vec3, to: Vec3, out: Vec3, high: f32) {
     let (along, long) = ((to - from).normalized_or(Z), (to - from).length());
     let up = {
         let u = out.cross(along).normalized_or(Y);
@@ -123,7 +123,7 @@ fn terrace(b: &mut Builder, rng: &mut Rng, w: f32, [back, front]: [f32; 2], [low
     storeys(b, rng, vec3(-w + 18.0, low, back - 2.0), vec3(w - 18.0, low, back - 2.0), out, high - low - 10.0);
 }
 
-fn nozzle(b: &mut Builder, at: Vec3, r: f32) {
+pub(super) fn nozzle(b: &mut Builder, at: Vec3, r: f32) {
     // A bell with ribs, and the fire deep inside.
     let round = |k: f32, z: f32| ring(at.x, at.y, r * k, r * k, at.z + z, 28);
     b.loft(&[round(1.0, 0.0), round(1.04, 6.0), round(0.94, 20.0), round(0.84, 44.0), round(0.88, 70.0)], DARK, Paint::Plain);
@@ -138,7 +138,22 @@ fn nozzle(b: &mut Builder, at: Vec3, r: f32) {
     b.loft(&[round(0.82, -0.8), round(0.82, 1.0)], DARK, Paint::Engine);
 }
 
+/// The tower of the blue one, moved there.
+pub(super) fn tower_at(b: &mut Builder, bridge: Vec3, foot: f32) {
+    let by = bridge - MOTHER_BRIDGE;
+    let mut t = Builder::default();
+    tower(&mut t, Model::BlueMother, foot - by.y);
+    for v in &mut t.out {
+        v.pos = [v.pos[0] + by.x, v.pos[1] + by.y, v.pos[2] + by.z];
+        v.kind = ((v.kind as u32) & 7) as f32;
+    }
+    b.out.extend(t.out);
+}
+
 pub(super) fn mother(model: Model) -> Frigate {
+    if let Some(n) = super::concepts::wanted() {
+        return super::concepts::concept(n);
+    }
     let mut b = Builder::default();
     let mut rng = Rng::new(501 + model as u64);
     let blue = model == Model::BlueMother;
@@ -325,7 +340,7 @@ fn prow(b: &mut Builder, at: Vec3, wide: &dyn Fn(f32) -> f32) {
 
 /// Machinery scattered over a hull. `top` is how high it is there, `broad` how far to
 /// the side its top goes, and `side` a point on its wall and whether it is clear.
-fn clutter(b: &mut Builder, rng: &mut Rng, count: usize, top: &dyn Fn(f32) -> f32, broad: &dyn Fn(f32) -> f32, side: &dyn Fn(f32, f32, f32) -> (Vec3, bool)) {
+pub(super) fn clutter(b: &mut Builder, rng: &mut Rng, count: usize, top: &dyn Fn(f32) -> f32, broad: &dyn Fn(f32) -> f32, side: &dyn Fn(f32, f32, f32) -> (Vec3, bool)) {
     for _ in 0..count {
         let z = rng.range(-735.0, 585.0);
         let half = vec3(rng.range(1.5, 9.0), rng.range(0.8, 3.4), rng.range(2.0, 17.0));

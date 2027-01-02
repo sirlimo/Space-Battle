@@ -240,7 +240,9 @@ impl Scene {
         add_core(&mut frame, at, Quat::IDENTITY, class, team, self.seconds * 0.3, work_of(trip), [0.0; 2], broken);
         let mut guns = Guns::new(model);
         guns.broken = broken_guns(|p| broken & 1 << p == 0);
-        add_guns(&mut frame, &guns, at, Quat::IDENTITY, 0.0, [0.0; 2], &|_| false);
+        if crate::mesh::concepts::wanted().is_none() {
+            add_guns(&mut frame, &guns, at, Quat::IDENTITY, 0.0, [0.0; 2], &|_| false);
+        }
         if let Some(trip) = trip {
             add_trip(&mut frame, at, model, trip, false);
         }

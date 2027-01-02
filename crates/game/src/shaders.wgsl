@@ -572,6 +572,13 @@ fn livery(i: ShipOut) -> vec3f {
         c = mix(c, main, cover(dip, pixel));
         lines = max(lines, stripe(dip + 3.2, 0.9, pixel));
         c = mix(c, deep, cover(p.z - 104.0 + abs(p.y) * 1.5, pixel));
+        if k > 1.5 {
+            // Sketches: dark slashes across the bow.
+            let slash = p.z - 112.0 + ax * 0.55;
+            c = mix(c, plain, stripe(slash, 5.5, pixel));
+            c = mix(c, plain, stripe(slash - 17.0, 2.6, pixel));
+            lines = max(lines, stripe(slash + 8.0, 0.8, pixel));
+        }
         let claw = p.z + 74.0 + ax * 0.9 - p.y * 0.4;
         for (var k = 0; k < 3; k++) {
             c = mix(c, main, stripe(claw - f32(k) * 21.0 + 21.0, 6.8 - f32(k) * 1.4, pixel));

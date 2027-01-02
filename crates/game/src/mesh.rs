@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub mod bridge;
 pub mod cockpit;
+pub mod concepts;
 pub mod displays;
 pub mod frigates;
 mod mothers;

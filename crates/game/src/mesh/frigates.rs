@@ -32,7 +32,9 @@ pub fn big_ship(model: Model) -> &'static Frigate {
                 _ => mothers::mother(model),
             };
             wrecks(&mut f.hull);
-            open_zones(&mut f.hull, model);
+            if concepts::wanted().is_none() || !model.mother() {
+                open_zones(&mut f.hull, model);
+            }
             f
         })
     });
