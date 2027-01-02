@@ -3,7 +3,7 @@
 Jeu de bataille de flottes spatiales, multijoueur, hébergé par un des joueurs,
 sur un moteur maison écrit en Rust.
 
-## État : étape 3 en cours, escouades, frégates et artillerie jouables
+## État : étape 3 en cours, escouades, frégates, vaisseaux mères et artillerie jouables
 
 - `crates/battle_core` : simulation de la bataille (vol, tirs, dégâts localisés,
   pilotes de l'ordinateur), envoi trié et compressé de son état à chaque joueur,
@@ -78,6 +78,33 @@ Une tourelle tenue par un joueur (`guns::Hand`) tire là où pointent ses canons
 
 Pour les tests : `--board` vole jusque dans un hangar, `AT=x,y,z` place alors le joueur ailleurs à bord, et
 `--model angle,hauteur,x,-9,équipe,z` montre une salle.
+
+### Lumière à bord
+
+`lamps.rs` donne à chaque salle sa lumière (`mood`) et une grille de lampes sous son plafond : un point d'une salle
+ne regarde que les quatre lampes autour de lui (`lighting` dans les shaders), et aucune lumière ne traverse les murs.
+Les douze lampes les plus proches du joueur ont une carte d'ombre, dessinée d'en haut. Celles des quatre premières
+suivent l'équipage, les portes et l'ombre du joueur lui-même ; les autres ne sont dessinées qu'une fois
+(`Keeper`). Les réacteurs, hologrammes et pupitres éclairent aussi ce qui les entoure. « Ombres à bord » dans les
+options retire les cartes d'ombre. Tout est calculé : il n'y a ni texture ni fichier de plus dans le jeu.
+
+### Vaisseaux mères
+
+Cinq fois la longueur d'une frégate : 1600 m. Les réglages de la partie en donnent zéro à deux par camp. Ils se
+commandent, s'abordent et se défendent comme une frégate, et un tel vaisseau vaut 100 points. Détruit, il ne
+revient pas, sauf dans une partie sans fin.
+
+- `parts::Model` nomme les quatre grands vaisseaux, frégate et vaisseau mère de chaque camp. Tout ce qui dépend de
+  la forme (coque, pièces, hangars, tourelles, salles, dessins) se cherche avec lui.
+- Chaque canon est une batterie (`Mount::row`) : trois tourelles d'artillerie, ou quatre canons DCA, pour une seule
+  pièce à détruire. Il y a ainsi autant de pièces que sur une frégate, ce que le réseau et les shaders demandent.
+- Les deux coques sont dans `mesh/mothers.rs` et suivent les blocs de `parts::mother`. Les salles, dans
+  `decks::mother`, sont les mêmes pour les deux camps : hangars de quarante-six mètres de haut, moteurs, grande
+  place, galerie devant le trou noir, jardin, réfectoire, quartiers, salle de guerre, observatoire...
+- Une navette fermée relie quatre stations (`Deck::track`, `Walker::move_shuttle`). Elle contourne le trou noir, et
+  c'est le seul chemin vers l'avant du vaisseau. Dedans, **1** à **4** choisissent la station.
+
+`--model` les montre avec les équipes 8 et 9, et `MOTHER=1` fait viser à `--board` le hangar d'un vaisseau mère.
 
 **F9**, ou le menu Échap, active le mode dieu : invincible et ignoré par l'ordinateur (`Host::set_god`).
 Il est réservé à celui qui héberge ou joue seul.

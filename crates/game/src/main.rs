@@ -6,6 +6,7 @@ mod decks;
 mod film;
 mod hud;
 mod instruments;
+mod lamps;
 mod mesh;
 mod pilot;
 mod render;
@@ -280,7 +281,7 @@ impl App {
         let Some(game) = &self.game else { return Input::default() };
         let c = &mut self.controls;
         let Some(me) = game.battle.me() else { return Input::default() };
-        let aboard = me.state.class == Class::Frigate;
+        let aboard = me.state.class.big();
         let ship = game.battle.my_id().map(|id| (id, me.state.life));
         if ship != c.ship {
             c.ship = ship;
@@ -290,7 +291,7 @@ impl App {
             (c.reach, c.fold, c.rush) = (None, None, None);
             (c.walk, c.gun, c.exit, c.mark) = (None, None, None, NO_TARGET);
             if let Some(right) = c.landing.take().filter(|_| aboard) {
-                let mut walker = Walker::landed(me.state.team, right);
+                let mut walker = Walker::landed(me.state.model(), right);
                 // For tests: somewhere else, across, up and along the ship.
                 if self.arguments.board && let Ok(at) = std::env::var("AT") {
                     let n: Vec<f32> = at.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -298,7 +299,7 @@ impl App {
                 }
                 c.walk = Some(walker);
                 self.settings.cockpit = true;
-                c.leader.say("Bienvenue à bord");
+                c.leader.say(if me.state.class == Class::Mothership { "Bienvenue à bord du vaisseau mère" } else { "Bienvenue à bord" });
             }
         }
         if c.team != Some(me.state.team) {
@@ -321,7 +322,7 @@ impl App {
         } else if me.state.alive() {
             c.waited = if c.helm != aboard { c.waited + dt } else { 0.0 };
             if c.waited > 2.0 {
-                c.leader.say(if aboard { "Aucun chasseur disponible" } else { "Cette frégate n'est plus disponible" });
+                c.leader.say(if aboard { "Aucun chasseur disponible" } else { "Ce vaisseau n'est plus disponible" });
                 (c.helm, c.landing, c.exit) = (aboard, None, None);
             }
             if !aboard && !c.helm && let Some(h) = game.battle.hangar_near().filter(|h| h.entering) {
@@ -511,7 +512,7 @@ impl App {
         }
         match c.walk.as_ref().map(Walker::near) {
             None => {
-                c.walk = Some(Walker::new(me.state.team, (me.rot.conjugate() * c.pilot.look).normalized()));
+                c.walk = Some(Walker::new(me.state.model(), (me.rot.conjugate() * c.pilot.look).normalized()));
                 c.reach = None;
                 self.settings.cockpit = true;
                 c.leader.say("L'équipage prend les commandes");
@@ -519,7 +520,7 @@ impl App {
             Some(Near::Seat) => {
                 c.walk = None;
                 c.pilot.sit();
-                c.leader.say("Tu commandes la frégate");
+                c.leader.say(if me.state.class == Class::Mothership { "Tu commandes le vaisseau mère" } else { "Tu commandes la frégate" });
             }
             Some(Near::Fighter(right)) => (c.helm, c.exit) = (false, Some(right)),
             Some(Near::Gun(gun)) if game.battle.gun_lost(gun) => c.leader.say("Cette tourelle est détruite"),
@@ -529,7 +530,7 @@ impl App {
                     c.pilot.look_at(dir);
                 }
             }
-            Some(Near::Lift(_)) => {
+            Some(Near::Lift(_) | Near::Shuttle(_)) => {
                 c.walk.as_mut().map(|w| w.ride(None));
             }
             Some(Near::Nothing) => c.leader.say("Rien à utiliser ici"),
@@ -724,6 +725,7 @@ impl App {
             textures: out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
+        screen.renderer.shadows = self.settings.shadows;
         screen.renderer.draw(&self.scene.camera, &frame, ui);
 
         if leave {
@@ -759,10 +761,12 @@ impl App {
 /// Flies the player's fighter into the closest hangar of its side.
 fn to_a_hangar(battle: &Battle, c: &mut Controls) -> Keys {
     let Some(me) = battle.me() else { return Keys::default() };
-    let free = battle.living().filter(|(_, s)| s.state.class == Class::Frigate && s.state.team == me.state.team);
+    // For tests: that of a mothership.
+    let wanted = if std::env::var_os("MOTHER").is_some() { Class::Mothership } else { Class::Frigate };
+    let free = battle.living().filter(|(_, s)| s.state.class == wanted && s.state.team == me.state.team);
     let Some((_, s)) = free.min_by(|a, b| (a.1.pos - me.pos).length().total_cmp(&(b.1.pos - me.pos).length())) else { return Keys::default() };
     let right = s.rot.conjugate().rotate(me.pos - s.pos).x > 0.0;
-    let m = battle_core::parts::mouth(s.state.team, right);
+    let m = battle_core::parts::mouth(s.state.model(), right);
     let (at, out) = (s.pos + s.rot.rotate(m.at), s.rot.rotate(m.out));
     let (from, far) = (me.pos - at, (me.pos - at).length());
     let aside = (from - out * from.dot(out)).length();
@@ -782,7 +786,7 @@ fn autopilot(battle: &Battle, c: &mut Controls, tick: u32) -> Input {
     let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
     c.pilot.look = me.rot;
     let input = c.brain.dogfight(&body, t.pos, t.vel, tick).input(&body, c.target);
-    if me.state.class == Class::Frigate {
+    if me.state.class.big() {
         return Input { throttle: 200, ..Input::default() };
     }
     c.pilot.stick = [-input.roll as f32 / 127.0, input.pitch as f32 / 127.0];

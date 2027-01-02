@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use super::*;
 use super::pieces::open_zones;
 use battle_core::math::Quat;
+use battle_core::parts::MOTHER_BRIDGE;
 use battle_core::sim::{Class, Team};
 
 pub struct Frigate {
@@ -22,15 +23,20 @@ const X: Vec3 = vec3(1.0, 0.0, 0.0);
 const Y: Vec3 = vec3(0.0, 1.0, 0.0);
 const Z: Vec3 = vec3(0.0, 0.0, 1.0);
 
-pub fn frigate(team: Team) -> &'static Frigate {
-    static ALL: LazyLock<[Frigate; 2]> = LazyLock::new(|| {
-        [(slim(), Team::Blue), (fork(), Team::Red)].map(|(mut f, team)| {
+pub fn big_ship(model: Model) -> &'static Frigate {
+    static ALL: LazyLock<[Frigate; 4]> = LazyLock::new(|| {
+        Model::ALL.map(|model| {
+            let mut f = match model {
+                Model::Slim => slim(),
+                Model::Fork => fork(),
+                _ => mothers::mother(model),
+            };
             wrecks(&mut f.hull);
-            open_zones(&mut f.hull, team);
+            open_zones(&mut f.hull, model);
             f
         })
     });
-    &ALL[team as usize]
+    &ALL[model as usize]
 }
 
 /// Slender, with the black hole in a tunnel from side to side.
@@ -48,7 +54,7 @@ fn slim() -> Frigate {
             engine(29.0, -1.0, -130.0, 7.0),
             engine(-29.0, -1.0, -130.0, 7.0),
         ],
-        bridge: eye(Team::Blue),
+        bridge: eye(Model::Slim),
     }
 }
 
@@ -96,19 +102,20 @@ fn fork() -> Frigate {
         nozzle(&mut b, &mut engines, vec3(x, y, if x.abs() > 20.0 { -122.0 } else { -146.0 }), 4.8);
     }
     b.tag = 0;
-    let mounts = mounts(Team::Red);
+    let mounts = mounts(Model::Fork);
     for (list, r, deep) in [(&mounts.heavy[..], 5.6, 7.0), (&mounts.flak[..], 1.7, 6.0)] {
         for m in list {
             let foot = m.pos + Z * AHEAD;
-            let inwards = if m.below { deep } else { -deep };
+            // Those on the roof of the bridge must not show through its ceiling.
+            let inwards = if m.below { deep } else if m.pos.y > 44.0 { -0.2 } else { -deep };
             b.loft(&[disc(foot, r), disc(foot + Y * inwards, r * 1.12)], PALE, Paint::Plain);
         }
     }
     b.out.iter_mut().for_each(|v| v.pos[2] -= AHEAD);
-    hangars(&mut b, Team::Red);
-    tower(&mut b, Team::Red, 13.0);
+    hangars(&mut b, Model::Fork);
+    tower(&mut b, Model::Fork, 13.0);
     engines.iter_mut().for_each(|e| e.0.z -= AHEAD);
-    Frigate { hull: b.out, core: 7.0, rings: [(24.0, Y, Y), (17.0, Y, X)], engines, bridge: eye(Team::Red) }
+    Frigate { hull: b.out, core: 7.0, rings: [(24.0, Y, Y), (17.0, Y, X)], engines, bridge: eye(Model::Fork) }
 }
 
 /// A hull, with a round tunnel through it from top to bottom if wanted. Its cuts
@@ -125,7 +132,7 @@ pub(super) struct Body<'a> {
 }
 
 impl Body<'_> {
-    fn size(&self, z: f32) -> [f32; 3] {
+    pub(super) fn size(&self, z: f32) -> [f32; 3] {
         let k = self.keys;
         let i = k.iter().position(|k| k.0 >= z).unwrap_or(k.len() - 1).max(1);
         let t = ((z - k[i - 1].0) / (k[i].0 - k[i - 1].0)).clamp(0.0, 1.0);
@@ -146,11 +153,11 @@ impl Body<'_> {
         (1.0 - share.abs().min(1.0).powf(self.edge)).max(0.0).powf(1.0 / self.edge)
     }
     /// A point on the wall, at a share of the height above (or below) the middle.
-    fn side(&self, z: f32, share: f32, s: f32) -> Vec3 {
+    pub(super) fn side(&self, z: f32, share: f32, s: f32) -> Vec3 {
         let [w, up, down] = self.size(z);
         vec3(s * w * self.at(share), if share > 0.0 { share * up } else { share * down }, z)
     }
-    fn top(&self, z: f32, share: f32) -> Vec3 {
+    pub(super) fn top(&self, z: f32, share: f32) -> Vec3 {
         let [w, up, _] = self.size(z);
         vec3(share * w, up * self.at(share), z)
     }
@@ -236,20 +243,21 @@ fn nozzle(b: &mut Builder, engines: &mut Vec<(Vec3, f32)>, at: Vec3, r: f32) {
     engines.push((at - Z, r * 1.7));
 }
 /// Where one stands on the bridge: high enough to see over the whole ship.
-fn eye(team: Team) -> Vec3 {
-    floor(team) + bridge::EYE
+pub(super) fn eye(model: Model) -> Vec3 {
+    floor(model) + bridge::EYE
 }
 /// The floor of the bridge, below that.
-pub fn floor(team: Team) -> Vec3 {
-    match team {
-        Team::Blue => vec3(0.0, 50.0, -80.0),
-        Team::Red => vec3(0.0, 44.0, -110.0),
+pub fn floor(model: Model) -> Vec3 {
+    match model {
+        Model::BlueMother | Model::RedMother => MOTHER_BRIDGE,
+        Model::Slim => vec3(0.0, 50.0, -80.0),
+        Model::Fork => vec3(0.0, 44.0, -110.0),
     }
 }
 
 /// A tower with the bridge across its top. `foot` is a height inside the hull.
-pub(super) fn tower(b: &mut Builder, team: Team, foot: f32) {
-    let Vec3 { y, z, .. } = floor(team);
+pub(super) fn tower(b: &mut Builder, model: Model, foot: f32) {
+    let Vec3 { y, z, .. } = floor(model);
     let slab = |up: f32, w: f32, back: f32, front: f32| vec![vec3(-w, up, z + back), vec3(w, up, z + back), vec3(w * 0.92, up, z + front), vec3(-w * 0.92, up, z + front)];
     let step = foot + (y - foot) * 0.42;
     b.loft(&[slab(foot, 12.0, -30.0, 22.0), slab(step, 9.0, -22.0, 13.0)], PALE, Paint::Plain);
@@ -265,7 +273,7 @@ pub(super) fn tower(b: &mut Builder, team: Team, foot: f32) {
         }
         b.block(vec3(s * 9.6, foot + (step - foot) * 0.6, z - 6.0), vec3(1.2, 1.4, 8.0), HULL, Paint::Team);
     });
-    b.tag = wreck::BRIDGE + tag_of(Class::Frigate, team, Kind::Bridge, 0);
+    b.tag = wreck::BRIDGE + tag_of(model.class(), model.team(), Kind::Bridge, 0);
     b.loft(&[slab(y - 3.0, 6.4, -13.0, 7.2), slab(y - 2.0, 8.6, -14.0, 7.8)], PALE, Paint::Plain);
     // Glass all around, from under the floor to the roof, behind a thin frame.
     b.loft(&[slab(y - 2.0, 8.4, -5.0, 7.6), slab(y - 0.1, 11.9, -5.0, 11.2)], GLASS, Paint::Plain);

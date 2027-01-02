@@ -9,13 +9,14 @@ use std::sync::LazyLock;
 
 use crate::bits::{BitReader, BitWriter};
 use crate::math::{Quat, Rng, Vec3, vec3};
-use crate::parts::{Block, hull_blocks};
+use crate::parts::{Block, Model, hull_blocks};
 use crate::sim::{Class, DT, TICK_RATE, Team};
 use crate::state::{ID_BITS, NetState};
 
 /// Wrecks kept at the same time; the oldest leave first.
 const FRIGATES: u16 = 10;
 const FIGHTERS: u16 = 40;
+const MOTHERSHIPS: u16 = 3;
 /// Those of fighters do not stay longer than this.
 const FIGHTER_TICKS: u32 = 60 * TICK_RATE;
 
@@ -24,6 +25,7 @@ pub const fn burn_ticks(class: Class) -> u32 {
     match class {
         Class::Fighter => TICK_RATE,
         Class::Frigate => 6 * TICK_RATE,
+        Class::Mothership => 14 * TICK_RATE,
     }
 }
 
@@ -33,7 +35,7 @@ pub struct Wreck {
     pub serial: u16,
     pub ship: u16,
     pub born: u32,
-    /// Where the last hit was, in the ship's axes, in steps of 2 metres.
+    /// Where the last hit was, in the ship's axes, in steps of `hit_step`.
     hit: [i8; 3],
     /// It crashed: it breaks up at once.
     pub sudden: bool,
@@ -41,16 +43,18 @@ pub struct Wreck {
     pub state: NetState,
 }
 
-const HIT_STEP: f32 = 2.0;
+fn hit_step(class: Class) -> f32 {
+    if class == Class::Mothership { 8.0 } else { 2.0 }
+}
 
 impl Wreck {
     pub fn new(state: NetState, hit: Vec3, sudden: bool, born: u32) -> Wreck {
-        let hit = [hit.x, hit.y, hit.z].map(|c| (c / HIT_STEP).round() as i8);
+        let hit = [hit.x, hit.y, hit.z].map(|c| (c / hit_step(state.class)).round() as i8);
         Wreck { serial: 0, ship: 0, born, hit, sudden, state }
     }
 
     pub fn hit(&self) -> Vec3 {
-        vec3(self.hit[0] as f32, self.hit[1] as f32, self.hit[2] as f32) * HIT_STEP
+        vec3(self.hit[0] as f32, self.hit[1] as f32, self.hit[2] as f32) * hit_step(self.state.class)
     }
 
     /// Seconds between the last hit and the breakup.
@@ -63,6 +67,7 @@ impl Wreck {
         let (most, old) = match self.state.class {
             Class::Fighter => (FIGHTERS, tick.saturating_sub(self.born) > FIGHTER_TICKS),
             Class::Frigate => (FRIGATES, false),
+            Class::Mothership => (MOTHERSHIPS, false),
         };
         old || newest.wrapping_sub(self.serial) >= most
     }
@@ -73,13 +78,14 @@ impl Wreck {
 
     /// Where the ship is while it burns, and which way it leans by then.
     pub fn whole(&self, age: f32) -> (Vec3, Quat) {
-        let big = self.state.class == Class::Frigate;
+        let big = self.state.class.big();
         let slows = if big { 7.0 } else { 2.2 };
         let pos = self.state.position() + self.state.velocity() * coast(age, slows);
         let t = age.clamp(0.0, self.burns());
+        let heavy = if self.state.class == Class::Mothership { 0.12 } else { 1.0 };
         let mut rng = self.rng(63);
         let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
-        let turn = if big { vec3(rng.range(-0.4, 0.4), 0.0, side) * (0.011 * t * t) } else { vec3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), side * 5.0) * t };
+        let turn = if big { vec3(rng.range(-0.4, 0.4), 0.0, side) * (0.011 * heavy * t * t) } else { vec3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), side * 5.0) * t };
         (pos, self.state.rotation() * Quat::from_scaled_axis(turn))
     }
 
@@ -91,8 +97,8 @@ impl Wreck {
             return (at, rot);
         }
         let mut rng = self.rng(n);
-        let big = self.state.class == Class::Frigate;
-        let (speed, slows, fast, slow) = if big { (rng.range(9.0, 19.0), 7.0, 0.22, 0.03) } else { (rng.range(12.0, 26.0), 1.6, 4.0, 0.4) };
+        let big = self.state.class.big();
+        let (speed, slows, fast, slow) = if self.state.class == Class::Mothership { (rng.range(16.0, 34.0), 11.0, 0.05, 0.008) } else if big { (rng.range(9.0, 19.0), 7.0, 0.22, 0.03) } else { (rng.range(12.0, 26.0), 1.6, 4.0, 0.4) };
         let out = (rot.rotate(piece.middle).normalized_or(Vec3::FORWARD) + rng.in_box(0.45)).normalized_or(Vec3::FORWARD);
         let axis = rng.in_box(1.0).normalized_or(Vec3::FORWARD);
         let turned = rot * Quat::from_scaled_axis(axis * (fast * coast(t, slows) + slow * t));
@@ -129,6 +135,17 @@ pub struct Piece {
 
 /// Which piece a point of a ship belongs to.
 pub fn piece_of(class: Class, team: Team, p: Vec3) -> usize {
+    if class == Class::Mothership {
+        // Engines, tower, body, both sides of the black hole, then the bow.
+        return match p.z {
+            z if p.y > 92.0 && z < -110.0 => 1,
+            z if z < -470.0 => 0,
+            z if z < -100.0 => 2,
+            z if z < 100.0 => 3 + usize::from(if team == Team::Blue { p.y < 0.0 } else { p.x > 0.0 }),
+            z if z < 400.0 => 5,
+            _ => 6,
+        };
+    }
     match (class, team) {
         // Two wings, the nose, the tail.
         (Class::Fighter, _) if p.x.abs() > 2.4 => usize::from(p.x > 0.0),
@@ -153,7 +170,7 @@ pub fn piece_of(class: Class, team: Team, p: Vec3) -> usize {
 }
 
 pub fn pieces(class: Class, team: Team) -> &'static [Piece] {
-    static ALL: LazyLock<[Vec<Piece>; 3]> = LazyLock::new(|| {
+    static ALL: LazyLock<[Vec<Piece>; 5]> = LazyLock::new(|| {
         let fighter = vec![
             Block { low: vec3(-6.6, -1.0, -5.0), high: vec3(-2.4, 0.2, 1.5) },
             Block { low: vec3(2.4, -1.0, -5.0), high: vec3(6.6, 0.2, 1.5) },
@@ -161,12 +178,14 @@ pub fn pieces(class: Class, team: Team) -> &'static [Piece] {
             Block { low: vec3(-2.4, -0.8, -6.0), high: vec3(2.4, 1.4, 1.0) },
         ];
         [
-            break_up(Class::Frigate, Team::Blue, hull_blocks(Team::Blue), [&[], &[0.0, 19.0], &[-104.0, -62.0, -37.0, 37.0, 98.0]]),
-            break_up(Class::Frigate, Team::Red, hull_blocks(Team::Red), [&[0.0], &[19.0], &[-131.0, -90.0, -42.0, 40.0]]),
+            break_up(Class::Frigate, Team::Blue, hull_blocks(Model::Slim), [&[], &[0.0, 19.0], &[-104.0, -62.0, -37.0, 37.0, 98.0]]),
+            break_up(Class::Frigate, Team::Red, hull_blocks(Model::Fork), [&[0.0], &[19.0], &[-131.0, -90.0, -42.0, 40.0]]),
+            break_up(Class::Mothership, Team::Blue, hull_blocks(Model::BlueMother), [&[], &[0.0, 92.0], &[-470.0, -110.0, -100.0, 100.0, 400.0]]),
+            break_up(Class::Mothership, Team::Red, hull_blocks(Model::RedMother), [&[0.0], &[92.0], &[-470.0, -110.0, -100.0, 100.0, 400.0]]),
             break_up(Class::Fighter, Team::Blue, &fighter, [&[]; 3]),
         ]
     });
-    &ALL[if class == Class::Fighter { 2 } else { team as usize }]
+    &ALL[if class == Class::Fighter { 4 } else { Model::of(class, team) as usize }]
 }
 
 /// Cuts the hull at these places along each axis, then sorts the bits by piece.
@@ -270,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_ship_breaks_into_pieces_that_spread_then_nearly_stop() {
-        for (class, team) in [(Class::Frigate, Team::Blue), (Class::Frigate, Team::Red), (Class::Fighter, Team::Red)] {
+        for (class, team) in [(Class::Frigate, Team::Blue), (Class::Frigate, Team::Red), (Class::Mothership, Team::Blue), (Class::Mothership, Team::Red), (Class::Fighter, Team::Red)] {
             let w = [wreck(class, team)];
             let mut now = Vec::new();
             let mut spread = |age: f32| {
@@ -284,7 +303,8 @@ mod tests {
             let (after, _) = spread(end + 20.0);
             let (a, b) = (spread(end + 60.0).1, spread(end + 61.0).1);
             println!("{class:?} {team:?}: {} pieces, {start:.0} m apart, then {after:.0} m", pieces(class, team).len());
-            assert!(after > start * 1.5 && (b - a).length() < 0.5);
+            let least = if class == Class::Mothership { 1.2 } else { 1.5 };
+            assert!(after > start * least && (b - a).length() < 0.5);
         }
     }
 

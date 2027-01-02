@@ -113,7 +113,7 @@ pub fn draw(ctx: &egui::Context, f: &Flight) -> Vec<ClippedShape> {
     };
     on(Display::Squad, &|p| squad(p, f, me));
     on(Display::Radar, &|p| radar(p, f, me));
-    if me.state.class == Class::Frigate {
+    if me.state.class.big() {
         on(Display::Systems, &|p| systems(p, f, me));
     } else {
         on(Display::Own, &|p| fighter(p, me));
@@ -212,13 +212,14 @@ fn radar(p: &mut Page, f: &Flight, me: &Shown) {
         }
         let (x, y, high) = place(s.pos);
         let c = if squad.contains(&Some(id)) { GREEN } else { SIDES[s.state.team as usize] };
-        if s.state.class == Class::Frigate {
+        if s.state.class.big() {
             // A stem tells how far above or below it is.
             p.line(&[(x, y), (x, y - high)], 2.0, c.gamma_multiply(0.6));
             let nose = me.rot.conjugate().rotate(s.rot.rotate(Vec3::FORWARD));
             let (sin, cos) = nose.x.atan2(nose.z).sin_cos();
+            let k = if s.state.class == Class::Mothership { 2.2 } else { 1.0 };
             let turn = |a: f32, b: f32| (x + a * cos + b * sin, y - high - b * cos + a * sin);
-            p.outline(&[turn(0.0, 15.0), turn(6.0, -11.0), turn(-6.0, -11.0)], 2.0, c, c.gamma_multiply(0.35));
+            p.outline(&[turn(0.0, 15.0 * k), turn(6.0 * k, -11.0 * k), turn(-6.0 * k, -11.0 * k)], 2.0, c, c.gamma_multiply(0.35));
         } else {
             p.dot(x, y, 3.2, c);
         }
@@ -370,8 +371,12 @@ fn systems(p: &mut Page, f: &Flight, me: &Shown) {
 fn target(p: &mut Page, me: &Shown, t: &Shown) {
     p.frame("CIBLE");
     p.right(488.0, 34.0, 28.0, AMBER, metres((t.pos - me.pos).length()));
-    let frigate = t.state.class == Class::Frigate;
-    p.left(24.0, 90.0, 30.0, ICE, if frigate { "Frégate ennemie" } else { "Chasseur ennemi" });
+    let frigate = t.state.class.big();
+    p.left(24.0, 90.0, 30.0, ICE, match t.state.class {
+        Class::Fighter => "Chasseur ennemi",
+        Class::Frigate => "Frégate ennemie",
+        Class::Mothership => "Vaisseau mère ennemi",
+    });
     let mut y = 142.0;
     let mut row = |name: &str, share: f32, note: String| {
         let (c, _) = health(share);
@@ -407,7 +412,7 @@ fn drive(f: &Flight, me: &Shown) -> (Color32, String) {
         let left = f.battle.drawn_in(&fold).1;
         return (AMBER, if left > 0.0 { format!("saut dans {:.0} s", left.ceil()) } else { format!("arrivée dans {:.0} s", f.battle.fold_left(&fold).ceil()) });
     }
-    let rest = if me.state.class == Class::Frigate { f.battle.fold_rest() } else { f.battle.rush_rest() };
+    let rest = if me.state.class.big() { f.battle.fold_rest() } else { f.battle.rush_rest() };
     if rest > 0.0 {
         return (DIM, format!("recharge {:.0} s", rest.ceil()));
     }

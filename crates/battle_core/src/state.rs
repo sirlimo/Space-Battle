@@ -4,7 +4,7 @@
 use crate::bits::{BitReader, BitWriter};
 use crate::guns::{HEAVY, Hand};
 use crate::math::{Quat, Vec3, vec3};
-use crate::parts::{PARTS, ZONES, parts};
+use crate::parts::{Model, PARTS, ZONES, parts};
 use crate::sim::{Body, Class, TICK_RATE, Team};
 
 pub const MAX_SHIPS: usize = 1 << ID_BITS;
@@ -219,6 +219,10 @@ impl NetState {
             fold: None,
         }
     }
+    /// Its shape, for a big ship.
+    pub fn model(&self) -> Model {
+        Model::of(self.class, self.team)
+    }
     pub fn alive(&self) -> bool {
         self.hull > 0
     }
@@ -256,10 +260,10 @@ impl NetState {
             self.write_rot(w);
             w.write(self.hull as u32, 4);
             self.write_misc(w);
-            w.write(self.class as u32, 1);
+            w.write(self.class as u32, 2);
             w.write(self.team as u32, 1);
             self.write_parts(w, None);
-            if self.class == Class::Frigate {
+            if self.class.big() {
                 self.write_salvo(w);
                 write_dir(w, self.gun);
                 write_hand(w, self.hand);
@@ -295,7 +299,7 @@ impl NetState {
         if misc {
             self.write_misc(w);
         }
-        if self.class == Class::Frigate {
+        if self.class.big() {
             let shot = (self.volleys, self.salvo) != (b.volleys, b.salvo);
             w.flag(shot);
             if shot {
@@ -337,10 +341,10 @@ impl NetState {
             let rot = read_rot(r)?;
             let hull = r.read(4)? as u8;
             let (life, shots, target, pilot) = read_misc(r)?;
-            let class = if r.flag()? { Class::Frigate } else { Class::Fighter };
+            let class = *Class::ALL.get(r.read(2)? as usize)?;
             let team = if r.flag()? { Team::Red } else { Team::Blue };
             let parts = read_parts(r, class, team, None)?;
-            let ((volleys, salvo), gun, hand, shield, fold, zones) = if class == Class::Frigate {
+            let ((volleys, salvo), gun, hand, shield, fold, zones) = if class.big() {
                 (read_salvo(r)?, read_dir(r)?, read_hand(r)?, r.read(4)? as u8, read_fold(r)?, read_levels(r, &[PART_LEVELS; ZONES], ZONES)?)
             } else {
                 ((0, 0), [0; 3], None, 0, None, [PART_LEVELS; ZONES])
@@ -369,7 +373,7 @@ impl NetState {
         if r.flag()? {
             (s.life, s.shots, s.target, s.pilot) = read_misc(r)?;
         }
-        if s.class == Class::Frigate {
+        if s.class.big() {
             if r.flag()? {
                 (s.volleys, s.salvo) = read_salvo(r)?;
             }

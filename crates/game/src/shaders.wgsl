@@ -23,6 +23,32 @@ struct Scene {
 
 const PI = 3.14159265;
 
+// A room of a big ship, see `lamps.rs`.
+struct Room {
+    low: vec4f,    // corner, how much its lamps climb along the ship
+    high: vec4f,   // corner, how high its lamps hang
+    grid: vec4f,   // the first lamp, how far apart they are
+    lamp: vec4f,   // light, how many there are
+    air: vec4f,    // light from everywhere, number of the first lamp
+    window: vec4f, // light from outside, where from
+}
+struct Aboard {
+    at: vec4f,
+    rot: vec4f,
+    glows: array<array<vec4f, 2>, 16>,
+    weights: array<vec4f, 3>,
+    maps: array<vec4<u32>, 64>,
+    rooms: array<Room, 80>,
+}
+@group(1) @binding(0) var<uniform> aboard_: Aboard;
+@group(1) @binding(1) var shadow_maps: texture_depth_2d_array;
+@group(1) @binding(2) var shadow_test: sampler_comparison;
+// The lamp a shadow map is drawn for, and its room.
+@group(1) @binding(3) var<uniform> shadow_lamp: vec4f;
+// How wide shadow maps see, and how close.
+const SHADOW_WIDE = 2.2;
+const SHADOW_NEAR = 0.12;
+
 // Space drawn in through a wormhole ahead. What is seen at the share x of the way
 // from the middle of its mouth to the edge comes from the direction at this share
 // of the way from ahead to behind: nearly undisturbed in the middle, while the rest
@@ -143,7 +169,13 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
         return o;
     }
     let zone = code >> 10u;
-    if zone > 0u && (s.hull.z < 0.5 || zone_left(s.hull, (zone - 1u) / 8u, i32((zone - 1u) % 8u)) > 0.0) {
+    let within = s.tint.a < -0.5 && s.tint.a > -3.5;
+    if within && s.hull.y > 0.5 {
+        // Only its shadow is seen.
+        o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    if !within && zone > 0u && (s.hull.z < 0.5 || zone_left(s.hull, (zone - 1u) / 8u, i32((zone - 1u) % 8u)) > 0.0) {
         o.clip = vec4f(0.0, 0.0, 0.0, 1.0);
         return o;
     }
@@ -155,6 +187,11 @@ fn ship_vertex(@location(0) pos: vec3f, @location(1) normal: vec3f, @location(2)
     o.at = o_at(s, pos);
     // Frigates carry their black hole in their middle.
     o.to_core = turn(s.rot, -pos);
+    if within || (s.hull.y > 0.5 && s.hull.z < 0.5) {
+        // Aboard, its place in the ship and its room instead.
+        o.to_core = turn(vec4f(-aboard_.rot.xyz, aboard_.rot.w), o.at - aboard_.at.xyz);
+        o.part = select(select(s.hull.x, f32(zone), s.hull.x < 0.0), s.hull.y, !within);
+    }
     o.clip = project(o.at);
     o.normal = turn(s.rot, normal);
     // Ships are painted later, see `livery`; people on board wear their team's colour.
@@ -186,6 +223,108 @@ fn screen(i: ShipOut, p: vec3f) -> vec3f {
     return i.color * (0.10 + shown);
 }
 
+@vertex
+fn shadow_vertex(@location(0) pos: vec3f, @location(3) paint: f32, s: Ship) -> @builtin(position) vec4f {
+    let code = u32(paint);
+    let within = s.tint.a < -0.5;
+    let room = select(s.hull.y, select(s.hull.x, f32(code >> 10u), s.hull.x < 0.0), within);
+    let part = (code >> 3u) & 31u;
+    // What gives light stops none, and neither do force fields nor what is destroyed.
+    if room != shadow_lamp.w || (code & 7u) == 3u || (code & 7u) == 7u || (part > 0u && (code & 256u) != 0u) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let p = turn(vec4f(-aboard_.rot.xyz, aboard_.rot.w), o_at(s, pos) - aboard_.at.xyz) - shadow_lamp.xyz;
+    return vec4f(p.x / SHADOW_WIDE, p.z / SHADOW_WIDE, SHADOW_NEAR, -p.y);
+}
+
+// How much of the light of a lamp gets there, from its shadow map.
+fn unhidden(lamp: u32, at: vec3f, p: vec3f, n: vec3f) -> f32 {
+    let map = (aboard_.maps[lamp / 16u][(lamp % 16u) / 4u] >> (8u * (lamp % 4u))) & 255u;
+    if map == 0u { return 1.0; }
+    let weight = aboard_.weights[(map - 1u) / 4u][(map - 1u) % 4u];
+    let down = at.y - p.y;
+    let q = p + n * (0.015 + 0.006 * down) - at;
+    let deep = -q.y;
+    if deep < SHADOW_NEAR { return 1.0; }
+    let uv = vec2f(q.x, -q.z) / (deep * SHADOW_WIDE) * 0.5 + 0.5;
+    let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    if edge > 0.495 { return 1.0; }
+    let limit = SHADOW_NEAR / (deep - 0.012 - 0.004 * deep);
+    var open = 0.0;
+    for (var k = 0; k < 9; k++) {
+        let off = vec2f(f32(k % 3) - 1.0, f32(k / 3) - 1.0);
+        open += (2.0 - abs(off.x)) * (2.0 - abs(off.y)) * textureSampleCompareLevel(shadow_maps, shadow_test, uv + off * 1.15 / 1024.0, i32(map) - 1, limit);
+    }
+    return 1.0 - weight * (1.0 - open / 16.0) * smoothstep(0.495, 0.42, edge);
+}
+
+struct Light {
+    on: vec3f,
+    // What a polished surface sends back to the eye.
+    shine: vec3f,
+}
+
+// The light in a room, at a place in the ship where the surface faces `n` and is seen
+// from `v`.
+fn lighting(number: u32, p: vec3f, n: vec3f, v: vec3f) -> Light {
+    let r = aboard_.rooms[min(number, 79u)];
+    var l: Light;
+    let size = r.high.xyz - r.low.xyz;
+    // Less light finds its way into corners and along the edges.
+    let reach = clamp(size.y * 0.22, 0.6, 4.0);
+    let wall = max(min(p - r.low.xyz, r.high.xyz - p), vec3f(0.0));
+    let near = select(1.0 - 0.62 * exp(-wall / reach), vec3f(1.0), abs(n) > vec3f(0.6));
+    l.on = r.air.rgb * near.x * near.y * near.z * (0.85 + 0.25 * n.y);
+    let count = vec2i(i32(r.lamp.w) % 32, i32(r.lamp.w) / 32);
+    let g = (p.xz - r.grid.xy) / r.grid.zw;
+    let corner = vec2i(floor(g));
+    let hall = f32(size.y > 9.0);
+    for (var k = 0; k < 4; k++) {
+        let c = corner + vec2i(k & 1, k >> 1u);
+        if c.x < 0 || c.y < 0 || c.x >= count.x || c.y >= count.y { continue; }
+        let z = r.grid.y + f32(c.y) * r.grid.w;
+        let at = vec3f(r.grid.x + f32(c.x) * r.grid.z, r.high.w + r.low.w * (z - r.low.z), z);
+        let to = at - p;
+        let far = length(to);
+        let d = to / max(far, 0.01);
+        // Mostly downwards, and only up to the next lamp.
+        let share = 1.0 - min((g - vec2f(c)) * (g - vec2f(c)), vec2f(1.0));
+        let high = at.y - r.low.y - r.low.w * (z - r.low.z);
+        // Those of the halls are turned to the floor, and leave it dark between them.
+        let power = mix(smoothstep(-0.02, 0.40, d.y), pow(max(d.y, 0.0), 3.5) * 1.15, hall) * share.x * share.x * share.y * share.y * 1.5 * high * high / (far * far + 0.45 * high * high);
+        let face = dot(n, d);
+        if power < 0.002 { continue; }
+        // What the floor and the walls around send back.
+        l.on += r.lamp.rgb * power * 0.07;
+        if face <= 0.0 { continue; }
+        let light = r.lamp.rgb * power * unhidden(u32(r.air.w) + u32(c.y * count.x + c.x), at, p, n);
+        l.on += light * face;
+        l.shine += light * pow(max(dot(n, normalize(d + v)), 0.0), 50.0);
+    }
+    for (var k = 0; k < 16; k++) {
+        let glow = aboard_.glows[k];
+        if u32(glow[1].w) != number { continue; }
+        let to = glow[0].xyz - p;
+        let far = length(to) / glow[0].w;
+        if far >= 1.0 { continue; }
+        let d = normalize(to);
+        let fade = (1.0 - far * far) * (1.0 - far * far) / (1.0 + 14.0 * far * far);
+        l.on += glow[1].rgb * fade * 1.6 * max(dot(n, d) * 0.85 + 0.15, 0.0);
+        l.shine += glow[1].rgb * fade * 1.5 * pow(max(dot(n, normalize(d + v)), 0.0), 30.0);
+    }
+    if r.window.w > 0.5 {
+        let ahead = r.window.w < 1.5;
+        let from_ = select(vec3f(select(1.0, -1.0, r.window.w < 2.5), 0.0, 0.0), vec3f(0.0, 0.0, 1.0), ahead);
+        let far = select(select(r.high.x - p.x, p.x - r.low.x, r.window.w < 2.5), r.high.z - p.z, ahead);
+        l.on += r.window.rgb * max(dot(n, from_) * 0.75 + 0.25, 0.0) * exp(-max(far, 0.0) / (size.y * 0.9)) * near.y;
+    }
+    return l;
+}
+
+// The same for a point of what is drawn.
+fn lit_by_lamps(i: ShipOut) -> Light {
+    let back = vec4f(-aboard_.rot.xyz, aboard_.rot.w);
+    return lighting(u32(i.part + 0.5), i.to_core, normalize(turn(back, i.normal)), -normalize(turn(back, i.at)));
+}
+
 // Inside the bridge. `power` is -1, less when all goes wrong there.
 fn indoors(i: ShipOut) -> vec3f {
     let alarm = clamp(-i.power - 1.0, 0.0, 1.0);
@@ -201,16 +340,16 @@ fn indoors(i: ShipOut) -> vec3f {
     let n = normalize(i.bare);
     // Lamps in the ceiling at the back, sky ahead.
     let deep = smoothstep(0.0, -1.7, p.y);
-    var light = vec3f(0.17, 0.20, 0.26) * (0.75 + 0.25 * n.y);
-    light += vec3f(0.85, 0.92, 1.0) * max(n.y, 0.0) * mix(0.40, 0.16, smoothstep(-6.0, 4.0, p.z));
-    light += vec3f(0.35, 0.5, 0.8) * max(n.z * 0.9 + n.y * 0.4, 0.0) * smoothstep(-9.0, 9.0, p.z) * 0.6;
+    let lamps = lit_by_lamps(i);
+    var light = lamps.on;
+    light += vec3f(0.35, 0.5, 0.8) * max(n.z * 0.9 + n.y * 0.4, 0.0) * smoothstep(-9.0, 9.0, p.z) * 0.35;
     // Screens light the faces and hands of those in the pits.
     light += vec3f(0.15, 0.75, 1.0) * max(n.z * 0.8 + 0.35, 0.0) * deep * 0.9;
     // Strips along the edge of the walkway.
     light += vec3f(0.7, 0.85, 1.0) * exp(-abs(abs(p.x) - 1.75) * 1.6) * smoothstep(0.1, -0.3, p.y) * 0.5;
     light = mix(light * flicker, vec3f(1.0, 0.10, 0.05) * (0.35 + 0.35 * sin(t * 5.0)), alarm * 0.6);
     let rim = pow(1.0 - abs(dot(normalize(i.normal), normalize(i.at))), 3.0);
-    return i.color * light * 1.5 + vec3f(0.10, 0.18, 0.28) * rim * 0.10;
+    return i.color * light * 1.5 + lamps.shine * 0.10 + vec3f(0.10, 0.18, 0.28) * rim * 0.08;
 }
 
 @fragment
@@ -274,14 +413,18 @@ fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
     return vec4f(c * shape * strength * i.power * ripple * flicker, 0.0);
 }
 
+// How many times bigger than a frigate it is: its stern is farther back.
+fn big(i: ShipOut) -> f32 { return select(1.0, 5.0, i.hull.w < -400.0); }
+
 // How worn the hull is here, 0 to 1: zones run into each other.
 fn wear(i: ShipOut) -> f32 {
-    let along = (i.local.z - i.hull.w) / 40.0 - 0.5;
+    let k = big(i);
+    let along = (i.local.z - i.hull.w) / (40.0 * k) - 0.5;
     let slice = i32(floor(along));
     let t = smoothstep(0.15, 0.85, fract(along));
     let port = mix(zone_left(i.hull, 0u, slice), zone_left(i.hull, 0u, slice + 1), t);
     let starboard = mix(zone_left(i.hull, 1u, slice), zone_left(i.hull, 1u, slice + 1), t);
-    return 1.0 - mix(port, starboard, smoothstep(-5.0, 5.0, i.local.x));
+    return 1.0 - mix(port, starboard, smoothstep(-5.0 * k, 5.0 * k, i.local.x));
 }
 
 // What shows through a hole in the hull: decks and walls, lit by fires.
@@ -350,9 +493,11 @@ fn livery(i: ShipOut) -> vec3f {
     let accent = select(vec3f(1.0, 0.42, 0.04), vec3f(0.10, 0.80, 0.95), blue);
     let bright = max(i.color.r, max(i.color.g, i.color.b));
     let shade = clamp(bright / 0.5, 0.0, 1.25);
-    let p = i.local;
+    let k = big(i);
+    // Patterns are as on a frigate, only larger.
+    let p = i.local / k;
     let n = normalize(i.bare);
-    let pixel = length(i.at) * 0.0011;
+    let pixel = length(i.at) * 0.0011 / k;
     let ax = abs(p.x);
     // Machinery, barrels and glass stay as they are.
     let bare = bright < 0.2;
@@ -398,20 +543,23 @@ fn livery(i: ShipOut) -> vec3f {
         return mix(c, dark, q.z * 0.55) * shade;
     }
 
-    let q = plates(p, n, vec2f(13.0, 6.2), pixel);
-    let fine = plates(p + 3.0, n, vec2f(3.6, 1.9), pixel);
+    // Plates stay small, or one could not tell how large the ship is.
+    let close = pixel * k;
+    let q = plates(i.local, n, vec2f(13.0, 6.2) * sqrt(k), close);
+    let fine = plates(i.local + 3.0, n, vec2f(3.6, 1.9) * sqrt(k), close);
+    let huge = plates(i.local + 11.0, n, vec2f(96.0, 46.0), close);
     var lines = 0.0;
-    if i.hull.w > -165.0 {
+    if (i.hull.w > -165.0 || (k > 1.5 && i.hull.w > -800.5)) {
         // The slender one: a coloured bow cut in a chevron, bands around the arch
         // and the engines, a dark keel.
-        let point = p.z - 62.0 - (13.0 - ax) * 1.5 + abs(p.y) * 0.8;
+        let point = p.z - select(62.0, 92.0, k > 1.5) - (13.0 - ax) * 1.5 + abs(p.y) * 0.8;
         c = mix(c, main, cover(point, pixel));
         lines = max(lines, stripe(point + 4.0, 0.9, pixel));
         c = mix(c, main, stripe(point + 11.0, 3.2, pixel));
         let arch = abs(p.z);
         c = mix(c, main, cover(25.0 - arch, pixel) * cover(arch - 9.0, pixel));
         lines = max(lines, stripe(arch - 26.2, 0.7, pixel));
-        let aft = -p.z - 66.0 + abs(p.y) * 1.1;
+        let aft = -p.z - select(66.0, 104.0, k > 1.5) + abs(p.y) * 1.1;
         c = mix(c, main, cover(aft, pixel));
         c = mix(c, plain, stripe(aft - 17.0, 3.0, pixel));
         c = mix(c, deep, stripe(aft - 26.0, 4.0, pixel));
@@ -420,7 +568,7 @@ fn livery(i: ShipOut) -> vec3f {
     } else {
         // The fork: its prongs dipped in colour with jagged edges, slanted claw
         // marks over the body, and a coloured tower.
-        let dip = p.z - 28.0 + jag(p.y * 0.085 + ax * 0.03) * 11.0;
+        let dip = p.z - select(28.0, 64.0, k > 1.5) + jag(p.y * 0.085 + ax * 0.03) * 11.0;
         c = mix(c, main, cover(dip, pixel));
         lines = max(lines, stripe(dip + 3.2, 0.9, pixel));
         c = mix(c, deep, cover(p.z - 104.0 + abs(p.y) * 1.5, pixel));
@@ -429,10 +577,15 @@ fn livery(i: ShipOut) -> vec3f {
             c = mix(c, main, stripe(claw - f32(k) * 21.0 + 21.0, 6.8 - f32(k) * 1.4, pixel));
         }
         lines = max(lines, stripe(claw + 30.5, 0.8, pixel));
-        c = mix(c, main, cover(-128.0 - p.z + abs(p.y) * 0.5, pixel));
+        c = mix(c, main, cover(select(-128.0, -140.0, k > 1.5) - p.z + abs(p.y) * 0.5, pixel));
     }
     // The tower: a coloured collar.
-    if p.y > 29.0 { c = mix(plain, main, cover(p.y - 34.0, pixel) * cover(43.0 - p.y, pixel)); }
+    if k > 1.5 {
+        // The terraces: a line of colour around each, and a collar on the tower.
+        if i.local.y > 130.0 && i.local.z < -100.0 { c = mix(plain, main, max(stripe(i.local.y - 176.0, 4.0, close), cover(i.local.y - 214.0, close) * cover(244.0 - i.local.y, close))); lines = stripe(i.local.y - 168.0, 0.8, close); }
+        c *= 0.86 + 0.28 * huge.x;
+        c = mix(c, main, step(0.90, huge.y) * 0.7);
+    } else if p.y > 29.0 { c = mix(plain, main, cover(p.y - 34.0, pixel) * cover(43.0 - p.y, pixel)); }
     // Some plates were replaced, or belong to something else.
     c = mix(c, plain * 0.72, step(0.93, q.y));
     c = mix(c, deep, step(q.y, 0.05));
@@ -447,10 +600,10 @@ fn field(i: ShipOut) -> vec3f {
     let q = vec2f(i.local.z + i.local.x * 0.6, i.local.y);
     let far = length(i.at);
     // Too thin to be drawn from afar.
-    if far > 420.0 { discard; }
+    if far > 420.0 * big(i) { discard; }
     let cells = honeycomb(q / 1.1);
     let wave = pow(0.5 + 0.5 * sin(q.x * 0.35 + q.y * 0.6 - scene.lens.w * 1.3), 6.0);
-    if cells < 0.90 - 0.35 * clamp(far / 300.0, 0.0, 1.0) - wave * 0.10 { discard; }
+    if cells < 0.90 - 0.35 * clamp(far / (300.0 * big(i)), 0.0, 1.0) - wave * 0.10 { discard; }
     return i.color * (0.10 + 0.75 * wave);
 }
 
@@ -463,11 +616,15 @@ fn aboard(i: ShipOut, alarm: f32) -> vec3f {
     // Walls are not seen from outside the room.
     if dot(i.normal, i.at) > 0.0 && i.state.w < 1.5 { discard; }
     let n = normalize(i.bare);
-    var light = vec3f(0.34, 0.37, 0.42) * (0.8 + 0.2 * n.y);
-    light += vec3f(0.80, 0.86, 0.95) * max(n.y, 0.0) * 0.55;
-    // Rows of lamps light the walls more or less.
-    light += vec3f(0.40, 0.42, 0.46) * (1.0 - abs(n.y)) * (0.75 + 0.25 * sin(p.z * 1.2566 + p.x * 0.6));
+    let lamps = lit_by_lamps(i);
+    var light = lamps.on;
+    if i.part < 0.5 {
+        // In the lift or the shuttle: the lamp of its cabin.
+        let to = vec3f(0.0, 2.45, -0.3) - i.local;
+        light += vec3f(0.85, 0.93, 1.0) * 1.3 * max(dot(n, normalize(to)) * 0.9 + 0.1, 0.0) / (0.5 + dot(to, to));
+    }
     var c = i.color;
+    var polish = 0.06;
     if abs(n.x) > 0.95 || abs(n.y) > 0.6 || abs(n.z) > 0.95 {
         // Plates on the walls and floors.
         let q = select(select(p.xz, p.zy, abs(n.x) > 0.95), p.xy, abs(n.z) > 0.95);
@@ -476,12 +633,15 @@ fn aboard(i: ShipOut, alarm: f32) -> vec3f {
         let edge = min(fract(cell), 1.0 - fract(cell)) * size;
         let width = 0.014 + length(i.at) * 0.0011;
         let seam = smoothstep(width, 0.0, min(edge.x, edge.y));
-        c *= (0.86 + 0.28 * hash(vec3f(floor(cell), 3.0)).x) * (1.0 - 0.6 * seam * clamp(6.0 / length(i.at), 0.0, 1.0));
+        let own = hash(vec3f(floor(cell), 3.0));
+        // Some plates of the floor are more polished than others.
+        if n.y > 0.6 { polish = 0.10 + 0.22 * own.y * own.y; }
+        c *= (0.80 + 0.36 * own.x) * (1.0 - 0.6 * seam * clamp(6.0 / length(i.at), 0.0, 1.0));
     }
     light = mix(light, vec3f(1.0, 0.10, 0.05) * (0.35 + 0.35 * sin(t * 5.0)), alarm * 0.4);
     // Polished: what grazes it shines a little.
     let rim = pow(1.0 - abs(dot(normalize(i.normal), normalize(i.at))), 4.0);
-    return c * light * 1.5 + vec3f(0.12, 0.16, 0.22) * rim * 0.22;
+    return c * light * 1.5 + lamps.shine * polish + light * rim * 0.05;
 }
 
 fn painted(i: ShipOut) -> vec4f {
@@ -513,7 +673,7 @@ fn painted(i: ShipOut) -> vec4f {
     if i.hull.z > 0.5 && i.hull.z < 2.5 && i.part == 0.0 {
         worn = wear(i);
         // Above 0, the plates are gone.
-        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 + 11.0, 5);
+        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 / (0.4 + 0.6 * big(i)) + 11.0, 5);
         hole = select(-1.0, hole, worn > 0.3);
         if hole > 0.0 {
             let edge = smoothstep(0.010, 0.0, hole);
@@ -529,12 +689,17 @@ fn painted(i: ShipOut) -> vec4f {
     }
     let hue = livery(i);
     let n = normalize(i.normal);
+    if i.hull.y > 0.5 && i.hull.z < 0.5 {
+        // Parked in a hangar.
+        let lamps = lit_by_lamps(i);
+        return vec4f(hue * lamps.on * 1.5 + lamps.shine * 0.25, nearness(i.at));
+    }
     let eye = normalize(-i.at);
     let sun = max(dot(n, scene.sun.xyz), 0.0);
     let gleam = pow(max(dot(reflect(-scene.sun.xyz, n), eye), 0.0), 24.0);
     let rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0);
     // Burns spread as the hull is damaged.
-    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - worn)) * worn;
+    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55 / (0.5 + 0.5 * big(i)), 3) + 0.35 * (1.0 - worn)) * worn;
     // Soot around the holes.
     let soot = smoothstep(-0.085, -0.003, hole) * 0.92;
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
@@ -553,7 +718,7 @@ fn painted(i: ShipOut) -> vec4f {
     if i.state.z > 0.0 {
         // Lit by the matter around the hole.
         let d = length(i.to_core);
-        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d + 500.0);
+        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d / (big(i) * big(i)) + 500.0);
     }
     return vec4f(c, nearness(i.at));
 }
@@ -585,7 +750,7 @@ fn shield_fragment(i: ShipOut) -> @location(0) vec4f {
     let fade = (1.0 - d) * (1.0 - d);
     let wave = exp(-pow((d - age * 0.95) * 7.0, 2.0)) * (1.0 - d);
     let rim = 1.0 - abs(dot(normalize(i.normal), normalize(i.at)));
-    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0) / 5.5);
+    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0 * big(i)) / (5.5 * sqrt(big(i))));
     let light = fresh * fresh * (fade * (0.28 + 1.1 * cells) + wave * (0.35 + 0.9 * cells)) * (0.55 + 0.9 * rim);
     return vec4f(mix(i.color, vec3f(0.75, 0.9, 1.0), 0.3 + 0.4 * fade) * light * 1.5, 0.0);
 }

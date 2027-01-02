@@ -1,6 +1,6 @@
 //! The screen where a new battle is created.
 
-use battle_core::rules::{ENDLESS, MOST_FIGHTERS, MOST_FRIGATES, Rules, Skill};
+use battle_core::rules::{ENDLESS, MOST_FIGHTERS, MOST_FRIGATES, MOST_MOTHERSHIPS, Rules, Skill};
 use battle_core::sim::{SQUAD, Team};
 use egui::{Color32, RichText, Slider, Ui, vec2};
 
@@ -24,8 +24,8 @@ const SIZES: [(f32, &str); 4] = [(0.6, "Petit"), (1.0, "Normal"), (1.6, "Grand")
 fn presets() -> [(&'static str, &'static str, Rules); 4] {
     [
         ("Escarmouche", "Petits groupes, une frégate chacun, une flotte de renfort. 10 minutes.", Rules::skirmish()),
-        ("Bataille", "300 vaisseaux. Le premier à 2000 points gagne, ou le meilleur après 20 minutes.", Rules::battle()),
-        ("Guerre totale", "600 vaisseaux parmi des épaves, trois flottes de renfort. 30 minutes.", Rules::total_war()),
+        ("Bataille", "300 vaisseaux et un vaisseau mère par camp. Le premier à 2000 points gagne, ou le meilleur après 20 minutes.", Rules::battle()),
+        ("Guerre totale", "600 vaisseaux et deux vaisseaux mères parmi des épaves, trois flottes de renfort. 30 minutes.", Rules::total_war()),
         ("Sans fin", "300 vaisseaux et des renforts illimités : la bataille ne s'arrête jamais.", Rules::default()),
     ]
 }
@@ -79,7 +79,7 @@ pub fn draw(ui: &mut Ui, s: &mut Settings, host: bool) -> Option<Done> {
             c[1].checkbox(&mut s.cooperative, "Tous les joueurs dans ton camp");
         });
     }
-    let total: u32 = s.rules.fleets.iter().map(|f| f.fighters + f.frigates).sum();
+    let total: u32 = s.rules.fleets.iter().map(|f| f.fighters + f.frigates + f.motherships).sum();
     let (color, note) = if total > MANY {
         (AMBER, format!("{total} vaisseaux au départ : il faut une bonne carte graphique."))
     } else {
@@ -153,6 +153,11 @@ fn fleets(ui: &mut Ui, r: &mut Rules, side: Team) {
             ui.add(Slider::new(&mut f.frigates, 0..=MOST_FRIGATES));
         }
         ui.end_row();
+        ui.label("Vaisseaux mères");
+        for f in &mut r.fleets {
+            ui.add(Slider::new(&mut f.motherships, 0..=MOST_MOTHERSHIPS));
+        }
+        ui.end_row();
         ui.label("Pilotes");
         for (i, f) in r.fleets.iter_mut().enumerate() {
             pick(ui, ["blue", "red"][i], &mut f.skill, 110.0, &[(Skill::Rookie, "Débutants"), (Skill::Regular, "Confirmés"), (Skill::Ace, "As")]);
@@ -181,7 +186,7 @@ fn ending(ui: &mut Ui, r: &mut Rules) {
         pick(ui, "waves", &mut r.waves, 190.0, &[(ENDLESS, "Illimités"), (0, "Aucun"), (1, "1 flotte de plus"), (2, "2 flottes de plus"), (3, "3 flottes de plus"), (5, "5 flottes de plus")]);
     });
     line(ui, "Délai de retour", |ui| ui.add(Slider::new(&mut r.delay, 2..=60).suffix(" s")));
-    let about = if r.waves < ENDLESS { "Un camp qui n'a plus de vaisseau perd aussitôt." } else { "Un chasseur vaut 1 point, une frégate 10." };
+    let about = if r.waves < ENDLESS { "Un camp qui n'a plus de vaisseau perd aussitôt." } else { "Un chasseur vaut 1 point, une frégate 10, un vaisseau mère 100." };
     ui.label(RichText::new(about).size(14.0).color(SOFT));
 }
 

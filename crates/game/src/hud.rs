@@ -148,6 +148,7 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.volume, 0.0..=1.0).text("volume"));
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
     ui.checkbox(&mut s.help, "Aide à la visée : les tirs vont vers la cible proche du viseur");
+    ui.checkbox(&mut s.shadows, "Ombres à bord des grands vaisseaux (à décocher si le jeu rame)");
     ui.checkbox(&mut s.invert, "Inverser haut et bas");
 }
 
@@ -304,10 +305,10 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     }
     // On the bridge, only what one sees through the windows.
     let inside = f.walk.is_some() || f.pilot.helm && !f.camera_outside;
-    let eye = me.rot.conjugate().rotate(f.camera.pos - me.pos) - floor(me.state.team);
+    let eye = me.rot.conjugate().rotate(f.camera.pos - me.pos) - floor(me.state.model());
     let at = |p: Vec3| at(p).filter(|_| !inside || seen_from(eye, me.rot.conjugate().rotate(p - f.camera.pos).normalized_or(Vec3::FORWARD)));
     // In the rooms of the hull, there is nothing to see through the walls.
-    let clear = clear && !f.walk.is_some_and(|w| w.inside().below(me.state.team));
+    let clear = clear && !f.walk.is_some_and(|w| w.inside().below(me.state.model()));
     if clear {
         markers(ctx, &paint, f, me, &at);
         folds(&paint, f, me, &at);
@@ -353,7 +354,7 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
     if let Some(w) = f.walk {
         let lost = |gun| f.battle.gun_lost(gun);
         let what = match w.near() {
-            Near::Seat => "E : s'asseoir et commander la frégate".to_owned(),
+            Near::Seat => format!("E : s'asseoir et commander {}", if me.state.class == Class::Mothership { "le vaisseau mère" } else { "la frégate" }),
             Near::Fighter(_) => "E : monter dans ce chasseur et décoller".to_owned(),
             Near::Gun(gun) if lost(gun) => "Tourelle détruite".to_owned(),
             Near::Gun(gun) if gun < HEAVY => "E : prendre cette tourelle d'artillerie".to_owned(),
@@ -362,6 +363,11 @@ pub fn flight(ctx: &egui::Context, f: &Flight) {
                 let floors: Vec<String> = STOPS.iter().enumerate().map(|(i, s)| format!("{} : {s}", i + 1)).collect();
                 text(&paint, centre + vec2(0.0, 86.0), Align2::CENTER_CENTER, 15.0, SOFT, &floors.join("     "));
                 format!("Ascenseur : {}     E : étage suivant", STOPS[stop])
+            }
+            Near::Shuttle(stop) => {
+                let all: Vec<String> = w.stations().enumerate().map(|(i, s)| format!("{} : {s}", i + 1)).collect();
+                text(&paint, centre + vec2(0.0, 86.0), Align2::CENTER_CENTER, 15.0, SOFT, &all.join("     "));
+                format!("Navette : {}     E : station suivante", w.stations().nth(stop).unwrap_or_default())
             }
             Near::Nothing => String::new(),
         };
@@ -601,7 +607,7 @@ fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &im
             continue;
         }
         let dist = (s.pos - me.pos).length();
-        if s.state.class == Class::Frigate {
+        if s.state.class.big() {
             frigates.push((id as u32, dist, s));
         } else if dist < MARKED * 1.2 && !(dist < 150.0 && f.battle.squad().iter().flatten().any(|w| w.0 == id)) {
             // Wingmen in formation need no frame.
@@ -609,10 +615,10 @@ fn markers(ctx: &egui::Context, paint: &Painter, f: &Flight, me: &Shown, at: &im
         }
     }
 
-    let seen = frigates.iter().filter(|(id, dist, s)| near(*dist, MARKED_FRIGATE) > 0.0 && looked_at(s.pos, half_of(s, *dist), *id));
+    let seen = frigates.iter().filter(|(id, dist, s)| near(*dist, MARKED_FRIGATE * s.state.model().scale().sqrt()) > 0.0 && looked_at(s.pos, half_of(s, *dist), *id));
     let frigate = closest(seen.map(|(id, dist, _)| (*id, *dist)), shown[1]);
     for (id, dist, s) in &frigates {
-        let light = near(*dist, MARKED_FRIGATE) * fade(*id, frigate == Some(*id));
+        let light = near(*dist, MARKED_FRIGATE * s.state.model().scale().sqrt()) * fade(*id, frigate == Some(*id));
         // The target has its own, larger frame.
         if light > 0.0
             && *id as u16 != f.target

@@ -11,14 +11,13 @@ use battle_core::wrecks::{piece_of, pieces};
 pub(super) const ZONE: u32 = 1024;
 
 /// Meshes of the pieces of blue frigates, red ones, and fighters, then a torn plate.
-pub const MESHES: usize = 7 + 7 + 4 + 1;
+pub const MESHES: usize = 7 * 4 + 4 + 1;
 pub const PLATE: usize = MESHES - 1;
 /// The place of a piece among those.
 pub fn mesh_of(class: Class, team: Team, number: usize) -> usize {
     number + match (class, team) {
-        (Class::Frigate, Team::Blue) => 0,
-        (Class::Frigate, Team::Red) => 7,
-        (Class::Fighter, _) => 14,
+        (Class::Fighter, _) => 28,
+        _ => 7 * Model::of(class, team) as usize,
     }
 }
 
@@ -27,43 +26,46 @@ fn normal(v: &Vertex) -> Vec3 {
 }
 
 /// Bent plates and beams around the holes of each zone.
-pub(super) fn open_zones(mesh: &mut Vec<Vertex>, team: Team) {
+pub(super) fn open_zones(mesh: &mut Vec<Vertex>, model: Model) {
     let mut by_zone: [Vec<[Vertex; 3]>; ZONES] = std::array::from_fn(|_| Vec::new());
     let mut rng = Rng::new(41);
+    let k = model.scale();
+    // How much bigger what sticks out is, and how many.
+    let (big, many) = if model.mother() { (2.6, 70) } else { (1.0, 26) };
     let mut b = Builder::default();
     // Large triangles cross several zones: points are picked all over them.
     for t in mesh.chunks_exact(3).filter(|t| (t[0].kind as u32) < 2) {
         let area = (at(&t[1]) - at(&t[0])).cross(at(&t[2]) - at(&t[0])).length() * 0.5;
-        for _ in 0..(area / 22.0 + rng.unit()) as usize {
+        for _ in 0..(area / (22.0 * k * k) + rng.unit()) as usize {
             let (u, v) = (rng.unit(), rng.unit());
             let (u, v) = if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) };
             let p = at(&t[0]) + (at(&t[1]) - at(&t[0])) * u + (at(&t[2]) - at(&t[0])) * v;
             let mut spot = [t[0], t[1], t[2]];
             spot[0].pos = [p.x, p.y, p.z];
-            by_zone[zone_at(team, p)].push(spot);
+            by_zone[zone_at(model, p)].push(spot);
         }
     }
     for (zone, spots) in by_zone.iter().enumerate().filter(|z| !z.1.is_empty()) {
         b.tag = (zone as u32 + 1) * ZONE;
-        for k in 0..26 {
+        for k in 0..many {
             let t = &spots[(rng.unit() * spots.len() as f32) as usize % spots.len()];
             let (p, n) = (at(&t[0]), normal(&t[0]));
             let along = (at(&t[2]) - at(&t[1])).normalized_or(Vec3::FORWARD);
             let across = n.cross(along);
             if k % 2 == 0 {
                 let lean = (n * rng.range(0.5, 1.3) + along * rng.range(-0.8, 0.8) + across * rng.range(-0.8, 0.8)).normalized_or(n);
-                rib(&mut b, p - n * 1.5, p + lean * rng.range(2.0, 5.5), rng.range(0.12, 0.3));
+                rib(&mut b, p - n * (1.5 * big), p + lean * (rng.range(2.0, 5.5) * big), rng.range(0.12, 0.3) * big);
                 continue;
             }
             // Peeled off, held by one side.
-            let (wide, long) = (rng.range(1.0, 2.6), rng.range(1.8, 4.6));
+            let (wide, long) = (rng.range(1.0, 2.6) * big, rng.range(1.8, 4.6) * big);
             let up = n * rng.range(0.45, 1.1) + across * 0.8;
             let tip = p + up * long;
             let (a, c) = (p - along * wide, p + along * wide);
             let (d, e) = (tip + along * (wide * rng.range(0.2, 1.0)), tip - along * (wide * rng.range(0.2, 1.0)));
             let burnt = t[1].color.map(|c| c * rng.range(0.18, 0.5));
             b.quad([a, c, d, e], p - n * 9.0, burnt, Paint::Plain);
-            b.quad([d, e, e + up * 0.22, d + up * 0.22], p - n * 9.0, burnt, Paint::Hot);
+            b.quad([d, e, e + up * (0.22 * big), d + up * (0.22 * big)], p - n * 9.0, burnt, Paint::Hot);
         }
     }
     mesh.extend(b.out);
@@ -73,8 +75,8 @@ pub(super) fn open_zones(mesh: &mut Vec<Vertex>, team: Team) {
 pub fn all() -> [Vec<Vertex>; MESHES] {
     let cut = |class, team, mesh: &[Vertex]| break_up(class, team, mesh);
     let mut out: Vec<Vec<Vertex>> = Vec::with_capacity(MESHES);
-    for team in [Team::Blue, Team::Red] {
-        out.extend(cut(Class::Frigate, team, &frigates::frigate(team).hull));
+    for model in Model::ALL {
+        out.extend(cut(model.class(), model.team(), &frigates::big_ship(model).hull));
     }
     out.extend(cut(Class::Fighter, Team::Blue, &fighter()));
     out.push(plate());
@@ -83,11 +85,11 @@ pub fn all() -> [Vec<Vertex>; MESHES] {
 
 /// Cuts a ship along uneven edges.
 fn break_up(class: Class, team: Team, mesh: &[Vertex]) -> Vec<Vec<Vertex>> {
-    let big = class == Class::Frigate;
+    let (big, s) = (class.big(), if class.big() { Model::of(class, team).scale() } else { 1.0 });
     let all = parts(class, team);
     // How far the edges wander, how small the bits are there, and how far the
     // metal is hot, then charred.
-    let (amp, scale, small, hot, char) = if big { (4.5, 0.16, 2.2, 0.8, 7.0) } else { (0.35, 2.2, 0.28, 0.10, 0.7) };
+    let (amp, scale, small, hot, char) = if big { (4.5 * s, 0.16 / s, 2.2 * s, 0.8 * s, 7.0 * s) } else { (0.35, 2.2, 0.28, 0.10, 0.7) };
     let owner = |p: Vec3| {
         let q = p * scale;
         piece_of(class, team, p + vec3(wave(q, 1.0), wave(q, 4.0), wave(q, 8.0)) * amp)
@@ -145,8 +147,8 @@ fn break_up(class: Class, team: Team, mesh: &[Vertex]) -> Vec<Vec<Vertex>> {
 
 /// The decks, walls and beams of a piece, laid bare where it was torn off.
 fn inside(b: &mut Builder, class: Class, team: Team, n: usize, owner: &dyn Fn(Vec3) -> usize) {
-    let big = class == Class::Frigate;
-    let k = if big { 1.0 } else { 0.1 };
+    let big = class.big();
+    let k = if big { Model::of(class, team).scale() } else { 0.1 };
     let mut rng = Rng::new(n as u64 + 7);
     for block in &pieces(class, team)[n].blocks {
         let (low, high) = (block.low, block.high);
@@ -212,14 +214,14 @@ mod tests {
     #[test]
     fn pieces_make_up_the_whole_ship() {
         let all = all();
-        for (class, team) in [(Class::Frigate, Team::Blue), (Class::Frigate, Team::Red), (Class::Fighter, Team::Blue)] {
+        for (class, team) in [(Class::Frigate, Team::Blue), (Class::Frigate, Team::Red), (Class::Mothership, Team::Blue), (Class::Mothership, Team::Red), (Class::Fighter, Team::Blue)] {
             for (n, p) in pieces(class, team).iter().enumerate() {
                 let mesh = &all[mesh_of(class, team, n)];
                 let far = mesh.iter().map(|v| (at(v) - p.middle).length()).fold(0.0, f32::max);
                 println!("{class:?} {team:?} {n}: {} triangles, {far:.0} m for {:.0}", mesh.len() / 3, p.radius);
-                assert!(mesh.len() > 300 && far < p.radius * 1.5 + 14.0);
+                assert!(mesh.len() > 300 && far < p.radius * 1.5 + 14.0 * if class == Class::Mothership { 6.0 } else { 1.0 });
             }
         }
-        assert!(all.iter().map(|m| m.len()).sum::<usize>() < 3_000_000);
+        assert!(all.iter().map(|m| m.len()).sum::<usize>() < 6_000_000);
     }
 }

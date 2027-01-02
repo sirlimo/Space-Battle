@@ -13,6 +13,8 @@ pub struct Settings {
     /// Shots bend towards a target close to the sight.
     pub help: bool,
     pub cockpit: bool,
+    /// Lamps cast shadows in the rooms of big ships.
+    pub shadows: bool,
     /// Of the last battle created.
     pub rules: Rules,
     pub cooperative: bool,
@@ -23,7 +25,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { volume: 0.6, sensitivity: 1.0, invert: false, help: true, cockpit: false, rules: Rules::battle(), cooperative: true, side: Team::Blue, players: 40 }
+        Settings { volume: 0.6, sensitivity: 1.0, invert: false, help: true, cockpit: false, shadows: true, rules: Rules::battle(), cooperative: true, side: Team::Blue, players: 40 }
     }
 }
 
@@ -47,6 +49,7 @@ impl Settings {
                 ("invert", Some(n)) => s.invert = n != 0.0,
                 ("help", Some(n)) => s.help = n != 0.0,
                 ("cockpit", Some(n)) => s.cockpit = n != 0.0,
+                ("shadows", Some(n)) => s.shadows = n != 0.0,
                 ("players", Some(n)) => s.players = n.clamp(2.0, 40.0) as u32,
                 ("cooperative", Some(n)) => s.cooperative = n != 0.0,
                 ("red_side", Some(n)) => s.side = if n != 0.0 { Team::Red } else { Team::Blue },
@@ -65,6 +68,7 @@ impl Settings {
             ("invert", self.invert as u8 as f32),
             ("help", self.help as u8 as f32),
             ("cockpit", self.cockpit as u8 as f32),
+            ("shadows", self.shadows as u8 as f32),
             ("cooperative", self.cooperative as u8 as f32),
             ("red_side", (self.side == Team::Red) as u8 as f32),
             ("players", self.players as f32),
@@ -80,14 +84,16 @@ impl Settings {
     }
 }
 
-fn rules_by_name(r: &Rules) -> [(&'static str, f32); 19] {
+fn rules_by_name(r: &Rules) -> [(&'static str, f32); 21] {
     let [blue, red] = r.fleets;
     [
         ("blue_fighters", blue.fighters as f32),
         ("blue_frigates", blue.frigates as f32),
+        ("blue_motherships", blue.motherships as f32),
         ("blue_skill", blue.skill as u8 as f32),
         ("red_fighters", red.fighters as f32),
         ("red_frigates", red.frigates as f32),
+        ("red_motherships", red.motherships as f32),
         ("red_skill", red.skill as u8 as f32),
         ("squad", r.squad as f32),
         ("size", r.size),
@@ -114,9 +120,11 @@ fn set_rule(r: &mut Rules, name: &str, n: f32) {
     match name {
         "blue_fighters" => blue.fighters = count,
         "blue_frigates" => blue.frigates = count,
+        "blue_motherships" => blue.motherships = count,
         "blue_skill" => blue.skill = skill,
         "red_fighters" => red.fighters = count,
         "red_frigates" => red.frigates = count,
+        "red_motherships" => red.motherships = count,
         "red_skill" => red.skill = skill,
         "squad" => r.squad = count,
         "size" => r.size = n,
@@ -142,8 +150,8 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip_and_nonsense() {
         let mut rules = Rules { squad: 2, minutes: 45, waves: 2, delay: 9, friendly_fire: true, damage: 1.5, shield: 0.0, hull: 0.7, jumps: false, ..Rules::total_war() };
-        rules.fleets[1] = battle_core::rules::Fleet { fighters: 33, frigates: 0, skill: Skill::Ace };
-        let s = Settings { volume: 0.25, sensitivity: 1.5, invert: true, help: false, cockpit: true, rules, cooperative: false, side: Team::Red, players: 12 };
+        rules.fleets[1] = battle_core::rules::Fleet { fighters: 33, frigates: 0, motherships: 2, skill: Skill::Ace };
+        let s = Settings { volume: 0.25, sensitivity: 1.5, invert: true, help: false, cockpit: true, shadows: false, rules, cooperative: false, side: Team::Red, players: 12 };
         assert!(Settings::parse(&s.text()) == s);
         let odd = Settings::parse("volume=NaN\nred_fighters=-4\nblue_fighters=9999\n???\nsensitivity=99");
         assert!(odd.volume == 0.6 && odd.rules.fleets.map(|f| f.fighters) == [350, 0] && odd.sensitivity == 3.0);
