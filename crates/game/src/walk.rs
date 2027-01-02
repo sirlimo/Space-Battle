@@ -69,6 +69,9 @@ pub struct Inside {
     /// Where the shuttle is, and whether it has stopped.
     pub shuttle: Vec3,
     pub waits: bool,
+    /// Which way they face, and where they are in their step.
+    pub turn: f32,
+    pub stride: f32,
 }
 
 impl Inside {
@@ -79,7 +82,7 @@ impl Inside {
     /// Of someone who stands still there, for pictures.
     pub fn shown(model: Model, eye: Vec3, ground: f32) -> Inside {
         let near = deck(model).stations.iter().min_by(|a, b| (a.at - eye).length().total_cmp(&(b.at - eye).length()));
-        Inside { eye, lift: ground, still: true, shuttle: near.map_or(NOWHERE, |s| s.at), waits: true }
+        Inside { eye, lift: ground, still: true, shuttle: near.map_or(NOWHERE, |s| s.at), waits: true, turn: 0.0, stride: 0.0 }
     }
 }
 
@@ -116,7 +119,7 @@ impl Walker {
     }
 
     pub fn inside(&self) -> Inside {
-        Inside { eye: vec3(self.at[0], self.height + TALL + self.stride.sin() * 0.022, self.at[1]), lift: self.lift, still: self.still(), shuttle: self.shuttle, waits: self.waits() }
+        Inside { eye: vec3(self.at[0], self.height + TALL + self.stride.sin() * 0.022, self.at[1]), lift: self.lift, still: self.still(), shuttle: self.shuttle, waits: self.waits(), turn: self.turn[0], stride: self.stride }
     }
 
     fn still(&self) -> bool {

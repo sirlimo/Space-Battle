@@ -6,6 +6,7 @@ mod decks;
 mod film;
 mod hud;
 mod instruments;
+mod lamps;
 mod mesh;
 mod pilot;
 mod render;
@@ -724,6 +725,7 @@ impl App {
             textures: out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
+        screen.renderer.shadows = self.settings.shadows;
         screen.renderer.draw(&self.scene.camera, &frame, ui);
 
         if leave {

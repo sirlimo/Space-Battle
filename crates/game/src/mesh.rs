@@ -458,7 +458,8 @@ fn slim_hull() -> Vec<Vertex> {
     // What the turrets stand on. Each reaches down into the hull.
     for (mounts, r) in [(&mounts(Model::Slim).heavy[..], 5.6), (&mounts(Model::Slim).flak[..], 1.7)] {
         for m in mounts {
-            let inwards = if m.below { 9.0 } else { -9.0 };
+            // Those on the roof of the bridge must not show through its ceiling.
+            let inwards = if m.below { 9.0 } else if m.pos.y > 50.0 { -0.2 } else { -9.0 };
             b.loft(&[disc(m.pos, r), disc(m.pos + vec3(0.0, inwards, 0.0), r * 1.15)], HULL, Paint::Plain);
         }
     }

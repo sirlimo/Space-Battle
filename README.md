@@ -79,6 +79,15 @@ Une tourelle tenue par un joueur (`guns::Hand`) tire là où pointent ses canons
 Pour les tests : `--board` vole jusque dans un hangar, `AT=x,y,z` place alors le joueur ailleurs à bord, et
 `--model angle,hauteur,x,-9,équipe,z` montre une salle.
 
+### Lumière à bord
+
+`lamps.rs` donne à chaque salle sa lumière (`mood`) et une grille de lampes sous son plafond : un point d'une salle
+ne regarde que les quatre lampes autour de lui (`lighting` dans les shaders), et aucune lumière ne traverse les murs.
+Les douze lampes les plus proches du joueur ont une carte d'ombre, dessinée d'en haut. Celles des quatre premières
+suivent l'équipage, les portes et l'ombre du joueur lui-même ; les autres ne sont dessinées qu'une fois
+(`Keeper`). Les réacteurs, hologrammes et pupitres éclairent aussi ce qui les entoure. « Ombres à bord » dans les
+options retire les cartes d'ombre. Tout est calculé : il n'y a ni texture ni fichier de plus dans le jeu.
+
 ### Vaisseaux mères
 
 Cinq fois la longueur d'une frégate : 1600 m. Les réglages de la partie en donnent zéro à deux par camp. Ils se

@@ -15,6 +15,7 @@ use crate::mesh::FIGHTER_CORE;
 use crate::decks::{self, MAIN, Room, deck};
 use crate::mesh::bridge::{self, Pose, Sailor};
 use crate::mesh::rooms;
+use crate::lamps::{self, Aboard};
 use crate::walk::Inside;
 use crate::mesh::cockpit::{self, EYE};
 use crate::mesh::displays::Display;
@@ -163,7 +164,7 @@ impl Scene {
             add_core(&mut frame, -eye, Quat::IDENTITY, class, team, self.seconds, 0.0, [0.0; 2], 0);
             std::mem::swap(&mut frame.world, &mut frame.near);
             add_rooms(&mut frame, -eye, Quat::IDENTITY, model, Some(Inside::shown(model, eye, ground)), 0.0);
-            add_parked(&mut frame, -eye, Quat::IDENTITY, model);
+            add_parked(&mut frame, -eye, Quat::IDENTITY, model, true);
             std::mem::swap(&mut frame.world, &mut frame.near);
             return frame;
         }
@@ -331,7 +332,7 @@ impl Scene {
                 from_inside(&mut frame, s.state.model(), glows);
             }
             if s.state.class.big() && !below && at.length() < 2500.0 * s.state.model().scale() {
-                add_parked(&mut frame, at, s.rot, s.state.model());
+                add_parked(&mut frame, at, s.rot, s.state.model(), false);
             }
             if let (Class::Fighter, Some(ship)) = (s.state.class, frame.world.fighters.last_mut()) {
                 ship.hull[0] = pattern(id);
@@ -350,7 +351,7 @@ impl Scene {
                 }
                 add_rooms(&mut frame, at, s.rot, s.state.model(), self.walk, hit * 0.5);
                 if below {
-                    add_parked(&mut frame, at, s.rot, s.state.model());
+                    add_parked(&mut frame, at, s.rot, s.state.model(), true);
                 }
                 if !near {
                     std::mem::swap(&mut frame.world, &mut frame.near);
@@ -896,9 +897,10 @@ fn add_bridge(frame: &mut Frame, at: Vec3, rot: Quat, model: Model, alarm: f32) 
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0], light[1], light[2], -1.0 - alarm],
             state: arr(place, 0.0),
-            ..Default::default()
+            hull: [lamps::bridge_number(deck(model)) as f32, 0.0, 0.0, 0.0],
         });
     };
+    frame.aboard = Some(Aboard { model, at, rot });
     put(0, Vec3::ZERO, Quat::IDENTITY);
     add_crew(&bridge::crew(), t, &mut put);
 }
@@ -962,7 +964,10 @@ fn from_inside(frame: &mut Frame, model: Model, glows: usize) {
 fn add_rooms(frame: &mut Frame, at: Vec3, rot: Quat, model: Model, walk: Option<Inside>, alarm: f32) {
     let light = team_light(model.team()).map(|c| c * 0.8);
     let (t, d) = (frame.seconds, deck(model));
-    let mut put = |mesh: usize, place: Vec3, turn: Quat, size: f32| {
+    frame.aboard = Some(Aboard { model, at, rot });
+    // The shadow of the player, who does not see their own body.
+    let shade = std::cell::Cell::new(false);
+    let put = |frame: &mut Frame, mesh: usize, place: Vec3, turn: Quat, size: f32| {
         let r = rot * turn;
         frame.world.bridge[mesh].push(ShipInstance {
             place: arr(at + rot.rotate(place), size),
@@ -970,9 +975,11 @@ fn add_rooms(frame: &mut Frame, at: Vec3, rot: Quat, model: Model, walk: Option<
             tint: [light[0], light[1], light[2], -1.0 - alarm],
             // The last one tells it from the bridge, see `indoors`.
             state: arr(place, if mesh >= bridge::MESHES + rooms::VEIL { 2.0 } else { 1.0 }),
-            ..Default::default()
+            // The corners of the rooms themselves say which one they belong to.
+            hull: [if mesh == bridge::MESHES + model as usize { -1.0 } else { lamps::room_at(d, place) as f32 }, if shade.get() { 1.0 } else { 0.0 }, 0.0, 0.0],
         });
     };
+    let mut put = |mesh: usize, place: Vec3, turn: Quat, size: f32| put(frame, mesh, place, turn, size);
     let upright = |a: f32| Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), a);
     use std::f32::consts::{FRAC_PI_2, PI};
     let mut doors = |place: Vec3, turn: f32, open: f32| {
@@ -1024,10 +1031,21 @@ fn add_rooms(frame: &mut Frame, at: Vec3, rot: Quat, model: Model, walk: Option<
     let around = d.crew.iter().filter(|s| (s.at - eye).length() < 70.0 && (s.at.y - eye.y).abs() < 9.0);
     let around: Vec<Sailor> = around.copied().collect();
     add_crew(&around, t, &mut |mesh, place, turn| put(mesh, place, turn, 1.0));
+    if let Some(w) = walk {
+        shade.set(true);
+        let (at, facing) = (w.eye - vec3(0.0, 1.68, 0.0), upright(w.turn));
+        put(2, at, facing, 1.0);
+        put(3, at + vec3(0.0, bridge::NECK[1], 0.0), facing, 1.0);
+        for side in [-1.0, 1.0] {
+            let swing = Quat::from_axis_angle(vec3(1.0, 0.0, 0.0), (w.stride * 0.5).sin() * 0.5 * side);
+            put(5, at + facing.rotate(vec3(side * 0.10, bridge::HIP, 0.0)), facing * swing, 1.0);
+        }
+    }
 }
 
 /// The fighters that wait in the hangars.
-fn add_parked(frame: &mut Frame, at: Vec3, rot: Quat, model: Model) {
+/// `inside` for a player who is in the rooms too.
+fn add_parked(frame: &mut Frame, at: Vec3, rot: Quat, model: Model, inside: bool) {
     let light = team_light(model.team()).map(|c| c * 0.8);
     for (n, p) in deck(model).props.iter().filter(|p| p.kind == decks::Kind::Fighter).enumerate() {
         let r = rot * Quat::from_axis_angle(vec3(0.0, 1.0, 0.0), p.turn as f32 * std::f32::consts::FRAC_PI_2);
@@ -1035,7 +1053,7 @@ fn add_parked(frame: &mut Frame, at: Vec3, rot: Quat, model: Model) {
             place: arr(at + rot.rotate(p.at + vec3(0.0, 2.0, 0.0)), 1.0),
             rot: [r.x, r.y, r.z, r.w],
             tint: [light[0], light[1], light[2], 0.0],
-            hull: [1.0 + (n % 3) as f32, 0.0, 0.0, 0.0],
+            hull: [1.0 + (n % 3) as f32, if inside { lamps::room_at(deck(model), p.at) as f32 } else { 0.0 }, 0.0, 0.0],
             ..Default::default()
         });
     }

@@ -1,6 +1,7 @@
 //! What the rooms of a frigate look like, see `decks` for where they are.
 
 use super::*;
+use crate::lamps::{self, lights, number};
 use crate::decks::{DOOR_HIGH, Deck, Kind, Prop, Room, SHAFT, Zone, deck};
 
 /// The rooms of each `Model`, then what moves in them: one of the two
@@ -27,7 +28,7 @@ const LAMP: [f32; 3] = [0.75, 0.88, 1.0];
 const FIELD: [f32; 3] = [0.25, 0.75, 1.0];
 
 /// The colour of what works in a room, and of its signs.
-fn accent(room: Room) -> [f32; 3] {
+pub fn accent(room: Room) -> [f32; 3] {
     match room {
         Room::Engines => [1.0, 0.45, 0.15],
         Room::Hangar => [1.0, 0.75, 0.25],
@@ -118,6 +119,8 @@ fn walls(b: &mut Builder, d: &Deck, k: &Zone) {
                     let p = |i: usize, up: f32| vec3(k.sides(w[i])[side] - s * 0.02, k.heights(w[i])[0] + up, w[i]);
                     b.quad([p(0, low), p(1, low), p(1, high), p(0, high)], p(0, low) + vec3(s, 0.0, 0.0), color, paint);
                 };
+                // Painted below it, in the colour of the room.
+                band(b, 0.09, 1.12, mix([0.10, 0.11, 0.13], tint, if tint == LAMP { 0.05 } else { 0.26 }), Paint::Plain);
                 band(b, 1.12, 1.24, HULL, Paint::Team);
                 band(b, 0.04, 0.09, tint.map(|c| c * 0.55), Paint::Light);
             }
@@ -167,7 +170,7 @@ fn walls(b: &mut Builder, d: &Deck, k: &Zone) {
             flat(b, 0, 0.0, t, k.z, TRIM, Paint::Plain);
         }
     } else {
-        flat(b, 0, 0.0, [0.0, 1.0], k.z, mix(FLOOR, tint, 0.04), Paint::Plain);
+        flat(b, 0, 0.0, [0.0, 1.0], k.z, mix(FLOOR, tint, if tint == LAMP { 0.0 } else { 0.07 }), Paint::Plain);
     }
     flat(b, 1, 0.0, [0.0, 1.0], k.z, wall.map(|c| c * 0.6), Paint::Plain);
     // Steps where the floor climbs.
@@ -179,19 +182,37 @@ fn walls(b: &mut Builder, d: &Deck, k: &Zone) {
             flat(b, 0, 0.015, [0.05, 0.95], [z - 0.06, z + 0.06], LAMP.map(|c| c * 0.25), Paint::Light);
         }
     }
-    // Lamps.
-    let wide = k.sides(k.z[0])[1] - k.sides(k.z[0])[0];
-    let rows = (wide / 7.0).ceil().max(1.0);
-    let half = 0.13 / wide;
-    let lengths = ((k.z[1] - k.z[0]) / 5.0).ceil().max(1.0);
-    for r in 0..rows as usize {
-        let t = (r as f32 + 0.5) / rows;
-        for i in 0..lengths as usize {
-            let step = (k.z[1] - k.z[0]) / lengths;
-            let from = k.z[0] + step * (i as f32 + 0.18);
-            flat(b, 1, -0.02, [t - half, t + half], [from, from + step * 0.64], mix(LAMP, tint, 0.25), Paint::Light);
-        }
+}
+
+/// What its light comes from, see `lamps`.
+fn lamps(b: &mut Builder, d: &Deck, k: &Zone, n: usize) {
+    if matches!(k.room, Room::Door | Room::Shaft | Room::Outside) {
+        return;
     }
+    let (places, light) = lights(d.model).of(number(n));
+    let most = light.into_iter().fold(0.01, f32::max);
+    let color = light.map(|c| c / most * 1.5);
+    for p in places {
+        let [low, high] = k.heights(p.z);
+        let drop = high - p.y;
+        if drop < 0.5 {
+            // Let into the ceiling.
+            b.block(vec3(p.x, high - 0.03, p.z), vec3(0.24, 0.03, 0.86), TRIM, Paint::Plain);
+            b.block(vec3(p.x, high - 0.05, p.z), vec3(0.16, 0.03, 0.76), color, Paint::Light);
+            continue;
+        }
+        let r = (p.y - low) * 0.07;
+        b.block(vec3(p.x, p.y + r * 0.5 + drop * 0.5, p.z), vec3(0.05, drop * 0.5 - r * 0.5, 0.05), BLACK, Paint::Plain);
+        b.loft(&[round(p + vec3(0.0, 0.05, 0.0), r, 14), round(p + vec3(0.0, r * 0.35, 0.0), r * 0.8, 14), round(p + vec3(0.0, r * 0.7, 0.0), r * 0.2, 14)], TRIM, Paint::Plain);
+        b.loft(&[round(p, r * 0.86, 14), round(p + vec3(0.0, 0.06, 0.0), r * 0.9, 14)], color, Paint::Light);
+    }
+}
+
+/// Where the corners of each room are in a list of `rooms`, by its number.
+pub fn ranges(all: &[Vertex]) -> Vec<std::ops::Range<u32>> {
+    let room = |v: &Vertex| v.kind as u32 >> 10;
+    let count = all.iter().map(room).max().unwrap_or(0) + 1;
+    (0..count).map(|n| all.partition_point(|v| room(v) < n) as u32..all.partition_point(|v| room(v) <= n) as u32).collect()
 }
 
 fn frame(b: &mut Builder, k: &Zone) {
@@ -275,7 +296,7 @@ fn furniture(b: &mut Builder, kind: Kind, room: Room, n: usize) {
         Kind::Rings => {
             tower(b, &[(0.0, 1.95), (0.35, 1.9), (0.6, 1.2)], TRIM, Paint::Plain);
             tower(b, &[(0.6, 1.0), (0.65, 1.0)], tint, Paint::Light);
-            tower(b, &[(2.35, 0.2), (2.55, 0.42), (2.75, 0.2)], tint.map(|c| c * 1.8), Paint::Light);
+            tower(b, &[(2.35, 0.2), (2.55, 0.42), (2.75, 0.2)], tint.map(|c| c * 0.5), Paint::Light);
         }
         Kind::Bench => {
             b.block(up(0.88), vec3(1.5, 0.05, 0.45), STEEL, Paint::Plain);
@@ -393,7 +414,7 @@ fn furniture(b: &mut Builder, kind: Kind, room: Room, n: usize) {
                 let high = rng.range(0.35, 0.95);
                 let green = [0.08, 0.27, 0.07].map(|v| v * rng.range(0.7, 1.6));
                 for k in 0..3 {
-                    let a = rng.range(0.0, 6.28);
+                    let a = rng.range(0.0, std::f32::consts::TAU);
                     let tip = at + vec3(a.cos() * 0.3, high * (0.7 + 0.15 * k as f32), a.sin() * 0.3);
                     b.loft(&[round(at, 0.09, 4), round((at + tip) * 0.5, 0.13, 4), round(tip, 0.015, 4)], green, Paint::Plain);
                 }
@@ -434,21 +455,31 @@ fn place(b: &mut Builder, p: &Prop, from: usize) {
 
 fn rooms(d: &Deck) -> Vec<Vertex> {
     let mut b = Builder::default();
-    for k in d.zones.iter().filter(|k| k.room != Room::Outside) {
+    // The corners built since the last call belong to this room.
+    let mut done = 0;
+    let mut belong = |b: &mut Builder, room: usize| {
+        b.out[done..].iter_mut().for_each(|v| v.kind += (room * 1024) as f32);
+        done = b.out.len();
+    };
+    let outside = |z: f32| d.zones.iter().position(|k| k.room == Room::Outside && (k.z[0] - 1.0..k.z[1] + 1.0).contains(&z)).map_or(0, number);
+    for (n, k) in d.zones.iter().enumerate().filter(|(_, k)| k.room != Room::Outside) {
         walls(&mut b, d, k);
+        lamps(&mut b, d, k, n);
         ribs(&mut b, d, k);
         grand(&mut b, d, k);
         if k.room == Room::Door {
             frame(&mut b, k);
         }
+        belong(&mut b, number(n));
     }
     for (n, p) in d.props.iter().enumerate() {
         let from = b.out.len();
         furniture(&mut b, p.kind, d.room_at(p.at.x, p.at.z, p.at.y), n);
         place(&mut b, p, from);
+        belong(&mut b, lamps::room_at(d, p.at));
     }
     // Frames of the windows and of the hangars' mouths.
-    for k in d.zones.iter().filter(|k| k.room == Room::Outside && k.y[0][0] < 40.0) {
+    for (n, k) in d.zones.iter().enumerate().filter(|(_, k)| k.room == Room::Outside && k.y[0][0] < 40.0) {
         let [low, high] = k.y[0];
         let hangar = k.z[1] - k.z[0] > 30.0;
         let bars = if hangar { 1 } else if d.model.mother() { 10 } else { 4 };
@@ -471,6 +502,7 @@ fn rooms(d: &Deck) -> Vec<Vertex> {
                 b.block(vec3(m, y, k.z[0]), vec3((k.x[0][1] - k.x[0][0]) * 0.5 + 0.12, 0.12, 0.12), TRIM, Paint::Plain);
             }
         }
+        belong(&mut b, number(n));
     }
     for l in &d.ladders {
         let z = l.at.z;
@@ -495,20 +527,28 @@ fn rooms(d: &Deck) -> Vec<Vertex> {
             }
             b.block(c + vec3(0.0, 0.9, -0.6), vec3(0.43, 0.03, 0.03), STEEL, Paint::Plain);
         }
+        belong(&mut b, lamps::room_at(d, l.at));
     }
     match d.model {
         Model::Slim => {
             throat(&mut b, 6.8, [-6.0, 9.0], [-28.0, -16.0]);
+            belong(&mut b, outside(-22.0));
             glass(&mut b);
+            belong(&mut b, 0);
         }
         Model::Fork => {}
         // Ahead of the gallery, then of the observatory.
         _ => {
             throat(&mut b, 29.0, [-5.2, 19.0], [-92.0, -86.0]);
+            belong(&mut b, outside(-89.0));
             throat(&mut b, 19.0, [-5.2, 11.0], [596.0, 598.0]);
+            belong(&mut b, outside(596.0));
         }
     }
-    b.out
+    // Room by room, see `ranges`.
+    let mut triangles: Vec<[Vertex; 3]> = b.out.as_chunks().0.to_vec();
+    triangles.sort_by_key(|t| t[0].kind as u32 >> 10);
+    triangles.into_flattened()
 }
 
 /// What hides the other rooms from the windows and from the floor of glass: it is
@@ -676,7 +716,7 @@ fn grand(b: &mut Builder, d: &Deck, k: &Zone) {
                     let t = t + (w as f32 - 1.0) * (half - 1.1) * 0.62;
                     let wide = (half - 1.1) * 0.25;
                     part(t, y + 1.9, [wide + 0.12, 1.42, 0.05], 0.0, TRIM, Paint::Plain);
-                    let (color, paint) = if rng.unit() < 0.6 { (mix([1.0, 0.82, 0.55], LAMP, rng.unit() * 0.6).map(|c| c * 0.55), Paint::Light) } else { ([0.05, 0.07, 0.10], Paint::Plain) };
+                    let (color, paint) = if rng.unit() < 0.4 { (mix([1.0, 0.82, 0.55], LAMP, rng.unit() * 0.6).map(|c| c * 0.55), Paint::Light) } else { ([0.05, 0.07, 0.10], Paint::Plain) };
                     part(t, y + 1.9, [wide, 1.3, 0.03], 0.1, color, paint);
                 }
             }

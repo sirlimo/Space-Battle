@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::lamps::{Aboard, Block, Job, Keeper, SHADOWS};
 use crate::mesh::frigates::big_ship;
 use crate::mesh::pieces::MESHES as PIECES;
 use crate::mesh::displays::{Display, SHEET};
@@ -20,6 +21,10 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 const BLOOM_LEVELS: usize = 5;
 const NEAR: f32 = 0.5;
+/// Width of a shadow map.
+const SHADOW_SIZE: u32 = 1024;
+/// Between what the shadow maps read: what the graphics card asks for.
+const JOB_SIZE: u64 = 256;
 const SHEET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Also in `Holes`.
 const HOLES: usize = 24;
@@ -156,6 +161,8 @@ pub struct Frame {
     /// before all the rest, and nothing bends it.
     pub near: Layer,
     pub fold: Fold,
+    /// The ship whose inside is drawn.
+    pub aboard: Option<Aboard>,
     /// Holograms, over what is near: big ships by `Model`, fighters, then each
     /// `Display`. `tint` is their colour and how bright they are. A ship says in
     /// `state` which of `systems` it shows, then how much of its hull is left.
@@ -284,6 +291,18 @@ pub struct Renderer {
     pieces: [(Mesh, Instances); PIECES],
     glow_instances: Instances,
     egui: egui_wgpu::Renderer,
+    /// The lamps of the ship the player is in, and their shadows.
+    keeper: Keeper,
+    /// False on computers that have trouble with them.
+    pub shadows: bool,
+    aboard_buffer: wgpu::Buffer,
+    aboard_group: wgpu::BindGroup,
+    jobs_buffer: wgpu::Buffer,
+    jobs_group: wgpu::BindGroup,
+    shadow: wgpu::RenderPipeline,
+    shadow_maps: Vec<wgpu::TextureView>,
+    /// Where each room is in the mesh of the rooms, by `Model`.
+    ranges: [Vec<std::ops::Range<u32>>; BIG],
     pub card: String,
     /// The last picture drawn, for films.
     #[cfg(feature = "film")]
@@ -459,10 +478,78 @@ impl Renderer {
             (scene, group)
         });
 
-        let layout = |group: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(group)], immediate_size: 0 })
+        // The rooms of a ship and the shadows in them.
+        let aboard_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aboard"),
+            entries: &[
+                uniform(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            ],
+        });
+        // While these are drawn.
+        let jobs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadows"),
+            entries: &[
+                uniform(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let aboard_buffer = buffer(size_of::<Block>() as u64);
+        let jobs_buffer = buffer(JOB_SIZE * SHADOWS as u64);
+        let maps = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadows"),
+            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: SHADOWS as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_maps = (0..SHADOWS as u32)
+            .map(|i| maps.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }))
+            .collect();
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::GreaterEqual),
+            ..Default::default()
+        });
+        let aboard_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aboard"),
+            layout: &aboard_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: aboard_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&maps.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&compare) },
+            ],
+        });
+        let jobs_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadows"),
+            layout: &jobs_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: aboard_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &jobs_buffer, offset: 0, size: std::num::NonZeroU64::new(16) }) },
+            ],
+        });
+
+        let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 })
         };
-        let (scene_pipes, post_pipes) = (layout(&scene_layout), layout(&post_layout));
+        let scene_pipes = layout(&[Some(&scene_layout), Some(&aboard_layout)]);
+        let post_pipes = layout(&[Some(&post_layout)]);
+        let shadow_pipes = layout(&[Some(&scene_layout), Some(&jobs_layout)]);
         let mesh_vertex = wgpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -528,6 +615,23 @@ impl Renderer {
                 depth: Some(true),
             })
         });
+        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadows"),
+            layout: Some(&shadow_pipes),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("shadow_vertex"), compilation_options: Default::default(), buffers: &[Some(mesh_vertex.clone()), Some(ship_instance.clone())] },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
         let [shield_glow, holo] = [("shield_fragment", ADD), ("holo_fragment", OVER)].map(|(fragment, blend)| {
             pipeline(Look {
                 vertex: "ship_vertex",
@@ -564,6 +668,8 @@ impl Renderer {
             count: v.len() as u32,
         };
         let fighter = make_mesh(mesh::fighter());
+        let inside: Vec<Vec<Vertex>> = mesh::bridge::meshes().into_iter().chain(mesh::rooms::meshes()).collect();
+        let ranges = std::array::from_fn(|i| mesh::rooms::ranges(&inside[mesh::bridge::MESHES + i]));
         let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
@@ -578,11 +684,14 @@ impl Renderer {
             rings: (make_mesh(mesh::core_ring()), Instances::new(&device)),
             pieces: mesh::pieces::all().map(|m| (make_mesh(m), Instances::new(&device))),
             bridge: {
-                let mut all = mesh::bridge::meshes().into_iter().chain(mesh::rooms::meshes());
+                let mut all = inside.into_iter();
                 std::array::from_fn(|_| (make_mesh(all.next().unwrap_or_default()), Instances::new(&device)))
             },
             turrets: mesh::turrets().map(|m| (make_mesh(m), Instances::new(&device))),
             glow_instances: Instances::new(&device),
+            keeper: Keeper::default(),
+            shadows: true,
+            aboard_buffer, aboard_group, jobs_buffer, jobs_group, shadow, shadow_maps, ranges,
             surface, device, queue, config, scenes, effect_buffer, holes_buffer, post_layout, sampler,
             sky, ships, near_ships, overlay, glow, shield_glow, lens, first_down, down, up, finish, targets, fighter, egui, card,
             #[cfg(feature = "film")]
@@ -653,6 +762,41 @@ impl Renderer {
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_vertex_buffer(1, list.buffer.slice(..));
             pass.draw(0..mesh.count, list.of(near));
+        }
+    }
+
+    /// What is around a lamp, seen from there. Only its room is drawn: no light goes
+    /// through the walls.
+    fn draw_shadow(&self, encoder: &mut wgpu::CommandEncoder, model: Model, job: &Job) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow"),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_maps[job.map],
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.shadow);
+        pass.set_bind_group(0, &self.scenes[0].1, &[]);
+        pass.set_bind_group(1, &self.jobs_group, &[(job.map as u64 * JOB_SIZE) as u32]);
+        let rooms = mesh::bridge::MESHES + model as usize;
+        for (i, (mesh, list)) in self.bridge.iter().enumerate().filter(|(_, m)| m.1.len > 0) {
+            // The bridge itself and the rooms stand still, the others move.
+            let corners = match i {
+                0 => 0..mesh.count,
+                i if i == rooms => self.ranges[model as usize].get(job.lamp.room).cloned().unwrap_or(0..0),
+                i if i < mesh::bridge::MESHES + mesh::rooms::VEIL && job.alive => 0..mesh.count,
+                _ => continue,
+            };
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, list.buffer.slice(..));
+            pass.draw(corners, 0..list.len);
+        }
+        if self.fighter_instances.len > 0 {
+            pass.set_vertex_buffer(0, self.fighter.vertices.slice(..));
+            pass.set_vertex_buffer(1, self.fighter_instances.buffer.slice(..));
+            pass.draw(0..self.fighter.count, 0..self.fighter_instances.len);
         }
     }
 
@@ -739,6 +883,15 @@ impl Renderer {
         self.glow_instances.fill(d, q, &world.glows, &near.glows);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(aboard) = &frame.aboard {
+            let (block, jobs) = self.keeper.follow(aboard, frame.seconds, self.shadows);
+            self.queue.write_buffer(&self.aboard_buffer, 0, bytemuck::bytes_of(&*block));
+            for job in &jobs {
+                let Vec3 { x, y, z } = job.lamp.at;
+                self.queue.write_buffer(&self.jobs_buffer, job.map as u64 * JOB_SIZE, bytemuck::cast_slice(&[x, y, z, job.lamp.room as f32]));
+                self.draw_shadow(&mut encoder, aboard.model, job);
+            }
+        }
         let mut extra = Vec::new();
         if !ui.sheet.is_empty() {
             let size = egui_wgpu::ScreenDescriptor { size_in_pixels: SHEET.map(|v| v as u32), pixels_per_point: ui.pixels_per_point };
@@ -774,6 +927,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.scenes[0].1, &[]);
+            pass.set_bind_group(1, &self.aboard_group, &[]);
             pass.set_pipeline(&self.ships);
             self.draw_ships(&mut pass, false);
             // After the ships, so that hidden sky costs nothing.
@@ -805,6 +959,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.scenes[1].1, &[]);
+            pass.set_bind_group(1, &self.aboard_group, &[]);
             pass.set_pipeline(&self.near_ships);
             self.draw_ships(&mut pass, true);
             self.draw_holos(&mut pass);

@@ -148,6 +148,7 @@ fn options(ui: &mut egui::Ui, s: &mut Settings) {
     ui.add(egui::Slider::new(&mut s.volume, 0.0..=1.0).text("volume"));
     ui.add(egui::Slider::new(&mut s.sensitivity, 0.2..=3.0).text("sensibilité de la souris"));
     ui.checkbox(&mut s.help, "Aide à la visée : les tirs vont vers la cible proche du viseur");
+    ui.checkbox(&mut s.shadows, "Ombres à bord des grands vaisseaux (à décocher si le jeu rame)");
     ui.checkbox(&mut s.invert, "Inverser haut et bas");
 }
 

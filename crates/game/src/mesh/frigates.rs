@@ -106,7 +106,8 @@ fn fork() -> Frigate {
     for (list, r, deep) in [(&mounts.heavy[..], 5.6, 7.0), (&mounts.flak[..], 1.7, 6.0)] {
         for m in list {
             let foot = m.pos + Z * AHEAD;
-            let inwards = if m.below { deep } else { -deep };
+            // Those on the roof of the bridge must not show through its ceiling.
+            let inwards = if m.below { deep } else if m.pos.y > 44.0 { -0.2 } else { -deep };
             b.loft(&[disc(foot, r), disc(foot + Y * inwards, r * 1.12)], PALE, Paint::Plain);
         }
     }
