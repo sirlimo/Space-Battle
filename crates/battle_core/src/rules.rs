@@ -22,12 +22,24 @@ impl Skill {
 pub struct Fleet {
     pub fighters: u32,
     pub frigates: u32,
+    pub motherships: u32,
     pub skill: Skill,
+}
+
+impl Fleet {
+    pub fn count(&self, class: Class) -> u32 {
+        match class {
+            Class::Fighter => self.fighters,
+            Class::Frigate => self.frigates,
+            Class::Mothership => self.motherships,
+        }
+    }
 }
 
 /// What the host's computer and the network can bear, for each team.
 pub const MOST_FIGHTERS: u32 = 350;
 pub const MOST_FRIGATES: u32 = 12;
+pub const MOST_MOTHERSHIPS: u32 = 2;
 /// `Rules::waves` for reinforcements without end.
 pub const ENDLESS: u32 = 10;
 
@@ -63,7 +75,7 @@ pub struct Rules {
 /// A battle without end.
 impl Default for Rules {
     fn default() -> Rules {
-        let fleet = Fleet { fighters: 145, frigates: 5, skill: Skill::Regular };
+        let fleet = Fleet { fighters: 145, frigates: 5, motherships: 1, skill: Skill::Regular };
         Rules {
             fleets: [fleet; 2],
             squad: SQUAD as u32,
@@ -85,14 +97,14 @@ impl Default for Rules {
 
 impl Rules {
     pub fn skirmish() -> Rules {
-        let fleet = Fleet { fighters: 25, frigates: 1, skill: Skill::Regular };
+        let fleet = Fleet { fighters: 25, frigates: 1, motherships: 0, skill: Skill::Regular };
         Rules { fleets: [fleet; 2], size: 0.6, gap: 3.0, minutes: 10, waves: 1, ..Rules::default() }
     }
     pub fn battle() -> Rules {
         Rules { minutes: 20, goal: 2000, ..Rules::default() }
     }
     pub fn total_war() -> Rules {
-        let fleet = Fleet { fighters: 290, frigates: 10, skill: Skill::Regular };
+        let fleet = Fleet { fighters: 290, frigates: 10, motherships: 1, skill: Skill::Regular };
         Rules { fleets: [fleet; 2], size: 1.6, gap: 7.0, wrecks: 6, minutes: 30, waves: 3, ..Rules::default() }
     }
 
@@ -101,6 +113,7 @@ impl Rules {
         for f in &mut self.fleets {
             f.fighters = f.fighters.min(MOST_FIGHTERS);
             f.frigates = f.frigates.min(MOST_FRIGATES);
+            f.motherships = f.motherships.min(MOST_MOTHERSHIPS);
         }
         self.squad = self.squad.min(SQUAD as u32);
         self.size = self.size.clamp(0.4, 2.5);
@@ -116,10 +129,10 @@ impl Rules {
         self
     }
 
-    /// Ships of this kind that can still come once the first are lost.
+    /// Ships of this kind that can still come once the first are lost. A mothership
+    /// is never replaced, unless the battle has no end.
     pub(crate) fn reserve(&self, team: Team, class: Class) -> Option<u32> {
-        let f = &self.fleets[team as usize];
-        let count = if class == Class::Frigate { f.frigates } else { f.fighters };
+        let count = if class == Class::Mothership { 0 } else { self.fleets[team as usize].count(class) };
         (self.waves < ENDLESS).then_some(count * self.waves)
     }
 }
@@ -129,6 +142,7 @@ pub fn worth(class: Class) -> u32 {
     match class {
         Class::Fighter => 1,
         Class::Frigate => 10,
+        Class::Mothership => 100,
     }
 }
 
@@ -164,7 +178,7 @@ pub struct Brief {
     pub left: Option<[u16; 2]>,
     pub outcome: Option<Outcome>,
     /// Wrecks older than these, of each class, are from an earlier battle.
-    pub first: [u16; 2],
+    pub first: [u16; 3],
 }
 
 impl Brief {
@@ -201,7 +215,7 @@ impl Brief {
             let why = [End::Goal, End::Time, End::Fleet].get(r.read(2)? as usize).copied()?;
             b.outcome = Some(Outcome { winner, why });
         }
-        b.first = [r.read(16)? as u16, r.read(16)? as u16];
+        b.first = [r.read(16)? as u16, r.read(16)? as u16, r.read(16)? as u16];
         Some(b)
     }
 }

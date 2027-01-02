@@ -108,7 +108,7 @@ impl ClientView {
             self.wrecks.retain(|w| w.serial.wrapping_sub(first[w.state.class as usize]) as i16 >= 0);
         }
         let now = self.tick;
-        for class in [Class::Fighter, Class::Frigate] {
+        for class in Class::ALL {
             let of = |w: &Wreck| w.state.class == class;
             if let Some(newest) = self.wrecks.iter().rev().find(|w| of(w)).map(|w| w.serial) {
                 self.wrecks.retain(|w| !of(w) || !w.over(now, newest));
@@ -165,7 +165,7 @@ impl ClientView {
         let mut body = own.body;
         let class = self.known(own.ship as usize).map_or(Class::Fighter, |(_, s)| s.class);
         for (_, input) in &self.pending {
-            if input.stand && class == Class::Frigate { body.drift() } else { body.fly(class, own.able, input) }
+            if input.stand && class.big() { body.drift() } else { body.fly(class, own.able, input) }
         }
         Some(Predicted { tick: self.tick + self.pending.len() as u32, body })
     }

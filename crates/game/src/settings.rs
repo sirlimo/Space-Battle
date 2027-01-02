@@ -80,14 +80,16 @@ impl Settings {
     }
 }
 
-fn rules_by_name(r: &Rules) -> [(&'static str, f32); 19] {
+fn rules_by_name(r: &Rules) -> [(&'static str, f32); 21] {
     let [blue, red] = r.fleets;
     [
         ("blue_fighters", blue.fighters as f32),
         ("blue_frigates", blue.frigates as f32),
+        ("blue_motherships", blue.motherships as f32),
         ("blue_skill", blue.skill as u8 as f32),
         ("red_fighters", red.fighters as f32),
         ("red_frigates", red.frigates as f32),
+        ("red_motherships", red.motherships as f32),
         ("red_skill", red.skill as u8 as f32),
         ("squad", r.squad as f32),
         ("size", r.size),
@@ -114,9 +116,11 @@ fn set_rule(r: &mut Rules, name: &str, n: f32) {
     match name {
         "blue_fighters" => blue.fighters = count,
         "blue_frigates" => blue.frigates = count,
+        "blue_motherships" => blue.motherships = count,
         "blue_skill" => blue.skill = skill,
         "red_fighters" => red.fighters = count,
         "red_frigates" => red.frigates = count,
+        "red_motherships" => red.motherships = count,
         "red_skill" => red.skill = skill,
         "squad" => r.squad = count,
         "size" => r.size = n,
@@ -142,7 +146,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip_and_nonsense() {
         let mut rules = Rules { squad: 2, minutes: 45, waves: 2, delay: 9, friendly_fire: true, damage: 1.5, shield: 0.0, hull: 0.7, jumps: false, ..Rules::total_war() };
-        rules.fleets[1] = battle_core::rules::Fleet { fighters: 33, frigates: 0, skill: Skill::Ace };
+        rules.fleets[1] = battle_core::rules::Fleet { fighters: 33, frigates: 0, motherships: 2, skill: Skill::Ace };
         let s = Settings { volume: 0.25, sensitivity: 1.5, invert: true, help: false, cockpit: true, rules, cooperative: false, side: Team::Red, players: 12 };
         assert!(Settings::parse(&s.text()) == s);
         let odd = Settings::parse("volume=NaN\nred_fighters=-4\nblue_fighters=9999\n???\nsensitivity=99");

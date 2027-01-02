@@ -3,19 +3,22 @@
 use super::*;
 use crate::decks::{DOOR_HIGH, Deck, Kind, Prop, Room, SHAFT, Zone, deck};
 
-/// The rooms of each team's frigates, then what moves in them: one of the two
+/// The rooms of each `Model`, then what moves in them: one of the two
 /// leaves of a door, the cabin of the lift, a ring that turns.
-pub const MESHES: usize = 7;
-pub const LEAF: usize = 2;
-pub const CABIN: usize = 3;
-pub const RING: usize = 4;
-/// Of the blue frigate, then of the red one.
-pub const VEIL: usize = 5;
+pub const MESHES: usize = 11;
+pub const LEAF: usize = 4;
+pub const CABIN: usize = 5;
+pub const RING: usize = 6;
+/// Of each `Model`.
+pub const VEIL: usize = 7;
 
 pub fn meshes() -> [Vec<Vertex>; MESHES] {
-    [rooms(deck(Team::Blue)), rooms(deck(Team::Red)), leaf(), cabin(), turning(), veil(Team::Blue), veil(Team::Red)]
+    let [a, b, c, d] = Model::ALL.map(|m| rooms(deck(m)));
+    let [e, f, g, h] = Model::ALL.map(veil);
+    [a, b, c, d, leaf(), cabin(), turning(), e, f, g, h]
 }
 
+const Z: Vec3 = vec3(0.0, 0.0, 1.0);
 const FLOOR: [f32; 3] = [0.13, 0.14, 0.17];
 const TRIM: [f32; 3] = [0.20, 0.22, 0.26];
 const STEEL: [f32; 3] = [0.34, 0.36, 0.40];
@@ -35,6 +38,12 @@ fn accent(room: Room) -> [f32; 3] {
         Room::Workshop => [0.45, 1.0, 0.35],
         Room::Ammo => [1.0, 0.30, 0.25],
         Room::Radar => [0.20, 1.0, 0.75],
+        Room::Garden => [0.45, 1.0, 0.45],
+        Room::War | Room::Gunnery => [1.0, 0.45, 0.25],
+        Room::Mess | Room::Quarters | Room::Plaza => [1.0, 0.84, 0.62],
+        Room::Cargo => [1.0, 0.75, 0.25],
+        Room::Station => [0.35, 0.95, 1.0],
+        Room::Observatory => [0.35, 0.55, 1.0],
         _ => LAMP,
     }
 }
@@ -327,6 +336,75 @@ fn furniture(b: &mut Builder, kind: Kind, room: Room, n: usize) {
                 b.block(vec3(x, y, z), vec3(s + 0.012, s * 0.12, s + 0.012), HULL, Paint::Team);
             }
         }
+        Kind::Tree => {
+            tower(b, &[(0.0, 1.6), (0.45, 1.6), (0.5, 1.5)], TRIM, Paint::Plain);
+            tower(b, &[(0.46, 1.66), (0.52, 1.66)], tint.map(|c| c * 0.8), Paint::Light);
+            tower(b, &[(0.4, 1.4), (0.56, 1.3)], [0.06, 0.05, 0.04], Paint::Plain);
+            tower(b, &[(0.5, 0.17), (2.0, 0.11), (3.2, 0.07)], [0.13, 0.08, 0.05], Paint::Plain);
+            let mut rng = Rng::new(n as u64 * 31 + 5);
+            for i in 0..9 {
+                let (a, far) = (i as f32 * 2.4, if i < 6 { 0.85 } else { 0.25 });
+                let c = vec3(a.cos() * far, rng.range(2.1, 3.0) + if i < 6 { 0.0 } else { 0.7 }, a.sin() * far);
+                let r = rng.range(0.55, 0.85);
+                let green = [0.07, 0.24, 0.08].map(|v| v * rng.range(0.7, 1.5));
+                let ball: Vec<_> = (0..=5).map(|k| { let t = (k as f32 / 5.0 - 0.5) * 3.0; round(c + up(t.sin() * r * 0.8), (t.cos() * r).max(0.03), 7) }).collect();
+                b.loft(&ball, green, Paint::Plain);
+            }
+        }
+        Kind::Seat => {
+            b.block(up(0.44), vec3(1.45, 0.05, 0.38), STEEL, Paint::Plain);
+            b.block(vec3(0.0, 0.75, -0.36), vec3(1.45, 0.24, 0.04), STEEL, Paint::Plain);
+            b.both_sides(|b, s| b.block(vec3(s * 1.1, 0.2, 0.0), vec3(0.06, 0.2, 0.34), TRIM, Paint::Plain));
+            b.block(up(0.37), vec3(1.3, 0.015, 0.3), tint.map(|c| c * 0.7), Paint::Light);
+        }
+        Kind::Table => {
+            b.block(up(0.76), vec3(1.8, 0.04, 0.42), PALE, Paint::Plain);
+            b.block(up(0.38), vec3(1.5, 0.36, 0.06), TRIM, Paint::Plain);
+            for z in [-0.85, 0.85] {
+                b.block(vec3(0.0, 0.45, z), vec3(1.8, 0.04, 0.2), STEEL, Paint::Plain);
+                b.both_sides(|b, s| b.block(vec3(s * 1.3, 0.21, z), vec3(0.05, 0.21, 0.16), TRIM, Paint::Plain));
+            }
+            for i in 0..4 {
+                let x = -1.35 + 0.9 * i as f32;
+                for z in [-0.2f32, 0.2] {
+                    if (i * 5 + n + usize::from(z > 0.0) * 2) % 3 != 0 {
+                        b.block(vec3(x, 0.81, z), vec3(0.2, 0.012, 0.13), BLACK, Paint::Plain);
+                        b.block(vec3(x + 0.1, 0.86, z), vec3(0.035, 0.05, 0.035), tint, Paint::Plain);
+                    }
+                }
+            }
+        }
+        Kind::Bunks => {
+            for y in [0.35, 1.35, 2.35] {
+                b.block(up(y), vec3(1.05, 0.05, 0.5), TRIM, Paint::Plain);
+                b.block(up(y + 0.11), vec3(1.0, 0.07, 0.44), [0.20, 0.24, 0.33], Paint::Plain);
+                b.block(vec3(-0.78, y + 0.21, 0.0), vec3(0.18, 0.05, 0.3), PALE, Paint::Plain);
+                b.block(vec3(-0.98, y + 0.55, 0.3), vec3(0.02, 0.03, 0.12), tint, Paint::Light);
+            }
+            b.both_sides(|b, s| b.block(vec3(s * 1.07, 1.5, 0.0), vec3(0.04, 1.5, 0.52), STEEL, Paint::Plain));
+        }
+        Kind::Planter => {
+            b.block(up(0.4), vec3(3.9, 0.4, 0.75), TRIM, Paint::Plain);
+            b.block(up(0.79), vec3(3.75, 0.02, 0.62), [0.06, 0.05, 0.04], Paint::Plain);
+            b.block(up(0.55), vec3(3.92, 0.03, 0.77), tint.map(|c| c * 0.6), Paint::Light);
+            let mut rng = Rng::new(n as u64 * 17 + 3);
+            for i in 0..26 {
+                let at = vec3(-3.6 + i as f32 * 0.288, 0.8, rng.range(-0.45, 0.45));
+                let high = rng.range(0.35, 0.95);
+                let green = [0.08, 0.27, 0.07].map(|v| v * rng.range(0.7, 1.6));
+                for k in 0..3 {
+                    let a = rng.range(0.0, 6.28);
+                    let tip = at + vec3(a.cos() * 0.3, high * (0.7 + 0.15 * k as f32), a.sin() * 0.3);
+                    b.loft(&[round(at, 0.09, 4), round((at + tip) * 0.5, 0.13, 4), round(tip, 0.015, 4)], green, Paint::Plain);
+                }
+                if i % 5 == n % 5 {
+                    b.block(at + up(high * 0.8), vec3(0.07, 0.07, 0.07), [[0.9, 0.15, 0.08], [0.95, 0.6, 0.1], [0.7, 0.3, 0.9]][n % 3], Paint::Plain);
+                }
+            }
+            // A lamp over the plants.
+            b.both_sides(|b, s| b.block(vec3(s * 3.7, 1.5, 0.0), vec3(0.04, 0.75, 0.04), STEEL, Paint::Plain));
+            b.block(up(2.25), vec3(3.8, 0.04, 0.12), [0.9, 0.6, 1.0], Paint::Light);
+        }
         // Drawn like those outside; here, only its place.
         Kind::Fighter => {
             for x in [-5.6f32, 5.6] {
@@ -350,7 +428,7 @@ fn place(b: &mut Builder, p: &Prop, from: usize) {
     for v in &mut b.out[from..] {
         let turn = |[x, y, z]: [f32; 3]| [x * cos + z * sin, y, z * cos - x * sin];
         (v.pos, v.normal) = (turn(v.pos), turn(v.normal));
-        v.pos = [v.pos[0] + p.at.x, v.pos[1] + p.at.y, v.pos[2] + p.at.z];
+        v.pos = [v.pos[0] * p.size + p.at.x, v.pos[1] * p.size + p.at.y, v.pos[2] * p.size + p.at.z];
     }
 }
 
@@ -359,6 +437,7 @@ fn rooms(d: &Deck) -> Vec<Vertex> {
     for k in d.zones.iter().filter(|k| k.room != Room::Outside) {
         walls(&mut b, d, k);
         ribs(&mut b, d, k);
+        grand(&mut b, d, k);
         if k.room == Room::Door {
             frame(&mut b, k);
         }
@@ -372,7 +451,7 @@ fn rooms(d: &Deck) -> Vec<Vertex> {
     for k in d.zones.iter().filter(|k| k.room == Room::Outside && k.y[0][0] < 40.0) {
         let [low, high] = k.y[0];
         let hangar = k.z[1] - k.z[0] > 30.0;
-        let bars = if hangar { 1 } else { 4 };
+        let bars = if hangar { 1 } else if d.model.mother() { 10 } else { 4 };
         for i in 0..=bars {
             let t = i as f32 / bars as f32;
             if hangar {
@@ -417,17 +496,32 @@ fn rooms(d: &Deck) -> Vec<Vertex> {
             b.block(c + vec3(0.0, 0.9, -0.6), vec3(0.43, 0.03, 0.03), STEEL, Paint::Plain);
         }
     }
-    if d.team == Team::Blue {
-        tunnel(&mut b);
+    match d.model {
+        Model::Slim => {
+            throat(&mut b, 6.8, [-6.0, 9.0], [-28.0, -16.0]);
+            glass(&mut b);
+        }
+        Model::Fork => {}
+        // Ahead of the gallery, then of the observatory.
+        _ => {
+            throat(&mut b, 29.0, [-5.2, 19.0], [-92.0, -86.0]);
+            throat(&mut b, 19.0, [-5.2, 11.0], [596.0, 598.0]);
+        }
     }
     b.out
 }
 
 /// What hides the other rooms from the windows and from the floor of glass: it is
 /// not seen itself, but nothing near shows behind it, see `near_fragment`.
-fn veil(team: Team) -> Vec<Vertex> {
+fn veil(model: Model) -> Vec<Vertex> {
     let mut b = Builder::default();
-    if team == Team::Red {
+    if model.mother() {
+        // Across the ship, just beyond the black hole.
+        let p = |x: f32, y: f32| vec3(x, y, 98.0);
+        b.quad([p(-400.0, -300.0), p(400.0, -300.0), p(400.0, 300.0), p(-400.0, 300.0)], Z * 200.0, BLACK, Paint::Plain);
+        return b.out;
+    }
+    if model == Model::Fork {
         b.both_sides(|b, s| {
             let p = |y: f32, z: f32| vec3(s * 26.5, y, z);
             b.quad([p(-20.0, -47.0), p(-20.0, 70.0), p(20.0, 70.0), p(20.0, -47.0)], Vec3::ZERO, BLACK, Paint::Plain);
@@ -453,11 +547,18 @@ fn veil(team: Team) -> Vec<Vertex> {
     b.out
 }
 
-/// Between the window of the blue frigate and the tunnel, and around its glass.
-fn tunnel(b: &mut Builder) {
-    let (x, y, z) = (6.8, [-6.0, 9.0], [-28.0, -16.0]);
+/// Through the thickness of the hull, ahead of a window.
+fn throat(b: &mut Builder, x: f32, y: [f32; 2], z: [f32; 2]) {
+    let middle = (z[0] + z[1]) * 0.5;
+    b.both_sides(|b, s| b.quad([vec3(s * x, y[0], z[0]), vec3(s * x, y[0], z[1]), vec3(s * x, y[1], z[1]), vec3(s * x, y[1], z[0])], vec3(s * x * 2.0, 0.0, middle), TRIM, Paint::Plain));
+    for (y, out) in [(y[0], -20.0), (y[1], 40.0)] {
+        b.quad([vec3(-x, y, z[0]), vec3(x, y, z[0]), vec3(x, y, z[1]), vec3(-x, y, z[1])], vec3(0.0, out, middle), TRIM, Paint::Plain);
+    }
+}
+
+/// Around the glass over the tunnel of the blue frigate.
+fn glass(b: &mut Builder) {
     b.both_sides(|b, s| {
-        b.quad([vec3(s * x, y[0], z[0]), vec3(s * x, y[0], z[1]), vec3(s * x, y[1], z[1]), vec3(s * x, y[1], z[0])], vec3(s * 20.0, 0.0, -20.0), TRIM, Paint::Plain);
         for (x, out) in [(6.9, 0.0), (9.7, 20.0)] {
             b.quad([vec3(s * x, 14.0, -10.0), vec3(s * x, 14.0, 10.0), vec3(s * x, 20.0, 10.0), vec3(s * x, 20.0, -10.0)], vec3(s * out, 17.0, 0.0), TRIM, Paint::Plain);
         }
@@ -466,9 +567,6 @@ fn tunnel(b: &mut Builder) {
             b.quad([vec3(s * 6.9, 14.0, z), vec3(s * 9.7, 14.0, z), vec3(s * 9.7, 20.0, z), vec3(s * 6.9, 20.0, z)], vec3(s * 8.0, 17.0, t * 20.0), TRIM, Paint::Plain);
         }
     });
-    for (y, out) in [(y[0], -20.0), (y[1], 20.0)] {
-        b.quad([vec3(-x, y, z[0]), vec3(x, y, z[0]), vec3(x, y, z[1]), vec3(-x, y, z[1])], vec3(0.0, out, -20.0), TRIM, Paint::Plain);
-    }
 }
 
 /// Ribs and pipes along the walls of a room, where nothing opens.
@@ -477,7 +575,11 @@ fn ribs(b: &mut Builder, d: &Deck, k: &Zone) {
         return;
     }
     let (tint, slope) = (accent(k.room), (k.y[1][0] - k.y[0][0]).abs() > 0.5);
-    let tall = k.heights(k.middle().z)[1] - k.heights(k.middle().z)[0] > 3.5;
+    let high = k.heights(k.middle().z)[1] - k.heights(k.middle().z)[0];
+    if high >= 18.0 {
+        return;
+    }
+    let tall = high > 3.5;
     let n = ((k.z[1] - k.z[0]) / if tall { 5.2 } else { 4.0 }).round().max(1.0);
     for side in [0, 1] {
         let s = if side == 0 { -1.0 } else { 1.0 };
@@ -517,6 +619,74 @@ fn ribs(b: &mut Builder, d: &Deck, k: &Zone) {
             }
             z = e;
         }
+    }
+}
+
+/// Pillars, galleries with lit windows and beams in the halls of a mothership, whose
+/// walls are as high as buildings.
+fn grand(b: &mut Builder, d: &Deck, k: &Zone) {
+    let [low, high] = k.y[0];
+    if high - low < 18.0 || k.room == Room::Shaft {
+        return;
+    }
+    let tint = mix(accent(k.room), LAMP, 0.25);
+    let mut rng = Rng::new((k.z[0] * 7.0 + k.x[0][0] * 3.0) as i32 as u64);
+    let ([x0, x1], [z0, z1]) = (k.x[0], k.z);
+    // Where each wall starts, the way along it, its length, and the way into the room.
+    let across = vec3(1.0, 0.0, 0.0);
+    for (from, along, long, inwards) in [(vec3(x0, 0.0, z0), Z, z1 - z0, across), (vec3(x1, 0.0, z0), Z, z1 - z0, -across), (vec3(x0, 0.0, z0), across, x1 - x0, Z), (vec3(x0, 0.0, z1), across, x1 - x0, -Z)] {
+        let shut = |t: f32, half: f32, y: [f32; 2]| {
+            [-half, 0.0, half].iter().all(|a| {
+                let p = from + along * (t + a) - inwards * 0.5;
+                !d.zones.iter().any(|o| !std::ptr::eq(o, k) && o.holds(p.x, p.z) && o.y[0][0] < y[1] && o.y[0][1] > y[0])
+            })
+        };
+        // A box against the wall: along it, up, and how far it stands out.
+        let mut part = |t: f32, y: f32, half: [f32; 3], off: f32, color, paint| {
+            let c = from + along * t + inwards * (off + half[2]) + vec3(0.0, y, 0.0);
+            let size = if along.z > 0.5 { vec3(half[2], half[1], half[0]) } else { vec3(half[0], half[1], half[2]) };
+            b.block(c, size, color, paint);
+        };
+        let n = (long / 13.0).round().max(1.0);
+        let step = long / n;
+        for i in 0..=n as usize {
+            let t = (step * i as f32).clamp(0.9, long - 0.9);
+            if shut(t, 1.6, [low, high]) {
+                let (mid, half) = ((low + high) * 0.5, (high - low) * 0.5);
+                part(t, mid, [0.9, half, 0.45], 0.0, TRIM, Paint::Plain);
+                part(t, mid, [0.07, half - 1.5, 0.03], 0.9, tint.map(|c| c * 0.8), Paint::Light);
+                part(t, low + 0.6, [1.2, 0.6, 0.6], 0.0, STEEL, Paint::Plain);
+                part(t, high - 1.4, [1.1, 1.4, 1.5], 0.0, TRIM, Paint::Plain);
+            }
+        }
+        // A gallery every seven metres.
+        for floor in 0..((high - low - 4.0) / 7.0) as usize {
+            let y = low + 7.0 * (floor + 1) as f32;
+            for i in 0..n as usize {
+                let t = step * (i as f32 + 0.5);
+                if !shut(t, step * 0.5 - 0.1, [y - 0.5, y + 4.0]) {
+                    continue;
+                }
+                let half = step * 0.5;
+                part(t, y, [half, 0.16, 0.8], 0.0, STEEL, Paint::Plain);
+                part(t, y + 1.05, [half, 0.04, 0.04], 1.5, STEEL, Paint::Plain);
+                part(t, y + 0.55, [half, 0.03, 0.02], 1.52, TRIM, Paint::Plain);
+                part(t, y - 0.19, [half * 0.86, 0.03, 0.12], 1.1, tint.map(|c| c * 0.75), Paint::Light);
+                for w in 0..3 {
+                    let t = t + (w as f32 - 1.0) * (half - 1.1) * 0.62;
+                    let wide = (half - 1.1) * 0.25;
+                    part(t, y + 1.9, [wide + 0.12, 1.42, 0.05], 0.0, TRIM, Paint::Plain);
+                    let (color, paint) = if rng.unit() < 0.6 { (mix([1.0, 0.82, 0.55], LAMP, rng.unit() * 0.6).map(|c| c * 0.55), Paint::Light) } else { ([0.05, 0.07, 0.10], Paint::Plain) };
+                    part(t, y + 1.9, [wide, 1.3, 0.03], 0.1, color, paint);
+                }
+            }
+        }
+    }
+    // Beams under the ceiling.
+    let n = ((z1 - z0) / 13.0).round().max(1.0);
+    for i in 1..n as usize {
+        let z = z0 + (z1 - z0) * i as f32 / n;
+        b.block(vec3((x0 + x1) * 0.5, high - 0.9, z), vec3((x1 - x0) * 0.5, 0.9, 0.5), TRIM, Paint::Plain);
     }
 }
 

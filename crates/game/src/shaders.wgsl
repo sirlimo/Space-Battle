@@ -274,14 +274,18 @@ fn holo_fragment(i: ShipOut) -> @location(0) vec4f {
     return vec4f(c * shape * strength * i.power * ripple * flicker, 0.0);
 }
 
+// How many times bigger than a frigate it is: its stern is farther back.
+fn big(i: ShipOut) -> f32 { return select(1.0, 5.0, i.hull.w < -400.0); }
+
 // How worn the hull is here, 0 to 1: zones run into each other.
 fn wear(i: ShipOut) -> f32 {
-    let along = (i.local.z - i.hull.w) / 40.0 - 0.5;
+    let k = big(i);
+    let along = (i.local.z - i.hull.w) / (40.0 * k) - 0.5;
     let slice = i32(floor(along));
     let t = smoothstep(0.15, 0.85, fract(along));
     let port = mix(zone_left(i.hull, 0u, slice), zone_left(i.hull, 0u, slice + 1), t);
     let starboard = mix(zone_left(i.hull, 1u, slice), zone_left(i.hull, 1u, slice + 1), t);
-    return 1.0 - mix(port, starboard, smoothstep(-5.0, 5.0, i.local.x));
+    return 1.0 - mix(port, starboard, smoothstep(-5.0 * k, 5.0 * k, i.local.x));
 }
 
 // What shows through a hole in the hull: decks and walls, lit by fires.
@@ -350,9 +354,11 @@ fn livery(i: ShipOut) -> vec3f {
     let accent = select(vec3f(1.0, 0.42, 0.04), vec3f(0.10, 0.80, 0.95), blue);
     let bright = max(i.color.r, max(i.color.g, i.color.b));
     let shade = clamp(bright / 0.5, 0.0, 1.25);
-    let p = i.local;
+    let k = big(i);
+    // Patterns are as on a frigate, only larger.
+    let p = i.local / k;
     let n = normalize(i.bare);
-    let pixel = length(i.at) * 0.0011;
+    let pixel = length(i.at) * 0.0011 / k;
     let ax = abs(p.x);
     // Machinery, barrels and glass stay as they are.
     let bare = bright < 0.2;
@@ -398,20 +404,23 @@ fn livery(i: ShipOut) -> vec3f {
         return mix(c, dark, q.z * 0.55) * shade;
     }
 
-    let q = plates(p, n, vec2f(13.0, 6.2), pixel);
-    let fine = plates(p + 3.0, n, vec2f(3.6, 1.9), pixel);
+    // Plates stay small, or one could not tell how large the ship is.
+    let close = pixel * k;
+    let q = plates(i.local, n, vec2f(13.0, 6.2) * sqrt(k), close);
+    let fine = plates(i.local + 3.0, n, vec2f(3.6, 1.9) * sqrt(k), close);
+    let huge = plates(i.local + 11.0, n, vec2f(96.0, 46.0), close);
     var lines = 0.0;
-    if i.hull.w > -165.0 {
+    if (i.hull.w > -165.0 || (k > 1.5 && i.hull.w > -800.5)) {
         // The slender one: a coloured bow cut in a chevron, bands around the arch
         // and the engines, a dark keel.
-        let point = p.z - 62.0 - (13.0 - ax) * 1.5 + abs(p.y) * 0.8;
+        let point = p.z - select(62.0, 92.0, k > 1.5) - (13.0 - ax) * 1.5 + abs(p.y) * 0.8;
         c = mix(c, main, cover(point, pixel));
         lines = max(lines, stripe(point + 4.0, 0.9, pixel));
         c = mix(c, main, stripe(point + 11.0, 3.2, pixel));
         let arch = abs(p.z);
         c = mix(c, main, cover(25.0 - arch, pixel) * cover(arch - 9.0, pixel));
         lines = max(lines, stripe(arch - 26.2, 0.7, pixel));
-        let aft = -p.z - 66.0 + abs(p.y) * 1.1;
+        let aft = -p.z - select(66.0, 104.0, k > 1.5) + abs(p.y) * 1.1;
         c = mix(c, main, cover(aft, pixel));
         c = mix(c, plain, stripe(aft - 17.0, 3.0, pixel));
         c = mix(c, deep, stripe(aft - 26.0, 4.0, pixel));
@@ -420,7 +429,7 @@ fn livery(i: ShipOut) -> vec3f {
     } else {
         // The fork: its prongs dipped in colour with jagged edges, slanted claw
         // marks over the body, and a coloured tower.
-        let dip = p.z - 28.0 + jag(p.y * 0.085 + ax * 0.03) * 11.0;
+        let dip = p.z - select(28.0, 64.0, k > 1.5) + jag(p.y * 0.085 + ax * 0.03) * 11.0;
         c = mix(c, main, cover(dip, pixel));
         lines = max(lines, stripe(dip + 3.2, 0.9, pixel));
         c = mix(c, deep, cover(p.z - 104.0 + abs(p.y) * 1.5, pixel));
@@ -429,10 +438,15 @@ fn livery(i: ShipOut) -> vec3f {
             c = mix(c, main, stripe(claw - f32(k) * 21.0 + 21.0, 6.8 - f32(k) * 1.4, pixel));
         }
         lines = max(lines, stripe(claw + 30.5, 0.8, pixel));
-        c = mix(c, main, cover(-128.0 - p.z + abs(p.y) * 0.5, pixel));
+        c = mix(c, main, cover(select(-128.0, -140.0, k > 1.5) - p.z + abs(p.y) * 0.5, pixel));
     }
     // The tower: a coloured collar.
-    if p.y > 29.0 { c = mix(plain, main, cover(p.y - 34.0, pixel) * cover(43.0 - p.y, pixel)); }
+    if k > 1.5 {
+        // The terraces: a line of colour around each, and a collar on the tower.
+        if i.local.y > 130.0 && i.local.z < -100.0 { c = mix(plain, main, max(stripe(i.local.y - 176.0, 4.0, close), cover(i.local.y - 214.0, close) * cover(244.0 - i.local.y, close))); lines = stripe(i.local.y - 168.0, 0.8, close); }
+        c *= 0.86 + 0.28 * huge.x;
+        c = mix(c, main, step(0.90, huge.y) * 0.7);
+    } else if p.y > 29.0 { c = mix(plain, main, cover(p.y - 34.0, pixel) * cover(43.0 - p.y, pixel)); }
     // Some plates were replaced, or belong to something else.
     c = mix(c, plain * 0.72, step(0.93, q.y));
     c = mix(c, deep, step(q.y, 0.05));
@@ -447,10 +461,10 @@ fn field(i: ShipOut) -> vec3f {
     let q = vec2f(i.local.z + i.local.x * 0.6, i.local.y);
     let far = length(i.at);
     // Too thin to be drawn from afar.
-    if far > 420.0 { discard; }
+    if far > 420.0 * big(i) { discard; }
     let cells = honeycomb(q / 1.1);
     let wave = pow(0.5 + 0.5 * sin(q.x * 0.35 + q.y * 0.6 - scene.lens.w * 1.3), 6.0);
-    if cells < 0.90 - 0.35 * clamp(far / 300.0, 0.0, 1.0) - wave * 0.10 { discard; }
+    if cells < 0.90 - 0.35 * clamp(far / (300.0 * big(i)), 0.0, 1.0) - wave * 0.10 { discard; }
     return i.color * (0.10 + 0.75 * wave);
 }
 
@@ -513,7 +527,7 @@ fn painted(i: ShipOut) -> vec4f {
     if i.hull.z > 0.5 && i.hull.z < 2.5 && i.part == 0.0 {
         worn = wear(i);
         // Above 0, the plates are gone.
-        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 + 11.0, 5);
+        hole = 0.16 + 0.265 * smoothstep(0.25, 1.0, worn) - clouds(i.local * 0.085 / (0.4 + 0.6 * big(i)) + 11.0, 5);
         hole = select(-1.0, hole, worn > 0.3);
         if hole > 0.0 {
             let edge = smoothstep(0.010, 0.0, hole);
@@ -534,7 +548,7 @@ fn painted(i: ShipOut) -> vec4f {
     let gleam = pow(max(dot(reflect(-scene.sun.xyz, n), eye), 0.0), 24.0);
     let rim = pow(1.0 - max(dot(n, eye), 0.0), 3.0);
     // Burns spread as the hull is damaged.
-    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55, 3) + 0.35 * (1.0 - worn)) * worn;
+    let burnt = smoothstep(0.74, 0.30, clouds(i.local * 0.55 / (0.5 + 0.5 * big(i)), 3) + 0.35 * (1.0 - worn)) * worn;
     // Soot around the holes.
     let soot = smoothstep(-0.085, -0.003, hole) * 0.92;
     let ash = 0.4 + 0.6 * clouds(i.local * 1.3, 3);
@@ -553,7 +567,7 @@ fn painted(i: ShipOut) -> vec4f {
     if i.state.z > 0.0 {
         // Lit by the matter around the hole.
         let d = length(i.to_core);
-        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d + 500.0);
+        c += base * i.lit * i.state.z * max(dot(n, i.to_core / d) + 0.25, 0.0) * 5000.0 / (d * d / (big(i) * big(i)) + 500.0);
     }
     return vec4f(c, nearness(i.at));
 }
@@ -585,7 +599,7 @@ fn shield_fragment(i: ShipOut) -> @location(0) vec4f {
     let fade = (1.0 - d) * (1.0 - d);
     let wave = exp(-pow((d - age * 0.95) * 7.0, 2.0)) * (1.0 - d);
     let rim = 1.0 - abs(dot(normalize(i.normal), normalize(i.at)));
-    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0) / 5.5);
+    let cells = honeycomb(vec2f(i.local.z, atan2(i.local.y, i.local.x) * 26.0 * big(i)) / (5.5 * sqrt(big(i))));
     let light = fresh * fresh * (fade * (0.28 + 1.1 * cells) + wave * (0.35 + 0.9 * cells)) * (0.55 + 0.9 * rim);
     return vec4f(mix(i.color, vec3f(0.75, 0.9, 1.0), 0.3 + 0.4 * fade) * light * 1.5, 0.0);
 }

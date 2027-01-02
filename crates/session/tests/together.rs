@@ -9,7 +9,7 @@ use session::internet::{Code, InternetGuest, InternetHost};
 use session::link::{GuestLink, Status, memory};
 
 fn small() -> Settings {
-    let fleet = Fleet { fighters: 20, frigates: 1, skill: Skill::Regular };
+    let fleet = Fleet { fighters: 20, frigates: 1, motherships: 0, skill: Skill::Regular };
     Settings { rules: Rules { fleets: [fleet; 2], ..Rules::default() }, max_players: 2, cooperative: true, side: Team::Blue, seed: 1 }
 }
 

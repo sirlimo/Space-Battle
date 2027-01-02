@@ -1,9 +1,9 @@
 //! Walking around aboard a frigate, and riding its lift.
 
 use battle_core::math::{Quat, Vec3, vec3};
-use battle_core::sim::Team;
+use battle_core::parts::Model;
 
-use crate::decks::{Deck, Kind, MAIN, deck};
+use crate::decks::{Deck, Kind, MAIN, NOWHERE, Rides, deck};
 #[cfg(test)]
 use crate::decks::Room;
 use crate::mesh::bridge;
@@ -16,8 +16,11 @@ const RUN: f32 = 6.4;
 /// Height of the eyes of someone who stands.
 const TALL: f32 = 1.68;
 const LOOK_PER_PIXEL: f32 = 0.0016;
-/// Speed of the lift.
-const LIFT: f32 = 9.0;
+/// Speed of the lift, and of that of a mothership, which goes much higher.
+const LIFT: [f32; 2] = [9.0, 42.0];
+/// Of the shuttle, and how fast it gets there.
+const SHUTTLE: f32 = 85.0;
+const SPRINT: f32 = 24.0;
 
 pub const STOPS: [&str; 4] = ["Pont principal", "Radar", "Communications", "Passerelle"];
 
@@ -35,6 +38,10 @@ pub struct Walker {
     /// Height of the lift, and the floor it goes to.
     lift: f32,
     stop: usize,
+    /// Where the shuttle is, the station it goes to, and its speed.
+    shuttle: Vec3,
+    station: usize,
+    pace: f32,
 }
 
 /// What they can do from where they stand.
@@ -47,6 +54,8 @@ pub enum Near {
     Gun(usize),
     /// In the lift, which is at this floor or on its way there.
     Lift(usize),
+    /// In the shuttle, which is at this station or on its way there.
+    Shuttle(usize),
     Nothing,
 }
 
@@ -57,34 +66,43 @@ pub struct Inside {
     pub lift: f32,
     /// The lift has stopped at a floor.
     pub still: bool,
+    /// Where the shuttle is, and whether it has stopped.
+    pub shuttle: Vec3,
+    pub waits: bool,
 }
 
 impl Inside {
     /// In the rooms of the hull or of the tower, from where the bridge is not seen.
-    pub fn below(&self, team: Team) -> bool {
-        self.eye.y < floor(team).y - 2.5
+    pub fn below(&self, model: Model) -> bool {
+        self.eye.y < floor(model).y - 2.5
+    }
+    /// Of someone who stands still there, for pictures.
+    pub fn shown(model: Model, eye: Vec3, ground: f32) -> Inside {
+        let near = deck(model).stations.iter().min_by(|a, b| (a.at - eye).length().total_cmp(&(b.at - eye).length()));
+        Inside { eye, lift: ground, still: true, shuttle: near.map_or(NOWHERE, |s| s.at), waits: true }
     }
 }
 
 impl Walker {
-    fn start(team: Team, at: [f32; 2], ground: f32, turn: [f32; 2], stop: usize) -> Walker {
-        let deck = deck(team);
-        Walker { deck, at, ground, height: ground, turn, stride: 0.0, lift: deck.stops[stop], stop }
+    fn start(model: Model, at: [f32; 2], ground: f32, turn: [f32; 2], stop: usize) -> Walker {
+        let deck = deck(model);
+        let shuttle = deck.stations.first().map_or(NOWHERE, |s| s.at);
+        Walker { deck, at, ground, height: ground, turn, stride: 0.0, lift: deck.stops[stop], stop, shuttle, station: 0, pace: 0.0 }
     }
 
     /// Someone who gets up from the admiral's seat, looking there.
-    pub fn new(team: Team, look: Quat) -> Walker {
+    pub fn new(model: Model, look: Quat) -> Walker {
         let ahead = look.rotate(Vec3::FORWARD);
-        let ([x, z], up) = (bridge::RISE, floor(team));
+        let ([x, z], up) = (bridge::RISE, floor(model));
         let ground = up.y + bridge::floor_at(x, z).unwrap_or(0.0);
-        Walker::start(team, [x, z + up.z], ground, [ahead.x.atan2(ahead.z), -ahead.y.clamp(-0.98, 0.98).asin()], 3)
+        Walker::start(model, [x, z + up.z], ground, [ahead.x.atan2(ahead.z), -ahead.y.clamp(-0.98, 0.98).asin()], 3)
     }
 
     /// Someone who gets out of their fighter in a hangar.
-    pub fn landed(team: Team, right: bool) -> Walker {
+    pub fn landed(model: Model, right: bool) -> Walker {
         // Looks towards the ship.
         let turn = if right { -std::f32::consts::FRAC_PI_2 } else { std::f32::consts::FRAC_PI_2 };
-        Walker::start(team, deck(team).landing(right), MAIN, [turn, 0.0], 0)
+        Walker::start(model, deck(model).landing(right), MAIN, [turn, 0.0], 0)
     }
 
     pub fn mouse(&mut self, right: f32, down: f32) {
@@ -98,24 +116,46 @@ impl Walker {
     }
 
     pub fn inside(&self) -> Inside {
-        Inside { eye: vec3(self.at[0], self.height + TALL + self.stride.sin() * 0.022, self.at[1]), lift: self.lift, still: self.still() }
+        Inside { eye: vec3(self.at[0], self.height + TALL + self.stride.sin() * 0.022, self.at[1]), lift: self.lift, still: self.still(), shuttle: self.shuttle, waits: self.waits() }
     }
 
     fn still(&self) -> bool {
         (self.deck.stops[self.stop] - self.lift).abs() < 0.02
     }
 
+    fn rides(&self) -> Rides {
+        Rides { lift: self.lift, shuttle: self.shuttle }
+    }
+
+    fn in_shuttle(&self) -> bool {
+        self.deck.in_shuttle(self.at, self.ground, self.rides())
+    }
+
+    fn waits(&self) -> bool {
+        self.deck.stations.get(self.station).is_some_and(|s| (s.at - self.shuttle).length() < 0.02)
+    }
+
+    pub fn stations(&self) -> impl Iterator<Item = &'static str> {
+        self.deck.stations.iter().map(|s| s.name)
+    }
+
     /// The name of the room, if it has one.
     pub fn room(&self) -> &'static str {
-        if self.ground > floor(self.deck.team).y - 2.5 && !self.deck.in_lift(self.at) { "PASSERELLE" } else { self.deck.room_at(self.at[0], self.at[1], self.ground).name() }
+        if self.in_shuttle() {
+            return "NAVETTE";
+        }
+        if self.ground > floor(self.deck.model).y - 2.5 && !self.deck.in_lift(self.at) { "PASSERELLE" } else { self.deck.room_at(self.at[0], self.at[1], self.ground).name() }
     }
 
     pub fn near(&self) -> Near {
         if self.deck.in_lift(self.at) {
             return Near::Lift(self.stop);
         }
+        if self.in_shuttle() {
+            return Near::Shuttle(self.station);
+        }
         let far = |to: Vec3| if (to.y - self.ground).abs() < 1.5 { (self.at[0] - to.x).hypot(self.at[1] - to.z) } else { f32::MAX };
-        let up = floor(self.deck.team);
+        let up = floor(self.deck.model);
         if far(up + vec3(bridge::SEAT[0], 0.5, bridge::SEAT[1])) < 1.7 {
             return Near::Seat;
         }
@@ -127,8 +167,13 @@ impl Walker {
         self.deck.props.iter().find(docked).map_or(Near::Nothing, |p| Near::Fighter(p.at.x > 0.0))
     }
 
-    /// Sends the lift to a floor, or to the next one up. False when not in it.
+    /// Sends the lift to a floor, or to the next one up, or the shuttle to a station. False when not in it.
     pub fn ride(&mut self, stop: Option<usize>) -> bool {
+        if self.in_shuttle() {
+            // To the next station, and from the last one back to the first.
+            self.station = stop.unwrap_or(self.station + 1) % self.deck.stations.len();
+            return true;
+        }
         if !self.deck.in_lift(self.at) {
             return false;
         }
@@ -139,6 +184,7 @@ impl Walker {
     pub fn step(&mut self, dt: f32, keys: &Keys) {
         let dt = dt.min(0.1);
         self.move_lift(dt);
+        self.move_shuttle(dt);
         let push = |more: bool, less: bool| more as i32 as f32 - less as i32 as f32;
         let (ahead, right) = (push(keys.z, keys.s), push(keys.d, keys.q));
         let length = ahead.hypot(right);
@@ -149,7 +195,7 @@ impl Walker {
             // In small steps, so that nobody runs through a console; along the
             // obstacle when it cannot be straight.
             const PARTS: usize = 6;
-            let up = floor(self.deck.team);
+            let up = floor(self.deck.model);
             for _ in 0..PARTS {
                 let (x, z) = (x / PARTS as f32, z / PARTS as f32);
                 let [ahead, across, along] = [[x, z], [x, 0.0], [0.0, z]].map(|d| [self.at[0] + d[0], self.at[1] + d[1]]);
@@ -159,7 +205,8 @@ impl Walker {
                 let moved = [ahead, around, across, along].into_iter().filter(|p| *p != self.at).find_map(|p| {
                     // Its doors stay shut while the lift moves.
                     let shut = !self.still() && self.deck.in_lift(self.at) != self.deck.in_lift(p);
-                    Some((p, self.deck.free(self.at, self.ground, p, self.lift).filter(|_| !shut)?))
+                    let shut = shut || !self.waits() && self.in_shuttle() != self.deck.in_shuttle(p, self.ground, self.rides());
+                    Some((p, self.deck.free(self.at, self.ground, p, self.rides()).filter(|_| !shut)?))
                 });
                 match moved {
                     Some((p, ground)) => (self.at, self.ground) = (p, ground),
@@ -183,8 +230,33 @@ impl Walker {
         }
         let gap = self.deck.stops[self.stop] - self.lift;
         // Slows down as it arrives.
-        let speed = LIFT.min(1.0 + gap.abs() * 2.5);
+        let speed = LIFT[usize::from(self.deck.model.mother())].min(1.0 + gap.abs() * 2.5);
         self.lift += gap.clamp(-speed * dt, speed * dt);
+    }
+
+    fn move_shuttle(&mut self, dt: f32) {
+        if self.deck.stations.is_empty() {
+            return;
+        }
+        let aboard = self.in_shuttle();
+        if !aboard {
+            // It comes for whoever stands at its doors.
+            let waiting = |s: &crate::decks::Station| (self.at[0] - s.at.x).abs() < 4.0 && (0.0..7.0).contains(&(self.at[1] - s.at.z)) && (self.ground - s.at.y).abs() < 1.0;
+            self.station = self.deck.stations.iter().position(waiting).unwrap_or(self.station);
+        }
+        let gap = self.deck.stations[self.station].at.z - self.shuttle.z;
+        // Leaves gently, and slows down as it arrives.
+        self.pace = (self.pace + SPRINT * dt).min(SHUTTLE).min(0.8 + gap.abs() * 0.75);
+        let pace = self.pace * if aboard { 1.0 } else { 3.0 };
+        let step = gap.clamp(-pace * dt, pace * dt);
+        self.pace = if step == 0.0 { 0.0 } else { self.pace };
+        let to = self.deck.track(self.shuttle.z + step);
+        if aboard {
+            let moved = to - self.shuttle;
+            self.at = [self.at[0] + moved.x, self.at[1] + moved.z];
+            (self.ground, self.height) = (to.y, to.y);
+        }
+        self.shuttle = to;
     }
 
     /// For tests and pictures.
@@ -211,7 +283,7 @@ mod tests {
 
     #[test]
     fn one_walks_everywhere_on_the_bridge() {
-        for team in [Team::Blue, Team::Red] {
+        for team in Model::ALL {
             let up = floor(team);
             let mut w = Walker::new(team, Quat::IDENTITY);
             assert_eq!(w.near(), Near::Seat);
@@ -239,7 +311,7 @@ mod tests {
 
     #[test]
     fn the_lift_goes_to_every_floor() {
-        for team in [Team::Blue, Team::Red] {
+        for team in Model::ALL {
             let mut w = Walker::new(team, Quat::IDENTITY);
             w.put([0.0, floor(team).z - 6.0], floor(team).y);
             for (stop, room) in [(0, Room::Corridor), (1, Room::Radar), (2, Room::Comms)] {
@@ -256,8 +328,31 @@ mod tests {
     }
 
     #[test]
+    fn the_shuttle_goes_to_every_station() {
+        for model in [Model::BlueMother, Model::RedMother] {
+            let mut w = Walker::landed(model, true);
+            let first = w.deck.stations[0].at;
+            w.put([first.x, first.z + 4.0], first.y);
+            for (stop, room) in [(3, Room::Station), (2, Room::Station), (1, Room::Plaza), (0, Room::Station)] {
+                walk(&mut w, PI, 3.0);
+                assert!(matches!(w.near(), Near::Shuttle(_)) && w.ride(Some(stop)), "{:?}", w.at);
+                // Nobody falls out on the way.
+                let mut seconds = 0;
+                while !w.waits() || seconds == 0 {
+                    walk(&mut w, 0.0, 1.0);
+                    seconds += 1;
+                    assert!(seconds < 40);
+                }
+                println!("{model:?}: {seconds} s to {}", w.deck.stations[stop].name);
+                walk(&mut w, 0.0, 1.0);
+                assert!(w.is_in(room) && w.ground == MAIN, "{model:?} {stop}: {:?} {}", w.at, w.ground);
+            }
+        }
+    }
+
+    #[test]
     fn whoever_lands_can_leave_again() {
-        for (team, right) in [(Team::Blue, true), (Team::Blue, false), (Team::Red, true), (Team::Red, false)] {
+        for (team, right) in Model::ALL.into_iter().flat_map(|m| [(m, true), (m, false)]) {
             let w = Walker::landed(team, right);
             assert!(w.is_in(Room::Hangar) && w.near() == Near::Fighter(right), "{:?}", w.near());
         }

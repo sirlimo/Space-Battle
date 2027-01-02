@@ -7,7 +7,8 @@
 use crate::ai::lead;
 use crate::math::{Quat, Rng, Vec3, vec3};
 use crate::state::unpack_dir;
-use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE, Team};
+use crate::parts::Model;
+use crate::sim::{Body, DT, NO_TARGET, SHOT_SPEED, TICK_RATE};
 
 pub const HEAVY: usize = 4;
 pub const FLAK: usize = 12;
@@ -34,13 +35,24 @@ pub struct Mount {
     pub below: bool,
     /// How far it turns to the left and to the right of straight ahead.
     arc: (f32, f32),
+    /// On a mothership, a battery: so many turrets one behind the other, this far
+    /// apart, and how big they are. `pos` is the middle of the row.
+    pub row: u8,
+    gap: f32,
+    pub size: f32,
 }
 
 const fn mount(x: f32, y: f32, z: f32, arc: (f32, f32)) -> Mount {
-    Mount { pos: vec3(x, y, z), below: y < 0.0, arc }
+    Mount { pos: vec3(x, y, z), below: y < 0.0, arc, row: 1, gap: 0.0, size: 1.0 }
+}
+const fn battery(x: f32, y: f32, z: f32, arc: (f32, f32)) -> Mount {
+    Mount { row: 3, gap: 42.0, size: 2.2, ..mount(x, y, z, arc) }
+}
+const fn nest(x: f32, y: f32, z: f32) -> Mount {
+    Mount { row: 4, gap: 11.0, size: 1.6, ..mount(x, y, z, ROUND) }
 }
 
-/// The turrets of each team's frigates, whose hulls differ. Of the heavy ones,
+/// The turrets of each model, whose hulls differ. Of the heavy ones,
 /// each row stands higher than the one ahead, to shoot over it, and those side
 /// by side do not turn towards each other.
 pub struct Mounts {
@@ -48,15 +60,15 @@ pub struct Mounts {
     pub flak: [Mount; FLAK],
 }
 
-pub fn mounts(team: Team) -> &'static Mounts {
-    &MOUNTS[team as usize]
+pub fn mounts(model: Model) -> &'static Mounts {
+    &MOUNTS[model as usize]
 }
 
 const HALF_TURN: f32 = std::f32::consts::PI;
 const ROUND: (f32, f32) = (-HALF_TURN, HALF_TURN);
 const LEFT: (f32, f32) = (-2.4, 0.35);
 const RIGHT: (f32, f32) = (-0.35, 2.4);
-static MOUNTS: [Mounts; 2] = [
+static MOUNTS: [Mounts; 4] = [
     Mounts {
         heavy: [mount(-7.5, 12.8, 102.0, LEFT), mount(7.5, 12.8, 102.0, RIGHT), mount(-9.0, 19.2, 68.0, LEFT), mount(9.0, 19.2, 68.0, RIGHT)],
         flak: [
@@ -92,9 +104,52 @@ static MOUNTS: [Mounts; 2] = [
             mount(31.0, -9.5, 56.0, ROUND),
         ],
     },
+    // Motherships: the heavy batteries ahead of the terraces and on the shoulders.
+    Mounts {
+        heavy: [battery(-62.0, 84.0, 220.0, LEFT), battery(62.0, 84.0, 220.0, RIGHT), battery(-132.0, 95.0, -300.0, LEFT), battery(132.0, 95.0, -300.0, RIGHT)],
+        flak: [
+            nest(-120.0, 91.0, -560.0),
+            nest(120.0, 91.0, -560.0),
+            nest(-44.0, 187.0, -330.0),
+            nest(44.0, 187.0, -330.0),
+            nest(-50.0, 64.0, 430.0),
+            nest(50.0, 64.0, 430.0),
+            nest(-90.0, -91.0, -560.0),
+            nest(90.0, -91.0, -560.0),
+            nest(-90.0, -91.0, -200.0),
+            nest(90.0, -91.0, -200.0),
+            nest(-50.0, -64.0, 400.0),
+            nest(50.0, -64.0, 400.0),
+        ],
+    },
+    Mounts {
+        heavy: [battery(-100.0, 76.0, 200.0, LEFT), battery(100.0, 76.0, 200.0, RIGHT), battery(-132.0, 95.0, -300.0, LEFT), battery(132.0, 95.0, -300.0, RIGHT)],
+        flak: [
+            nest(-120.0, 91.0, -560.0),
+            nest(120.0, 91.0, -560.0),
+            nest(-44.0, 187.0, -330.0),
+            nest(44.0, 187.0, -330.0),
+            nest(-136.0, 44.0, 400.0),
+            nest(136.0, 44.0, 400.0),
+            nest(-90.0, -91.0, -560.0),
+            nest(90.0, -91.0, -560.0),
+            nest(-90.0, -91.0, -200.0),
+            nest(90.0, -91.0, -200.0),
+            nest(-136.0, -44.0, 400.0),
+            nest(136.0, -44.0, 400.0),
+        ],
+    },
 ];
 
 impl Mount {
+    /// The turrets of the battery, from its middle, in the ship's axes.
+    pub fn spots(&self) -> impl Iterator<Item = Vec3> + use<> {
+        let (row, gap) = (self.row, self.gap);
+        (0..row).map(move |i| vec3(0.0, 0.0, (i as f32 - (row - 1) as f32 * 0.5) * gap))
+    }
+    pub(crate) fn half_row(&self) -> f32 {
+        (self.row - 1) as f32 * 0.5 * self.gap
+    }
     /// From the turret's own axes to the ship's.
     fn frame(&self) -> Quat {
         if self.below { Quat { x: 0.0, y: 0.0, z: 1.0, w: 0.0 } } else { Quat::IDENTITY }
@@ -166,7 +221,7 @@ impl Turret {
     fn muzzle(&self, mount: &Mount, drive: &Drive, body: &Body) -> (Vec3, Vec3) {
         let [house, barrels] = self.rotations(mount);
         let dir = barrels.rotate(Vec3::FORWARD);
-        let at = mount.pos + house.rotate(vec3(0.0, drive.height, 0.0)) + dir * drive.barrel;
+        let at = mount.pos + (house.rotate(vec3(0.0, drive.height, 0.0)) + dir * drive.barrel) * mount.size;
         (body.pos + body.rot.rotate(at), body.rot.rotate(dir))
     }
 }
@@ -184,7 +239,7 @@ fn wrap(a: f32) -> f32 {
 /// The way from a heavy turret to a point, in the ship's axes: they all shoot at
 /// the same place, though they stand far apart.
 fn from_mount(mount: &Mount, at: Vec3) -> Vec3 {
-    (at - mount.pos - vec3(0.0, HEAVY_PIVOT, 0.0)).normalized_or(Vec3::FORWARD)
+    (at - mount.pos - vec3(0.0, HEAVY_PIVOT * mount.size, 0.0)).normalized_or(Vec3::FORWARD)
 }
 
 /// How far the captain of a frigate aims in this direction: as far as the enemy
@@ -266,7 +321,7 @@ pub struct Hand {
 
 #[derive(Clone, Debug)]
 pub struct Guns {
-    team: Team,
+    pub model: Model,
     pub heavy: [Heavy; HEAVY],
     pub flak: [Flak; FLAK],
     /// Those destroyed, one bit each: heavy, then anti-aircraft.
@@ -278,14 +333,14 @@ pub struct Guns {
 
 impl Default for Guns {
     fn default() -> Self {
-        Guns::new(Team::Blue)
+        Guns::new(Model::Slim)
     }
 }
 
 impl Guns {
-    pub fn new(team: Team) -> Guns {
+    pub fn new(model: Model) -> Guns {
         Guns {
-            team,
+            model,
             heavy: [Heavy { turret: Turret::default(), aligned: false, ready_at: 0, fired_at: None }; HEAVY],
             flak: [Flak { turret: Turret::default(), target: NO_TARGET, rounds: MAGAZINE, ready_at: 0, fired_at: None }; FLAK],
             broken: (0, 0),
@@ -303,7 +358,7 @@ impl Guns {
     /// middle of the ship, in a direction of the world.
     pub fn aim(&mut self, body: &Body, dir: Option<Vec3>, far: f32) {
         let local = dir.map(|d| body.rot.conjugate().rotate(d) * far);
-        for (i, (g, m)) in self.heavy.iter_mut().zip(&mounts(self.team).heavy).enumerate() {
+        for (i, (g, m)) in self.heavy.iter_mut().zip(&mounts(self.model).heavy).enumerate() {
             // A destroyed one stays as it was, and a player turns their own.
             if self.hand.is_some_and(|h| h.gun as usize == i) {
                 g.aligned = false;
@@ -324,7 +379,7 @@ impl Guns {
             if self.broken.0 & 1 << i != 0 {
                 return (0, None);
             }
-            let m = &mounts(self.team).heavy[i];
+            let m = &mounts(self.model).heavy[i];
             let g = &mut self.heavy[i];
             g.aligned = g.turret.aim(m, &HEAVY_DRIVE, dir.map(|d| from_mount(m, d * far)));
             if !hand.fire || tick < g.ready_at {
@@ -337,21 +392,23 @@ impl Guns {
         if i >= FLAK || self.broken.1 & 1 << i != 0 {
             return (0, None);
         }
-        let m = &mounts(self.team).flak[i];
+        let m = &mounts(self.model).flak[i];
         let g = &mut self.flak[i];
         g.target = NO_TARGET;
         g.turret.aim(m, &FLAK_DRIVE, dir);
         if !hand.fire || tick < g.ready_at {
             return (0, None);
         }
+        let spot = body.rot.rotate(next_spot(m, g.rounds));
         g.spend(tick, 2.0);
         let (from, dir) = g.turret.muzzle(m, &FLAK_DRIVE, body);
+        let from = from + spot;
         (0, Some(Round { from, dir, distance: FLAK_RANGE }))
     }
 
     /// Where the barrels of a gun point, in world axes.
     pub fn points(&self, gun: usize, body: &Body) -> Vec3 {
-        let m = mounts(self.team);
+        let m = mounts(self.model);
         if gun < HEAVY { self.heavy_muzzle(gun, body).1 } else { self.flak[gun - HEAVY].turret.muzzle(&m.flak[gun - HEAVY], &FLAK_DRIVE, body).1 }
     }
 
@@ -367,7 +424,7 @@ impl Guns {
     /// Where a heavy turret points once it is turned that way, in world axes.
     pub fn bearing(&self, i: usize, body: &Body, dir: Vec3, far: f32) -> Vec3 {
         let at = body.rot.conjugate().rotate(dir) * far;
-        body.rot.rotate(from_mount(&mounts(self.team).heavy[i], at))
+        body.rot.rotate(from_mount(&mounts(self.model).heavy[i], at))
     }
 
     /// Shoots every heavy turret that is loaded and points the right way.
@@ -394,7 +451,7 @@ impl Guns {
 
     /// Where the shells of a heavy turret leave, and where to.
     pub fn heavy_muzzle(&self, i: usize, body: &Body) -> (Vec3, Vec3) {
-        self.heavy[i].turret.muzzle(&mounts(self.team).heavy[i], &HEAVY_DRIVE, body)
+        self.heavy[i].turret.muzzle(&mounts(self.model).heavy[i], &HEAVY_DRIVE, body)
     }
 
     /// How far a heavy gun is with reloading, 0 to 1.
@@ -413,7 +470,7 @@ impl Guns {
             if self.hand.is_some_and(|h| h.gun as usize == HEAVY + i) {
                 continue;
             }
-            let mount = &mounts(self.team).flak[i];
+            let mount = &mounts(self.model).flak[i];
             let foot = body.pos + body.rot.rotate(mount.pos);
             let aim_at = |p: &Prey| lead(foot, p.pos, p.vel, SHOT_SPEED);
             let current = prey.iter().find(|p| p.id == self.flak[i].target);
@@ -427,6 +484,10 @@ impl Guns {
                     // The guns share out the fighters around them.
                     let others = (0..FLAK).filter(|&j| j != i && self.flak[j].target == p.id).count();
                     if others >= if p.id == wanted { GUNNERS_WANTED } else { GUNNERS } {
+                        continue;
+                    }
+                    // Motherships are longer than their guns reach.
+                    if (p.pos - foot).length() > FLAK_RANGE * 1.2 {
                         continue;
                     }
                     let mut cost = (p.pos - foot).length() + others as f32 * 1500.0;
@@ -446,12 +507,26 @@ impl Guns {
             let dir = target.map(|p| back.rotate(aim_at(p)));
             let aligned = g.turret.aim(mount, &FLAK_DRIVE, dir);
             let Some(p) = target.filter(|_| aligned && tick >= g.ready_at) else { continue };
+            let spot = body.rot.rotate(next_spot(mount, g.rounds));
             g.spend(tick, rng.range(1.8, 3.2));
             let (from, dir) = g.turret.muzzle(mount, &FLAK_DRIVE, body);
+            let from = from + spot;
             let dir = (dir + rng.in_box(spread(p.exposure))).normalized_or(dir);
             fire(Round { from, dir, distance: (p.pos - from).length() });
         }
     }
+}
+
+impl Flak {
+    /// Which gun of its battery has just shot.
+    pub fn last_spot(&self, mount: &Mount) -> usize {
+        (if self.rounds >= MAGAZINE { 1 } else { self.rounds + 1 } % mount.row) as usize
+    }
+}
+
+/// The guns of a battery shoot in turn.
+fn next_spot(mount: &Mount, rounds: u8) -> Vec3 {
+    mount.spots().nth((rounds % mount.row) as usize).unwrap_or(Vec3::ZERO)
 }
 
 /// How well the anti-aircraft gunners know a fighter's moves, 0 to 1: it
@@ -469,7 +544,7 @@ fn spread(exposure: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn settle(team: Team, dir: Vec3) -> Guns {
+    fn settle(team: Model, dir: Vec3) -> Guns {
         let mut g = Guns::new(team);
         (0..60 * 8).for_each(|_| g.aim(&Body::default(), Some(dir), 1e6));
         g
@@ -477,7 +552,7 @@ mod tests {
 
     #[test]
     fn heavy_turrets_turn_before_they_shoot() {
-        for team in [Team::Blue, Team::Red] {
+        for team in [Model::Slim, Model::Fork] {
             let right = vec3(1.0, 0.05, 0.0).normalized_or(Vec3::FORWARD);
             let mut g = Guns::new(team);
             g.aim(&Body::default(), Some(right), 1e6);
@@ -494,7 +569,7 @@ mod tests {
 
     #[test]
     fn heavy_turrets_do_not_shoot_through_their_ship() {
-        for team in [Team::Blue, Team::Red] {
+        for team in [Model::Slim, Model::Fork] {
             assert_eq!(settle(team, vec3(0.0, 0.8, 0.6)).shoot(1), 0b1111);
             assert_eq!(settle(team, vec3(0.0, -0.8, 0.6)).shoot(1), 0);
             // Over the side, they reach lower.
@@ -507,7 +582,7 @@ mod tests {
 
     #[test]
     fn small_guns_share_out_the_fighters() {
-        for team in [Team::Blue, Team::Red] {
+        for team in [Model::Slim, Model::Fork] {
             let around = |n: u16| -> Vec<Prey> {
                 let place = |i: u16| { let a = i as f32 * 1.3; vec3(a.cos() * 600.0, 200.0 * (i as f32 % 3.0 - 1.0), a.sin() * 600.0) };
                 (0..n).map(|id| Prey { id, pos: place(id), vel: Vec3::ZERO, exposure: 0.0 }).collect()

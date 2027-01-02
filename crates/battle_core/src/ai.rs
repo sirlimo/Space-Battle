@@ -138,13 +138,17 @@ pub(crate) type Hazard = (Vec3, Vec3, f32);
 pub(crate) fn think(ships: &mut [Ship], shots: &[Shot], wrecks: &[Chunk], grid: &Grid, groups: &mut Groups, tick: u32) {
     groups.update(ships, tick);
     let mut claims = Claims::new(ships);
-    let frigates = ships.iter().filter(|s| s.class == Class::Frigate && s.hull > 0.0).map(|s| (s.body.pos, s.body.vel, 260.0));
-    let pieces = wrecks.iter().filter(|c| c.class == Class::Frigate).map(|c| (c.middle, Vec3::ZERO, c.piece.radius + 45.0));
+    // A mothership is as long as several of them in a row.
+    let frigates = ships.iter().filter(|s| s.class.big() && s.hull > 0.0).flat_map(|s| {
+        let (row, berth): (&[f32], f32) = if s.class == Class::Mothership { (&[-640.0, -320.0, 0.0, 320.0, 640.0], 340.0) } else { (&[0.0], 260.0) };
+        row.iter().map(move |z| (s.body.pos + s.body.forward() * *z, s.body.vel, berth))
+    });
+    let pieces = wrecks.iter().filter(|c| c.class.big()).map(|c| (c.middle, Vec3::ZERO, c.piece.radius + 45.0));
     let hazards: Vec<Hazard> = frigates.chain(pieces).collect();
     for i in 0..ships.len() {
-        let crew = ships[i].class == Class::Frigate && ships[i].input.stand;
+        let crew = ships[i].class.big() && ships[i].input.stand;
         if ships[i].human && !crew || ships[i].hull <= 0.0 {
-            if ships[i].class == Class::Frigate && ships[i].hull > 0.0 {
+            if ships[i].class.big() && ships[i].hull > 0.0 {
                 // The captain only says what to shoot at.
                 gunnery(ships, i, tick);
             }
@@ -219,14 +223,20 @@ fn give_way(ships: &[Ship], i: usize) -> Vec3 {
     const SOON: f32 = 16.0;
     const BERTH: f32 = 330.0;
     let me = &ships[i];
+    let huge = |s: &Ship| s.class == Class::Mothership;
     let mut push = Vec3::ZERO;
-    for (j, s) in ships.iter().enumerate().filter(|(j, s)| *j != i && s.class == Class::Frigate && s.solid()) {
-        let (gap, closing) = (me.body.pos - s.body.pos, s.body.vel - me.body.vel);
+    // Motherships are too slow to give way to anyone but each other.
+    for (j, s) in ships.iter().enumerate().filter(|(j, s)| *j != i && s.class.big() && s.solid() && (huge(s) || !huge(me))) {
+        let berth = if huge(me) { 2100.0 } else if huge(s) { 620.0 } else { BERTH };
+        let axis = if huge(s) && !huge(me) { s.body.forward() * s.class.specs().half_length } else { Vec3::ZERO };
+        let (_, near) = segment_gap(s.body.pos - axis, s.body.pos + axis, me.body.pos, me.body.pos);
+        let place = s.body.pos + axis * (2.0 * near - 1.0);
+        let (gap, closing) = (me.body.pos - place, s.body.vel - me.body.vel);
         let when = (gap.dot(closing) / closing.dot(closing).max(1.0)).clamp(0.0, SOON);
         let miss = gap - closing * when;
         // They are longer than high: a smaller difference in height is enough.
         let miss = vec3(miss.x, miss.y * 1.6, miss.z);
-        let near = 1.0 - miss.length() / BERTH;
+        let near = 1.0 - miss.length() / berth;
         if near > 0.0 {
             let up = if miss.y.abs() > 4.0 { miss.y.signum() } else if i < j { 1.0 } else { -1.0 };
             let level = vec3(miss.x, 0.0, miss.z).normalized_or(Vec3::ZERO);
@@ -244,13 +254,15 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     /// Farther than this, they fold space rather than cross it.
     const FAR: f32 = 3600.0;
     let me = &ships[i];
+    let huge = me.class == Class::Mothership;
+    let stand_off = if huge { 3200.0 } else { STAND_OFF };
     let (pos, team) = (me.body.pos, me.team);
     let far = |s: &Ship| (s.body.pos - pos).length();
-    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0 && !s.god;
+    let rival = |s: &Ship| s.class.big() && s.team != team && s.hull > 0.0 && !s.god;
     let lost = !ships.get(me.input.target as usize).is_some_and(rival);
     if (tick + i as u32 * 7).is_multiple_of(if lost { 10 } else { 2 * TICK_RATE }) {
         let others = |j: usize| {
-            let aims = |(k, s): (usize, &Ship)| k != i && s.team == team && s.class == Class::Frigate && s.hull > 0.0 && s.input.target == j as u16;
+            let aims = |(k, s): (usize, &Ship)| k != i && s.team == team && s.class.big() && s.hull > 0.0 && s.input.target == j as u16;
             ships.iter().enumerate().filter(|s| aims(*s)).count() as f32
         };
         let cost = |j: usize, s: &Ship| far(s) + others(j) * 5000.0 - if j == me.input.target as usize { 1200.0 } else { 0.0 };
@@ -261,7 +273,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     let clear = give_way(ships, i);
     let me = &mut ships[i];
     let (dir, throttle) = match rival {
-        Some(t) if (t.pos - pos).length() > STAND_OFF => (t.pos - pos, 220),
+        Some(t) if (t.pos - pos).length() > stand_off => (t.pos - pos, 220),
         Some(t) => {
             // Whichever way needs the smaller turn.
             let to = t.pos - pos;
@@ -278,9 +290,9 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
     me.input.fold = None;
     let far = rival.is_some_and(|t| (t.pos - pos).length() > FAR);
     // Badly hurt, they leave to let the shield come back.
-    let hurt = me.shield <= 0.0 && me.hull < 0.4 * Class::Frigate.specs().hull;
+    let hurt = me.shield <= 0.0 && me.hull < 0.4 * me.class.specs().hull;
     // With a player on board, that is for them to decide.
-    if !me.human && me.fold.is_none() && tick >= me.fold_ready && (tick + i as u32 * 97).is_multiple_of(2 * TICK_RATE) {
+    if !me.human && !huge && me.fold.is_none() && tick >= me.fold_ready && (tick + i as u32 * 97).is_multiple_of(2 * TICK_RATE) {
         let place = if hurt { Some(way_out(&ships[i], tick)) } else { rival.filter(|_| far).map(|t| way_in(ships, i, t.pos, tick)) };
         ships[i].input.fold = place.map(pack_place);
     }
@@ -300,7 +312,7 @@ fn command(ships: &mut [Ship], i: usize, tick: u32) {
 /// enemy frigate, and shoots.
 fn gunnery(ships: &mut [Ship], i: usize, tick: u32) {
     let (pos, team) = (ships[i].body.pos, ships[i].team);
-    let rival = |s: &Ship| s.class == Class::Frigate && s.team != team && s.hull > 0.0 && !s.god;
+    let rival = |s: &Ship| s.class.big() && s.team != team && s.hull > 0.0 && !s.god;
     let wanted = ships[i].input.target;
     let chosen = ships.get(wanted as usize).filter(|s| rival(s)).map(|_| wanted as usize);
     let far = |s: &Ship| (s.body.pos - pos).length();
@@ -343,7 +355,7 @@ fn way_in(ships: &[Ship], i: usize, rival: Vec3, tick: u32) -> Vec3 {
     let back = ships[i].body.pos - rival;
     let level = vec3(back.x, 0.0, back.z).normalized_or(Vec3::FORWARD);
     let room = |p: Vec3| {
-        let others = ships.iter().enumerate().filter(|(j, s)| *j != i && s.class == Class::Frigate);
+        let others = ships.iter().enumerate().filter(|(j, s)| *j != i && s.class.big());
         let places = others.filter_map(|(_, s)| s.fold.map(|f| f.0).or((s.hull > 0.0).then_some(s.body.pos)));
         places.map(|o| (o - p).length()).fold(1500.0, f32::min)
     };
@@ -386,7 +398,7 @@ const ACE_CONE: f32 = 0.9982;
 pub(crate) fn attack(ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard]) -> bool {
     let target = ships[i].input.target;
     let Some((mut pos, vel)) = ships.get(target as usize).map(|t| (t.body.pos, t.body.vel)) else { return false };
-    if ships[target as usize].class == Class::Frigate {
+    if ships[target as usize].class.big() {
         // Each fighter has its own idea of which part to destroy, among those
         // on its side.
         let from = ships[i].body.pos;
@@ -431,7 +443,8 @@ fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard], sh
         // They wait where it left, and it takes them along in the end.
         body.pos = from;
     }
-    let escort = leader.class == Class::Frigate;
+    let escort = leader.class.big();
+    let mother = leader.class == Class::Mothership;
     let enemy = |ships: &[Ship], t: u16| ships.get(t as usize).is_some_and(|t| t.team != team && t.prey());
     // Beside the leader, the target may not be one to leave the formation for.
     let chasing = ships[i].input.flight == Flight::Plane && enemy(ships, ships[i].input.target);
@@ -467,16 +480,16 @@ fn follow_orders(ships: &mut [Ship], i: usize, tick: u32, hazards: &[Hazard], sh
     }
 
     let slot = ships[i].slot as usize;
-    let mut place = if escort { ESCORT[slot] } else { PLACES[slot] };
+    let mut place = if mother { ESCORT[slot] * 3.2 } else if escort { ESCORT[slot] } else { PLACES[slot] };
     // They stay closer to their own frigate than `around` allows.
-    let others: Vec<_> = hazards.iter().filter(|f| !escort || f.0 != body.pos).copied().collect();
+    let others: Vec<_> = hazards.iter().filter(|f| !escort || (f.0 - body.pos).length() > if mother { 700.0 } else { 1.0 }).copied().collect();
     let hazards = &others[..];
     if escort {
-        let (me, axis) = (ships[i].body.pos, body.forward() * Class::Frigate.specs().half_length);
+        let (me, axis) = (ships[i].body.pos, body.forward() * if mother { Class::Mothership } else { Class::Frigate }.specs().half_length);
         let (gap, _) = segment_gap(me, body.pos + body.rot.rotate(place), body.pos - axis, body.pos + axis);
-        if gap < 65.0 {
+        if gap < if mother { 260.0 } else { 65.0 } {
             // The hull is in the way: go over it first.
-            place = vec3(place.x * 0.3, 170.0, place.z);
+            place = vec3(place.x * 0.3, if mother { 430.0 } else { 170.0 }, place.z);
         }
     }
     if !squad.armed {

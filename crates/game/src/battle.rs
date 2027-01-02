@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use battle_core::ai::lead;
 use battle_core::client::ClientView;
-use battle_core::guns::{FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure, focus};
+use battle_core::guns::{mounts, FLAK_RANGE, Guns, HEAVY, Prey, SHELL_RANGE, SHELL_SPEED, exposure, focus};
 use battle_core::math::{Quat, Rng, Vec3, vec3};
 use battle_core::parts::{Kind, Part, broken_guns, mouth, parts, strike};
 use battle_core::protocol::TICKS_PER_CLIENT_PACKET;
@@ -13,7 +13,7 @@ use battle_core::sim::{
     AIM_CONE, AWAY_TICKS, Body, CHANGE_TICKS, Class, DT, FOLD_TICKS, Input, NO_TARGET, RUSH_REST, SHOT_SPEED, SQUAD, TICK_RATE, Team, in_flak, respawn_ticks, segment_gap,
 };
 use battle_core::state::{Fold, NetState, PART_LEVELS, Pilot, unpack_dir};
-use battle_core::parts::{HULL_LENGTH, SLICES, ZONES, stern};
+use battle_core::parts::{Model, SLICES, ZONES, stern};
 use battle_core::rules::Brief;
 use battle_core::wrecks::{Chunk, Wreck, chunks};
 use session::link::{GuestLink, Status};
@@ -97,6 +97,8 @@ impl Journey {
 const UNFOLDING: f32 = 1.5;
 /// A rush leaves this world once this far gathered, and shows the other one at
 /// least this long.
+/// Ticks between the turrets of a battery, for the eyes only.
+pub const SALVO_STEP: u32 = 5;
 const LEAVES: f32 = 0.9;
 const LEAST_BEYOND: f32 = 1.5;
 
@@ -106,7 +108,7 @@ pub struct Mouth {
     pub team: Team,
     pub age: f32,
     pub life: f32,
-    /// 1 for a frigate.
+    /// 1 for a frigate, more for a mothership.
     pub size: f32,
     /// The ship left from here: the space it folded is still to close.
     pub left: bool,
@@ -131,16 +133,17 @@ impl Hulk {
     /// How far the explosions have spread from the last hit, in metres.
     fn spread(&self) -> f32 {
         let t = (self.age / self.wreck.burns().max(0.01)).min(1.0);
-        12.0 + 300.0 * t.powf(1.3)
+        (12.0 + 300.0 * t.powf(1.3)) * self.wreck.state.model().scale()
     }
     /// The zones of its hull as the fire leaves them.
     pub fn zones(&self) -> [u8; ZONES] {
         let (state, hit, spread) = (&self.wreck.state, self.wreck.hit(), self.spread());
         std::array::from_fn(|i| {
-            let z = stern(state.team) + ((i % SLICES) as f32 + 0.5) * HULL_LENGTH / SLICES as f32;
+            let model = state.model();
+            let z = stern(model) + ((i % SLICES) as f32 + 0.5) * model.length() / SLICES as f32;
             let far = (z - hit.z).abs() - spread;
             // Pieces keep some of their plates.
-            let burnt = if self.apart { (2 + i * 5 % 3) as f32 } else { (far / 12.0).max(0.0) };
+            let burnt = if self.apart { (2 + i * 5 % 3) as f32 } else { (far / (12.0 * model.scale())).max(0.0) };
             state.zones[i].min(burnt as u8)
         })
     }
@@ -289,7 +292,7 @@ pub struct Battle {
     /// Anti-aircraft guns shoot too fast to hear every round.
     next_flak_noise: u32,
     prey: Vec<Prey>,
-    shields: [Shield; 2],
+    shields: [Shield; 4],
     /// The ship flown at the last update.
     ship: Option<usize>,
     pub died_at: Option<u32>,
@@ -339,7 +342,7 @@ impl Battle {
             next_shot: 0,
             next_flak_noise: 0,
             prey: Vec::new(),
-            shields: [Team::Blue, Team::Red].map(Shield::new),
+            shields: Model::ALL.map(Shield::new),
             ship: None,
             died_at: None,
             charge: 0.0,
@@ -407,7 +410,7 @@ impl Battle {
     /// Is the player on a trip through folded space?
     pub fn journey(&self) -> Journey {
         let Some(me) = self.me().filter(|m| m.state.alive()) else { return Journey::NONE };
-        if me.state.class == Class::Frigate {
+        if me.state.class.big() {
             const TOTAL: f32 = FOLD_TICKS as f32 * DT;
             const BEYOND: f32 = AWAY_TICKS as f32 * DT;
             return match me.state.fold {
@@ -496,7 +499,7 @@ impl Battle {
         }
         (self.warp, self.squeeze) = warp;
         self.back += dt;
-        if self.me().is_none_or(|m| !m.state.alive() || m.state.class == Class::Frigate) {
+        if self.me().is_none_or(|m| !m.state.alive() || m.state.class.big()) {
             (self.beyond, self.back) = (0.0, NOT_YET);
         } else if self.warp >= LEAVES || self.beyond > 0.0 && self.beyond < LEAST_BEYOND {
             if self.beyond == 0.0 {
@@ -538,7 +541,7 @@ impl Battle {
 
     fn my_shots(&mut self, input: Input) {
         let Some(me) = self.me() else { return };
-        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class == Class::Frigate || !me.works(Kind::Gun) || self.warp > 0.0 {
+        if !input.fire || self.ticks < self.next_shot || !me.state.alive() || me.state.class.big() || !me.works(Kind::Gun) || self.warp > 0.0 {
             return;
         }
         let body = Body { pos: me.pos, vel: me.vel, rot: me.rot, ..Body::default() };
@@ -554,14 +557,15 @@ impl Battle {
     /// the rounds that count are the host's, just as many and just as good.
     fn work_guns(&mut self, input: Input) {
         let mine = self.my_id();
-        let frigates: Vec<(usize, Vec3, Team)> =
-            self.living().filter(|(_, s)| s.state.class == Class::Frigate).map(|(i, s)| (i, s.pos, s.state.team)).collect();
+        let frigates: Vec<(usize, Model, Body)> =
+            self.living().filter(|(_, s)| s.state.class.big()).map(|(i, s)| (i, s.state.model(), Body { pos: s.pos, vel: s.vel, rot: s.rot, ..Body::default() })).collect();
         for s in self.ships.iter_mut().flatten() {
-            let near = frigates.iter().any(|f| in_flak(s.state.class, s.state.team, s.pos, f.2, f.1));
+            let near = frigates.iter().any(|f| in_flak(s.state.class, s.state.team, s.pos, f.1, &f.2));
             s.exposure = exposure(s.exposure, near);
         }
         let tick = self.ticks;
-        for (id, pos, team) in frigates {
+        for (id, model, body) in frigates {
+            let (pos, team) = (body.pos, model.team());
             let own = Some(id) == mine;
             let Some((gun, hand)) = self.ships[id].as_ref().map(|s| (s.state.gun, if own { input.hand } else { s.state.hand })) else { continue };
             let dir = unpack_dir(gun);
@@ -571,7 +575,6 @@ impl Battle {
             let Some(mut guns) = s.guns.take() else { continue };
             let state = s.state;
             guns.broken = broken_guns(|p| state.parts[p] > 0);
-            let body = Body { pos, vel: s.vel, rot: s.rot, ..Body::default() };
             guns.hand = hand;
             guns.aim(&body, dir, far);
             let (salvo, round) = guns.work(&body, tick, hand_far);
@@ -588,7 +591,7 @@ impl Battle {
                 prey.clear();
                 prey.extend(
                     self.living()
-                        .filter(|(_, s)| in_flak(s.state.class, s.state.team, s.pos, team, pos))
+                        .filter(|(_, s)| in_flak(s.state.class, s.state.team, s.pos, model, &body))
                         .map(|(i, s)| Prey { id: i as u16, pos: s.pos, vel: s.vel, exposure: s.exposure }),
                 );
                 let mut rng = self.rng.clone();
@@ -618,7 +621,7 @@ impl Battle {
     /// See `guns::focus`.
     fn focus(&self, team: Team, from: Vec3, dir: Option<Vec3>) -> f32 {
         let enemies = self.living().filter(|(_, s)| s.state.team != team);
-        focus(dir, enemies.map(|(_, s)| (s.pos - from, s.state.class == Class::Frigate)))
+        focus(dir, enemies.map(|(_, s)| (s.pos - from, s.state.class.big())))
     }
 
     /// The player's heavy turrets: whether each points where they aim, and how
@@ -653,13 +656,19 @@ impl Battle {
             let (from, along) = guns.heavy_muzzle(i, body);
             let dir = aim.map_or(along, |(dir, far)| guns.bearing(i, body, dir, far));
             let aside = body.rot.rotate(vec3(0.0, 1.0, 0.0)).cross(dir).normalized_or(vec3(1.0, 0.0, 0.0));
-            // The host counts one shell; it is drawn as two, one per barrel.
-            for side in [-2.2, 2.2] {
-                let pos = from + aside * side;
-                self.tracers.push(Tracer { pos, vel: dir * SHELL_SPEED, team, kind: Gun::Heavy, mine, left: SHELL_RANGE / SHELL_SPEED, bursts: false });
+            // The host counts one shell for each turret; it is drawn as two, one per barrel.
+            let mount = &mounts(guns.model).heavy[i];
+            for (n, spot) in mount.spots().enumerate() {
+                // Those of a battery shoot one after the other.
+                let late = (n as u32 * SALVO_STEP) as f32 * DT;
+                let from = from + body.rot.rotate(spot) + dir * 2.0;
+                for side in [-2.2, 2.2] {
+                    let pos = from + aside * (side * mount.size) - dir * (SHELL_SPEED * late);
+                    self.tracers.push(Tracer { pos, vel: dir * SHELL_SPEED, team, kind: Gun::Heavy, mine, left: SHELL_RANGE / SHELL_SPEED + late, bursts: false });
+                }
+                self.blasts.push(Blast { pos: from + dir * 2.0, age: -late, life: 0.4, size: 11.0 * mount.size });
+                self.blasts.push(Blast { pos: from + dir * (11.0 * mount.size), age: -0.05 - late, life: 0.55, size: 7.0 * mount.size });
             }
-            self.blasts.push(Blast { pos: from + dir * 4.0, age: 0.0, life: 0.4, size: 11.0 });
-            self.blasts.push(Blast { pos: from + dir * 13.0, age: -0.05, life: 0.55, size: 7.0 });
         }
     }
 
@@ -747,14 +756,14 @@ impl Battle {
             let away = state.alive() && state.fold.is_some_and(|f| self.fold_left(&f) < AWAY_TICKS as f32 * DT);
             if away && old.as_ref().is_some_and(|o| !o.away && o.state.alive()) {
                 let at = old.as_ref().map_or(pos, |o| o.pos);
-                self.mouths.push(Mouth { pos: at, team: state.team, age: 0.0, life: 1.3, size: 1.0, left: true });
+                self.mouths.push(Mouth { pos: at, team: state.team, age: 0.0, life: 1.3, size: state.model().scale(), left: true });
                 self.noises.push(if id == mine { Noise::Beyond } else { Noise::Emerge(at) });
             }
             let spin = old.as_ref().map_or(0.0, |o| o.spin) + dt * (0.3 + 4.0 * work * work);
             let before = old.as_ref().and_then(|o| o.state.fold);
             if before != state.fold {
                 if let Some(f) = before {
-                    let mouth = |pos: Vec3, left| Mouth { pos, team: state.team, age: 0.0, life: 1.3, size: 1.0, left };
+                    let mouth = |pos: Vec3, left| Mouth { pos, team: state.team, age: 0.0, life: 1.3, size: state.model().scale(), left };
                     self.mouths.push(mouth(f.place(), false));
                     let at = f.arrival(self.view.tick);
                     if state.alive() && self.view.tick + 30 >= at {
@@ -790,10 +799,10 @@ impl Battle {
             });
             // All of it flickers when it fails and when it comes back.
             if shield.is_some_and(|s| (s == 0) != (state.shield == 0)) {
-                impacts.push_back(Impact { at: Vec3::ZERO, age: 0.0, life: 1.4, size: 330.0 });
+                impacts.push_back(Impact { at: Vec3::ZERO, age: 0.0, life: 1.4, size: 330.0 * state.model().scale() });
             }
-            if state.class == Class::Frigate {
-                let guns = guns.get_or_insert_with(|| Box::new(Guns::new(state.team)));
+            if state.class.big() {
+                let guns = guns.get_or_insert_with(|| Box::new(Guns::new(state.model())));
                 if state.alive() && seen.is_some_and(|v| v != state.volleys) {
                     // The one worked by hand is shown in `work_guns`.
                     let by_hand = state.hand.filter(|h| (h.gun as usize) < HEAVY).map_or(0, |h| 1 << h.gun);
@@ -841,16 +850,17 @@ impl Battle {
                 continue;
             }
             let (class, end) = (h.wreck.state.class, h.wreck.burns());
-            let big = class == Class::Frigate;
+            let big = class.big();
+            let k = h.wreck.state.model().scale();
             let (at, rot) = h.wreck.whole(h.age);
             if h.next == 0.0 && end > 0.0 {
-                bangs.push((at + rot.rotate(h.wreck.hit()), if big { 16.0 } else { 5.0 }));
+                bangs.push((at + rot.rotate(h.wreck.hit()), if big { 16.0 * k } else { 5.0 }));
                 h.next = if big { 0.5 } else { 0.22 };
             }
             let mine: Vec<&Chunk> = self.chunks.iter().filter(|c| c.wreck == n).collect();
             while h.next <= h.age && h.next < end {
                 let t = h.next / end;
-                h.next += if big { 0.34 - 0.27 * t } else { 0.20 };
+                h.next += if big { (0.34 - 0.27 * t) / k.sqrt() } else { 0.20 };
                 // Where the fire has just come to, or somewhere behind.
                 let front = h.spread() * if self.rng.unit() < 0.7 { 1.0 } else { self.rng.unit() };
                 let spot = (0..16).map(|_| {
@@ -863,15 +873,15 @@ impl Battle {
                     let off = |p: &Vec3| ((*p - h.wreck.hit()).length() - front).abs();
                     off(a).total_cmp(&off(b))
                 });
-                let size = if big { (14.0 + 46.0 * t.powf(1.2)) * self.rng.range(0.7, 1.2) } else { 5.0 + 7.0 * t };
+                let size = if big { (14.0 + 46.0 * t.powf(1.2)) * k.sqrt() * self.rng.range(0.7, 1.2) } else { 5.0 + 7.0 * t };
                 bangs.extend(spot.map(|p| (at + rot.rotate(p), size)));
             }
             if h.age >= end {
                 h.apart = true;
-                bangs.push((at, if big { 300.0 } else { 26.0 }));
+                bangs.push((at, if big { 300.0 * k } else { 26.0 }));
                 if big {
                     bangs.extend(mine.iter().map(|c| (c.middle, c.piece.radius * 1.7)));
-                    self.mouths.push(Mouth { pos: at, team: h.wreck.state.team, age: 0.0, life: 1.6, size: 1.3, left: false });
+                    self.mouths.push(Mouth { pos: at, team: h.wreck.state.team, age: 0.0, life: 1.6, size: 1.3 * k, left: false });
                 }
             }
         }
@@ -911,7 +921,7 @@ impl Battle {
             .filter_map(|(i, s)| Some((i, s.as_ref()?)))
             .filter(|(_, s)| s.state.alive())
             .collect();
-        let cover: Vec<&Chunk> = self.chunks.iter().filter(|c| c.class == Class::Frigate).collect();
+        let cover: Vec<&Chunk> = self.chunks.iter().filter(|c| c.class.big()).collect();
         let mut i_hit = None;
         let mut stopped = Vec::new();
         let blasts = &mut self.blasts;
@@ -926,15 +936,16 @@ impl Battle {
             }
             for &(id, s) in &targets {
                 let (pos, rot, class, team) = (s.pos, s.rot, s.state.class, s.state.team);
-                let radius = if class == Class::Frigate { 185.0 } else { class.specs().radius };
+                let model = Model::of(class, team);
+                let radius = if class.big() { model.span() } else { class.specs().radius };
                 let near = radius + t.vel.length() * dt;
                 let to = pos - t.pos;
                 if team == t.team || to.dot(to) > near * near {
                     continue;
                 }
-                let along = if class == Class::Frigate {
+                let along = if class.big() {
                     let local = |p: Vec3| rot.conjugate().rotate(p - pos);
-                    strike(team, local(from), local(t.pos)).map(|s| s.0)
+                    strike(model, local(from), local(t.pos)).map(|s| s.0)
                 } else {
                     let (gap, along) = segment_gap(from, t.pos, pos, pos);
                     (gap < radius).then_some(along)
@@ -964,7 +975,7 @@ impl Battle {
         });
         for (id, at, kind) in stopped {
             let Some(s) = self.ships[id].as_mut() else { continue };
-            let at = self.shields[s.state.team as usize].touch(s.rot.conjugate().rotate(at - s.pos));
+            let at = self.shields[s.state.model() as usize].touch(s.rot.conjugate().rotate(at - s.pos));
             let (size, life) = if kind == Gun::Heavy { (70.0, 1.3) } else { (24.0, 0.7) };
             // Two barrels, one mark.
             if s.impacts.iter().any(|i| i.age < 0.05 && i.size == size && (i.at - at).length() < size * 0.3) {
@@ -1006,10 +1017,10 @@ impl Battle {
     pub fn hangar_near(&self) -> Option<Hangar> {
         let me = self.me().filter(|m| m.state.class == Class::Fighter && m.state.alive())?;
         let ahead = me.rot.rotate(Vec3::FORWARD);
-        let free = self.living().filter(|(_, s)| s.state.class == Class::Frigate && s.state.team == me.state.team && s.state.pilot != Pilot::Human && !s.away);
+        let free = self.living().filter(|(_, s)| s.state.class.big() && s.state.team == me.state.team && s.state.pilot != Pilot::Human && !s.away);
         free.flat_map(|(_, s)| [false, true].map(|right| (s, right)))
             .map(|(s, right)| {
-                let m = mouth(s.state.team, right);
+                let m = mouth(s.state.model(), right);
                 let (at, out) = (s.pos + s.rot.rotate(m.at), s.rot.rotate(m.out));
                 let far = (at - me.pos).length();
                 let closing = -(me.vel - s.vel).dot(out);
@@ -1035,8 +1046,8 @@ impl Battle {
             .filter_map(|(i, s)| {
                 let to = s.pos - me.pos;
                 let angle = (to.dot(sight) / to.length().max(1.0)).clamp(-1.0, 1.0).acos();
-                let big = s.state.class == Class::Frigate;
-                let near = angle < if big { 0.12f32.max(110.0 / to.length().max(1.0)) } else { 0.05 };
+                let big = s.state.class.big();
+                let near = angle < if big { 0.12f32.max(110.0 * s.state.model().scale() / to.length().max(1.0)) } else { 0.05 };
                 near.then_some((i as u16, if big { angle - 0.08 } else { angle }))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1051,7 +1062,7 @@ impl Battle {
                 let to = s.pos - me.pos;
                 let dist = to.length();
                 let angle = (to.dot(sight) / dist.max(1.0)).clamp(-1.0, 1.0).acos();
-                let big = s.state.class == Class::Frigate;
+                let big = s.state.class.big();
                 (dist > 2000.0 && angle < 0.12).then_some((angle - if big { 0.05 } else { 0.0 }, i, dist))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -1063,15 +1074,16 @@ impl Battle {
         let Some(me) = self.me() else { return true };
         let ahead = me.rot.rotate(Vec3::FORWARD);
         let out = [me.pos.x, me.pos.y, me.pos.z].iter().any(|c| c.abs() > 14_500.0);
-        out || self.living().filter(|(_, s)| s.state.class == Class::Frigate).any(|(_, s)| {
+        out || self.living().filter(|(_, s)| s.state.class.big()).any(|(_, s)| {
             let to = s.pos - me.pos;
             let along = to.dot(ahead);
-            (0.0..1100.0).contains(&along) && (to - ahead * along).length() < 260.0
+            let big = if s.state.class == Class::Mothership { 700.0 } else { 0.0 };
+            (0.0..1100.0 + big).contains(&along) && (to - ahead * along).length() < 260.0 + big
         })
     }
 
     pub fn at_helm(&self) -> bool {
-        self.me().is_some_and(|m| m.state.class == Class::Frigate)
+        self.me().is_some_and(|m| m.state.class.big())
     }
 
     pub fn field(&self, sight: Vec3) -> Field {
@@ -1082,7 +1094,7 @@ impl Battle {
             .map(|(i, s)| {
                 let angle = (s.pos - me.pos).normalized_or(sight).dot(sight).clamp(-1.0, 1.0).acos();
                 // Beyond that, a fighter is only a speck on the screen.
-                let reach = if s.state.class == Class::Frigate { 8000.0 } else { 3500.0 };
+                let reach = if s.state.class.big() { 8000.0 * s.state.model().scale() } else { 3500.0 };
                 Enemy { id: i as u16, life: s.state.life, pos: s.pos, angle, near: (s.pos - me.pos).length() < reach }
             })
             .collect();
@@ -1102,7 +1114,7 @@ impl Battle {
             .filter_map(|(_, s)| {
                 let to = me.pos - s.pos;
                 let (dist, range) = (to.length().max(1.0), s.state.class.specs().range);
-                let facing = s.state.class == Class::Frigate || to.dot(s.rot.rotate(Vec3::FORWARD)) / dist > 0.96;
+                let facing = s.state.class.big() || to.dot(s.rot.rotate(Vec3::FORWARD)) / dist > 0.96;
                 (dist < range * 1.3).then_some((s.pos, facing && dist < range))
             })
             .collect()
@@ -1111,12 +1123,12 @@ impl Battle {
     /// The parts of a frigate that the player could hit from where they are: the
     /// number and place of each that still works and that no hull hides.
     pub fn open_parts<'a>(&'a self, prey: &'a Shown) -> impl Iterator<Item = (usize, Vec3)> + 'a {
-        let team = prey.state.team;
+        let model = prey.state.model();
         let from = self.me().map_or(Vec3::ZERO, |m| prey.rot.conjugate().rotate(m.pos - prey.pos));
-        let all = if prey.state.class == Class::Frigate { parts(Class::Frigate, team) } else { &[] };
+        let all = if prey.state.class.big() { parts(prey.state.class, prey.state.team) } else { &[] };
         all.iter()
             .enumerate()
-            .filter(move |(i, p)| prey.state.parts[*i] > 0 && strike(team, from, p.pos).is_some_and(|s| s.1 == Some(*i)))
+            .filter(move |(i, p)| prey.state.parts[*i] > 0 && strike(model, from, p.pos).is_some_and(|s| s.1 == Some(*i)))
             .map(|(i, p)| (i, prey.pos + prey.rot.rotate(p.pos)))
     }
 

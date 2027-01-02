@@ -4,7 +4,7 @@ use battle_core::rules::{ENDLESS, End, Fleet, PAUSE, Rules, Skill};
 use battle_core::sim::{Class, Input, TICK_RATE, Team, World};
 
 fn fleet(fighters: u32, frigates: u32, skill: Skill) -> Fleet {
-    Fleet { fighters, frigates, skill }
+    Fleet { fighters, frigates, motherships: 0, skill }
 }
 
 /// Plays until the battle is over, or for this many minutes.
@@ -164,4 +164,33 @@ fn friendly_fire_is_for_players_only() {
         assert_eq!(w.ships[friend].hull < 100.0, on);
         assert_eq!(w.score, [0; 2]);
     }
+}
+
+fn with_mothers(frigates: u32, fighters: u32) -> Rules {
+    let fleet = Fleet { fighters, frigates, motherships: 1, skill: Skill::Regular };
+    Rules { fleets: [fleet; 2], minutes: 20, ..Rules::default() }
+}
+
+#[test]
+fn motherships_fight_for_a_while_and_do_not_come_back() {
+    let mut w = World::with_rules(Rules { waves: 3, ..with_mothers(5, 145) }, 1);
+    w.fold_in();
+    let mothers: Vec<usize> = (0..w.ships.len()).filter(|&i| w.ships[i].class == Class::Mothership).collect();
+    assert_eq!(mothers.len(), 2);
+    let (mut lost, mut salvos, mut seconds) = (None, 0, 0);
+    // Until a minute after one is destroyed.
+    while seconds < 20 * 60 && lost.is_none_or(|(_, at)| seconds < at + 60) {
+        for _ in 0..60 {
+            let before = w.ships[mothers[0]].volleys;
+            w.step();
+            salvos += (w.ships[mothers[0]].volleys != before) as u32;
+        }
+        seconds += 1;
+        if seconds > 15 && lost.is_none() {
+            lost = mothers.iter().find(|&&m| w.ships[m].hull <= 0.0).map(|&m| (m, seconds));
+        }
+        assert!(lost.is_none_or(|(m, _)| w.ships[m].hull <= 0.0), "it came back");
+    }
+    println!("{lost:?}, {salvos} salvos, {:?}", w.score);
+    assert!(lost.is_none_or(|(_, at)| at > 180) && salvos > 30);
 }

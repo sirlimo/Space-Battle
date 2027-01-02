@@ -188,7 +188,7 @@ impl Groups {
         let around = |own: bool| {
             ships.iter().filter(|s| s.class == Class::Fighter && if own { s.hull > 0.0 } else { s.prey() } && (s.team == g.team) == own && far(s) < ZONE).count()
         };
-        let enemy_frigates = ships.iter().enumerate().filter(|(_, s)| s.class == Class::Frigate && s.team != g.team && s.prey());
+        let enemy_frigates = ships.iter().enumerate().filter(|(_, s)| s.class.big() && s.team != g.team && s.prey());
         // One group at a time: a frigate must last long enough to fight.
         let attacked = |id: u16| self.list.iter().enumerate().any(|(m, o)| m != n && o.order == Order::Strike(id));
         let alone = !ships.iter().any(|s| s.class == Class::Fighter && s.team != g.team && s.prey());
@@ -220,7 +220,7 @@ impl Groups {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.team != g.team && s.prey() && (s.class == Class::Fighter || g.members.len() > 2 || alone))
-            .map(|(i, s)| (cost(i as u16, s) + if s.class == Class::Frigate { 1500.0 } else { 0.0 }, i as u16))
+            .map(|(i, s)| (cost(i as u16, s) + if s.class.big() { 1500.0 } else { 0.0 }, i as u16))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(NO_TARGET, |t| t.1);
 
@@ -269,7 +269,7 @@ impl Groups {
             }
             Order::BreakOff => {
                 claims.change(&mut ships[i].input.target, NO_TARGET);
-                let (team, exposed) = (g.team, |s: &&Ship| s.class == Class::Frigate && s.hull > 0.0);
+                let (team, exposed) = (g.team, |s: &&Ship| s.class.big() && s.hull > 0.0);
                 let from = ships.iter().filter(exposed).filter(|s| s.team != team).map(|s| me.pos - s.body.pos).min_by(|a, b| a.length().total_cmp(&b.length()));
                 let away = from.map_or(me.forward(), |v| v.normalized_or(me.forward()));
                 ships[i].input = ai::run(&me, away, i, tick, hazards);
@@ -311,8 +311,8 @@ impl Groups {
 fn refuge(ships: &[Ship], team: Team, from: Vec3) -> Vec3 {
     ships
         .iter()
-        .filter(|s| s.class == Class::Frigate && s.team == team && s.hull > 0.0)
-        .map(|s| s.body.pos + vec3(0.0, 350.0, 0.0))
+        .filter(|s| s.class.big() && s.team == team && s.hull > 0.0)
+        .map(|s| s.body.pos + vec3(0.0, if s.class == Class::Mothership { 620.0 } else { 350.0 }, 0.0))
         .min_by(|a, b| (*a - from).length().total_cmp(&(*b - from).length()))
         .unwrap_or(vec3(0.0, 0.0, if team == Team::Blue { -4000.0 } else { 4000.0 }))
 }

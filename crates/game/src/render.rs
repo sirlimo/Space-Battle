@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use battle_core::math::{Quat, Vec3, vec3};
 use battle_core::parts::PARTS;
-use battle_core::sim::Team;
+use battle_core::parts::Model;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::mesh::frigates::frigate;
+use crate::mesh::frigates::big_ship;
 use crate::mesh::pieces::MESHES as PIECES;
 use crate::mesh::displays::{Display, SHEET};
 use crate::mesh::{self, Vertex};
@@ -100,11 +100,20 @@ pub struct Glow {
 const INSIDE: usize = mesh::bridge::MESHES + mesh::rooms::MESHES;
 
 /// Things to draw together. Positions are relative to the camera.
+/// A list for each piece that ships break into.
+pub struct Pieces(pub [Vec<ShipInstance>; PIECES]);
+
+impl Default for Pieces {
+    fn default() -> Pieces {
+        Pieces(std::array::from_fn(|_| Vec::new()))
+    }
+}
+
 #[derive(Default)]
 pub struct Layer {
     pub fighters: Vec<ShipInstance>,
-    /// Of each team.
-    pub frigates: [Vec<ShipInstance>; 2],
+    /// Big ships, by `Model`.
+    pub frigates: [Vec<ShipInstance>; BIG],
     /// The player's fighter from inside, in the order of `mesh::cockpit::meshes`.
     pub cockpit: [Vec<ShipInstance>; 4],
     /// The bridge of a frigate around the camera and its crew, in the order of
@@ -115,7 +124,7 @@ pub struct Layer {
     /// Around the black holes of frigates, see `mesh::core_ring`.
     pub rings: Vec<ShipInstance>,
     /// Of ships that have broken up, in the order of `mesh::pieces::all`.
-    pub pieces: [Vec<ShipInstance>; PIECES],
+    pub pieces: Pieces,
     pub glows: Vec<Glow>,
 }
 
@@ -147,7 +156,7 @@ pub struct Frame {
     /// before all the rest, and nothing bends it.
     pub near: Layer,
     pub fold: Fold,
-    /// Holograms, over what is near: frigates of each team, fighters, then each
+    /// Holograms, over what is near: big ships by `Model`, fighters, then each
     /// `Display`. `tint` is their colour and how bright they are. A ship says in
     /// `state` which of `systems` it shows, then how much of its hull is left.
     pub holos: [Vec<ShipInstance>; HOLOS],
@@ -155,7 +164,7 @@ pub struct Frame {
     pub systems: [[f32; PARTS]; 2],
     /// The shield of a frigate where something hits it: `tint` is its colour
     /// and how fresh the hit is, `state` where it is and how far it spreads.
-    pub shields: [Vec<ShipInstance>; 2],
+    pub shields: [Vec<ShipInstance>; BIG],
     pub holes: Vec<Hole>,
     pub bubbles: Vec<Bubble>,
     /// 0 to 1: how red the edges of the screen are.
@@ -163,7 +172,11 @@ pub struct Frame {
     pub seconds: f32,
 }
 
-pub const HOLOS: usize = 3 + Display::ALL.len();
+/// How many shapes of big ships there are.
+const BIG: usize = Model::ALL.len();
+/// Those, and the fighter.
+pub const MODELS: usize = BIG + 1;
+pub const HOLOS: usize = MODELS + Display::ALL.len();
 
 pub struct Ui {
     pub shapes: Vec<egui::ClippedPrimitive>,
@@ -262,9 +275,9 @@ pub struct Renderer {
     sheet: wgpu::TextureView,
     sheet_painter: egui_wgpu::Renderer,
     fighter_instances: Instances,
-    /// Of each team, with their shields after them.
-    frigates: [(Mesh, Instances); 2],
-    shields: [(Mesh, Instances); 2],
+    /// By `Model`, with their shields after them.
+    frigates: [(Mesh, Instances); BIG],
+    shields: [(Mesh, Instances); BIG],
     bridge: [(Mesh, Instances); INSIDE],
     turrets: [(Mesh, Instances); 4],
     rings: (Mesh, Instances),
@@ -551,13 +564,12 @@ impl Renderer {
             count: v.len() as u32,
         };
         let fighter = make_mesh(mesh::fighter());
-        const TEAMS: [Team; 2] = [Team::Blue, Team::Red];
         let targets = Targets::new(&device, &post_layout, &sampler, [&effect_buffer, &holes_buffer], config.width, config.height);
         let egui = egui_wgpu::Renderer::new(&device, format, Default::default());
         Ok(Renderer {
             fighter_instances: Instances::new(&device),
-            frigates: TEAMS.map(|t| (make_mesh(frigate(t).hull.clone()), Instances::new(&device))),
-            shields: TEAMS.map(|t| (make_mesh(mesh::Shield::new(t).mesh()), Instances::new(&device))),
+            frigates: Model::ALL.map(|m| (make_mesh(big_ship(m).hull.clone()), Instances::new(&device))),
+            shields: Model::ALL.map(|m| (make_mesh(mesh::Shield::new(m).mesh()), Instances::new(&device))),
             cockpit: mesh::cockpit::meshes().map(|m| (make_mesh(m), Instances::new(&device))),
             holos: std::array::from_fn(|_| Instances::new(&device)),
             panes: Display::ALL.map(|d| make_mesh(d.pane())),
@@ -721,7 +733,7 @@ impl Renderer {
             list.fill(d, q, &world.bridge[i], &near.bridge[i]);
         }
         for (i, (_, list)) in self.pieces.iter_mut().enumerate() {
-            list.fill(d, q, &world.pieces[i], &near.pieces[i]);
+            list.fill(d, q, &world.pieces.0[i], &near.pieces.0[i]);
         }
         self.rings.1.fill(d, q, &world.rings, &near.rings);
         self.glow_instances.fill(d, q, &world.glows, &near.glows);
