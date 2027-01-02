@@ -1,0 +1,4 @@
+version=0.25
+url=https://github.com/sirlimo/space-battle/raw/versions/SpaceBattle-0.25-windows.zip
+size=12268649
+sha256=e5aedd82fcc1d71b848c0087c3e7ccfbd0141d00df4145efceefa5bcf96a037f
