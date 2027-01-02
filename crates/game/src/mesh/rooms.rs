@@ -694,7 +694,8 @@ fn grand(b: &mut Builder, d: &Deck, k: &Zone) {
 fn leaf() -> Vec<Vertex> {
     let mut b = Builder::default();
     let h = DOOR_HIGH * 0.5;
-    b.block(vec3(0.61, h, 0.0), vec3(0.605, h, 0.06), STEEL, Paint::Plain);
+    // A hair past the middle, so that nothing shows between two closed leaves.
+    b.block(vec3(0.606, h, 0.0), vec3(0.609, h, 0.06), STEEL, Paint::Plain);
     b.block(vec3(0.61, h, 0.0), vec3(0.5, 0.05, 0.075), HULL, Paint::Team);
     b.block(vec3(0.04, h, 0.0), vec3(0.03, h * 0.9, 0.07), BLACK, Paint::Plain);
     for y in [0.7, 2.1] {
